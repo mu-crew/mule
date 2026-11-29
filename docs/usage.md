@@ -28,10 +28,10 @@ mule tail "$id"                 # current screen, or final saved screen
 mule tail --transcript "$id"    # raw terminal transcript, explicitly
 ```
 
-TUI dispatch prints pasteable `tsesh pick-and-connect`, `mu agent spawn`, and
+TUI dispatch prints pasteable `muster pick-and-connect`, `mu agent spawn`, and
 `mule kill --rm` commands on stderr. A mu worker uses `run --lease` instead
 (below): its pane is the job's life, not a viewer. `tail -f` refuses TUI jobs because a redraw
-stream is not a useful log; use the screen or attach through the tsesh agents view instead.
+stream is not a useful log; use the screen or attach through the muster agents view instead.
 
 ## The job's shell
 
@@ -260,10 +260,10 @@ settling to 5s) over mule's own connection.
   `F.<id>.stop-failed`. `kill -9` bypasses cleanup. For proof, use the id in
   `F` and require `mule rm <id> --host H` to succeed on the intended host.
 - **The pane shows** a status line (job, host, state, forwards, the
-  `tsesh pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-<id>` attach command and the stop command)
+  `muster pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-<id>` attach command and the stop command)
   and mirrors the remote screen for 30s after the first forward, then only on
   a change of state and at exit. Keystrokes are not forwarded; attach through
-  the tsesh agents view to interact.
+  the muster agents view to interact.
 
 ```sh
 mule run --host box --lease --human --cwd '~/w' --job-file /tmp/w1.job \

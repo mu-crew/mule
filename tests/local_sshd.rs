@@ -855,7 +855,7 @@ fn tui_follow_refuses_with_screen_and_picker_hints() {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains(&format!("mule tail {id}")), "{error}");
     assert!(
-        error.contains("tsesh pick-and-connect --mode agents"),
+        error.contains("muster pick-and-connect --mode agents"),
         "{error}"
     );
     assert!(!error.contains("--transcript"), "{error}");
@@ -2763,7 +2763,7 @@ fn a_lease_forwards_traffic_and_leaves_another_master_usable_while_it_holds() {
     );
     assert!(
         text.contains(&format!(
-            "tsesh pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-{id}"
+            "muster pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-{id}"
         )),
         "{text}"
     );

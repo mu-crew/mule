@@ -1948,7 +1948,7 @@ mod tests {
 
         assert!(hints.contains("mule tail abc123"), "{hints}");
         assert!(
-            hints.contains("tsesh pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-abc123"),
+            hints.contains("muster pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-abc123"),
             "{hints}"
         );
         assert!(

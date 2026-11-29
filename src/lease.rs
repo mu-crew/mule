@@ -384,7 +384,7 @@ fn own_existing(
 /// executed: murmur is the user's, not mule's.
 pub(crate) fn attach_hint(id: &JobId) -> String {
     format!(
-        "tsesh pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-{id}"
+        "muster pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-{id}"
     )
 }
 
