@@ -16,8 +16,8 @@ through OIDC (trusted publishing).
 5. Tag the same version and push the commit and tag:
 
    ```sh
-   git tag -a v0.2.2 -m "mule 0.2.2"
-   git push origin main v0.2.2
+   git tag -a vX.Y.Z -m "mule X.Y.Z"
+   git push origin main vX.Y.Z
    ```
 
 The workflow checks that the tag, Cargo version and all npm package versions

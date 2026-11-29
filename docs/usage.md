@@ -28,7 +28,7 @@ mule tail "$id"                 # current screen, or final saved screen
 mule tail --transcript "$id"    # raw terminal transcript, explicitly
 ```
 
-TUI dispatch prints pasteable `muster pick-and-connect`, `mu agent spawn`, and
+TUI dispatch prints pasteable [`muster`](https://github.com/mu-crew/muster) `pick-and-connect`, `mu agent spawn`, and
 `mule kill --rm` commands on stderr. A mu worker uses `run --lease` instead
 (below): its pane is the job's life, not a viewer. `tail -f` refuses TUI jobs because a redraw
 stream is not a useful log; use the screen or attach through the muster agents view instead.

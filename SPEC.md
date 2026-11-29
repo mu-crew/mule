@@ -299,14 +299,14 @@ One caller waits for a master instead: the **detached stop child** a lease (or `
 ## Commands and output
 
 ```text
-mule run [--host H] [--cwd D] [--max-secs S] [--human] [--key K] [--tui | --wait [--no-tail]] <cmd>
+mule run [--host H] [--cwd D] [--max-secs S] [--human] [--key K] [--tui | --wait [--no-tail] [--strict-codes]] <cmd>
 mule poll <id> [--host H] [--json]
-mule wait <id> [--host H] [--timeout S]
+mule wait <id> [--host H] [--timeout S] [--strict-codes]
 mule tail <id> [--host H] [-f | --transcript] [--all | -n LINES]
-mule ls [--host H] [--all] [--json] [--full] [--key-prefix P]
+mule ls [--host H] [--all] [--running] [--json] [--full] [--key-prefix P]
 mule kill <id> [--host H] [--rm]
 mule rm [<id> [--retry-for S [--fence-gen N] [--failed-file F]] | --all] [--host H]
-mule exec [--host H] [--cwd D] [--max-secs S] [--no-detach] -- <cmd>
+mule exec [--host H] [--cwd D] [--max-secs S] [--no-detach] [--strict-codes] -- <cmd>
 mule run --lease [--host H] [--cwd D] [--human] [--max-secs S] [--key K] --job-file F [--forward-unix L:R ...] -- <cmd>
 mule forward | unforward [--host H] --unix LOCAL:REMOTE ...
 mule serve --stdio [--host H]
