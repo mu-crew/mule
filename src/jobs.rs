@@ -34,15 +34,39 @@ pub struct Row {
     pub unknown: Option<String>,
 }
 
+/// Why a host could not be listed.
+///
+/// Kept as a typed discriminator so callers (and JSON consumers) never have to
+/// parse prose or guess from an empty `remedy` whether a host had no control
+/// master or was reached and failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreachableKind {
+    /// `-O check` saw no live control master (before or after the attempt).
+    NoMaster,
+    /// The master answered `-O check`, then listing failed (transport error,
+    /// non-zero remote exit, or malformed reply).
+    Failed,
+}
+
+impl UnreachableKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMaster => "no_master",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreachable {
     pub host: String,
+    pub kind: UnreachableKind,
     pub why: String,
-    /// The command that would fix it, when there is one.
+    /// The command or action that would fix it, when there is one.
     ///
-    /// `ls` treats a down master as information rather than an error, so it
-    /// never built the typed `NoMaster` that carries this -- leaving the user a
-    /// diagnosis with no remedy, unlike every other verb.
+    /// For `NoMaster`, this is the `ssh -MNf ...` handback command. For
+    /// `Failed`, it carries any actionable follow-up lines from a classified
+    /// `MuleError` (e.g. `ssh-add`, `ssh -O check`).
     pub remedy: Option<String>,
 }
 
@@ -61,12 +85,14 @@ pub fn list(
     let mut hidden = 0;
 
     // Hosts are visited in config order for predictable output; each host has
-    // its own per-host ticket lock (`{host}.lock`).
-    let multi_host = hosts.len() > 1;
+    // its own per-host ticket lock (`{host}.lock`). Every host is visited so a
+    // failing host never hides working ones; the CLI decides the exit code from
+    // `UnreachableKind::Failed` (exit 1 on any post-check failure).
     for host in hosts {
         if !transport.master_alive(host) {
             unreachable.push(Unreachable {
                 host: host.name.clone(),
+                kind: UnreachableKind::NoMaster,
                 why: "no control master".into(),
                 remedy: Some(crate::errors::master_command(host)),
             });
@@ -78,29 +104,21 @@ pub fn list(
                 hidden += host_hidden;
             }
             Err(err) => {
-                let master_gone = matches!(
-                    err.downcast_ref::<crate::errors::MuleError>(),
-                    Some(crate::errors::MuleError::NoMaster { .. })
-                ) || !transport.master_alive(host);
-                if master_gone {
+                if !transport.master_alive(host) {
                     unreachable.push(Unreachable {
                         host: host.name.clone(),
+                        kind: UnreachableKind::NoMaster,
                         why: "no control master".into(),
                         remedy: Some(crate::errors::master_command(host)),
                     });
-                } else if multi_host {
-                    // One failing host must not hide working hosts in a
-                    // multi-host listing. Single-host listings still fail
-                    // closed (SPEC § ls).
-                    let text = err.to_string();
-                    let why = text.lines().next().unwrap_or(&text).trim().to_string();
+                } else {
+                    let (why, remedy) = crate::errors::split_error(&err);
                     unreachable.push(Unreachable {
                         host: host.name.clone(),
+                        kind: UnreachableKind::Failed,
                         why,
-                        remedy: None,
+                        remedy,
                     });
-                } else {
-                    return Err(err);
                 }
             }
         }

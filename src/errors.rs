@@ -285,6 +285,21 @@ pub fn master_exit_command(host: &crate::config::Host) -> String {
     format!("ssh -S {} -O exit {}", host.socket.display(), host.target)
 }
 
+/// Split a formatted error (`{err:#}`, preserving inner causes) into a
+/// one-line reason and any remaining actionable lines as a remedy.
+///
+/// Classified `MuleError`s put their diagnosis on line 1 and the fix on line 2
+/// (e.g. `add the required key with ssh-add`, `run ssh -O check ...`); taking
+/// only line 1 would drop the fix.
+pub fn split_error(err: &AnyhowError) -> (String, Option<String>) {
+    let text = format!("{err:#}");
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let why = lines.next().unwrap_or_default().to_string();
+    let rest: Vec<&str> = lines.collect();
+    let remedy = (!rest.is_empty()).then(|| rest.join("\n  "));
+    (why, remedy)
+}
+
 fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     if dir.is_dir() {
         return Ok(());

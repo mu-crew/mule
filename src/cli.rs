@@ -99,6 +99,9 @@ struct PollJson {
 #[derive(Serialize)]
 struct UnreachableJson<'a> {
     host: &'a str,
+    /// Machine-readable cause: `"no_master"` (down control master) or
+    /// `"failed"` (master answered `-O check`, then listing failed).
+    kind: &'static str,
     why: &'a str,
     remedy: &'a str,
 }
@@ -681,7 +684,7 @@ impl<'a> HostInfo<'a> {
         }
     }
 
-    fn failed(host: &'a Host, error: String) -> Self {
+    fn failed(host: &'a Host, error: String, remedy: Option<String>) -> Self {
         Self {
             host,
             master: true,
@@ -691,7 +694,7 @@ impl<'a> HostInfo<'a> {
             ram_gb: None,
             tmux: None,
             gpu: "unknown".into(),
-            remedy: None,
+            remedy,
             error: Some(error),
         }
     }
@@ -709,15 +712,15 @@ fn probe_host<'a>(t: &dyn Transport, host: &'a Host) -> Result<HostInfo<'a>> {
     Ok(parse_host_info(host, &output.text()))
 }
 
-/// Probe only on explicit `host info`: `host list` is a lock-exempt
-/// `ssh -O check`, so adding a session there would make the reachability check
-/// contend with jobs. The full probe measured 0.27s and stays one round trip.
-fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: bool) -> Result<()> {
+fn collect_host_info<'a>(
+    cfg: &'a Config,
+    t: &dyn Transport,
+    host_filter: Option<&str>,
+) -> Result<Vec<HostInfo<'a>>> {
     let hosts: Vec<&Host> = match host_filter {
         Some(name) => vec![cfg.host(Some(name))?],
         None => cfg.hosts().iter().collect(),
     };
-    let multi_host = hosts.len() > 1;
     let mut rows = Vec::with_capacity(hosts.len());
     for host in hosts {
         if !t.master_alive(host) {
@@ -727,37 +730,52 @@ fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: b
         match probe_host(t, host) {
             Ok(info) => rows.push(info),
             Err(err) => {
-                let master_gone = matches!(
-                    err.downcast_ref::<MuleError>(),
-                    Some(MuleError::NoMaster { .. })
-                ) || !t.master_alive(host);
-                if master_gone {
+                if !t.master_alive(host) {
                     rows.push(HostInfo::down(host));
-                } else if multi_host {
-                    // One failing host must not hide working hosts in a
-                    // multi-host probe. Single-host probes (`--host H`,
-                    // including `mu-plugin-mule`'s reach check) still fail
-                    // non-zero rather than reporting a fake handback.
-                    let text = err.to_string();
-                    let why = text.lines().next().unwrap_or(&text).trim().to_string();
-                    rows.push(HostInfo::failed(host, why));
                 } else {
-                    return Err(err);
+                    let (why, remedy) = crate::errors::split_error(&err);
+                    rows.push(HostInfo::failed(host, why, remedy));
                 }
             }
         }
     }
+    Ok(rows)
+}
 
-    for row in &rows {
+fn render_host_info(
+    rows: &[HostInfo<'_>],
+    json: bool,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<i32> {
+    for row in rows {
         if !row.master {
-            eprintln!("{}: unreachable (no control master)", row.host.name);
+            let _ = writeln!(
+                err_out,
+                "{}: unreachable (no control master)",
+                row.host.name
+            );
             if let Some(remedy) = &row.remedy {
-                eprintln!("  {remedy}");
-                eprintln!("  a human may need to tap a hardware key; ask rather than retrying");
+                let _ = writeln!(err_out, "  {remedy}");
+                let _ = writeln!(
+                    err_out,
+                    "  a human may need to tap a hardware key; ask rather than retrying"
+                );
             }
         } else if let Some(err) = &row.error {
-            eprintln!("{}: probe failed ({err})", row.host.name);
+            let _ = writeln!(err_out, "{}: probe failed ({err})", row.host.name);
+            if let Some(remedy) = &row.remedy {
+                let _ = writeln!(err_out, "  {remedy}");
+            }
         }
+    }
+
+    let failed = rows.iter().filter(|row| row.error.is_some()).count();
+    // If every queried host failed post-check (including a single `--host H`),
+    // print nothing to stdout and exit 1 so callers like `mu-plugin-mule` see a
+    // clean refusal rather than a partial row.
+    if failed > 0 && failed == rows.len() {
+        return Ok(1);
     }
 
     if json {
@@ -778,17 +796,19 @@ fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: b
                 error: row.error.as_deref(),
             })
             .collect::<Vec<_>>();
-        println!(
+        writeln!(
+            out,
             "{}",
             serde_json::to_string(&JsonItems {
                 count: items.len(),
                 items,
             })?
-        );
-        return Ok(());
+        )?;
+        return Ok(if failed > 0 { 1 } else { 0 });
     }
 
-    print_table(
+    write_table(
+        out,
         &[
             "NAME", "MASTER", "OS", "ARCH", "CORES", "RAM", "GPU", "TARGET",
         ],
@@ -809,8 +829,23 @@ fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: b
                 ]
             })
             .collect::<Vec<_>>(),
-    );
-    Ok(())
+    )?;
+    Ok(if failed > 0 { 1 } else { 0 })
+}
+
+/// Probe only on explicit `host info`: `host list` is a lock-exempt
+/// `ssh -O check`, so adding a session there would make the reachability check
+/// contend with jobs. The full probe measured 0.27s and stays one round trip.
+fn host_info(
+    cfg: &Config,
+    t: &dyn Transport,
+    host_filter: Option<&str>,
+    json: bool,
+) -> Result<i32> {
+    let rows = collect_host_info(cfg, t, host_filter)?;
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    render_host_info(&rows, json, &mut stdout, &mut stderr)
 }
 
 /// One aligned table with a header, for every human-readable listing.
@@ -823,6 +858,11 @@ fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: b
 /// whitespace on every line. Widths count CHARACTERS, not bytes: a command or
 /// a hostname can be non-ASCII, and byte widths would misalign it.
 fn print_table(head: &[&str], rows: &[Vec<String>]) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = write_table(&mut stdout, head, rows);
+}
+
+fn write_table(out: &mut impl Write, head: &[&str], rows: &[Vec<String>]) -> std::io::Result<()> {
     let mut width: Vec<usize> = head.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (w, cell) in width.iter_mut().zip(row) {
@@ -843,13 +883,15 @@ fn print_table(head: &[&str], rows: &[Vec<String>]) {
         line
     };
 
-    println!(
+    writeln!(
+        out,
         "{}",
         render(&head.iter().map(|h| (*h).to_string()).collect::<Vec<_>>())
-    );
+    )?;
     for row in rows {
-        println!("{}", render(row));
+        writeln!(out, "{}", render(row))?;
     }
+    Ok(())
 }
 
 /// One portable best-effort script. Every platform-specific command falls
@@ -1281,8 +1323,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Commands::Host(HostCmd::Info { host, json }) => {
-            host_info(&cfg, &Ssh, host.as_deref(), json)?;
-            Ok(0)
+            host_info(&cfg, &Ssh, host.as_deref(), json)
         }
         Commands::Poll { id, host, json } => {
             poll_with_hint(&Ssh, cfg.host(host.host.as_deref())?, &id, json, quiet)
@@ -1347,13 +1388,36 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         } => {
             // A key lookup ignores the 24-hour window: missing an old
             // finished job would make its caller start the effect again.
+            let queried_hosts = if host.host.is_some() {
+                1
+            } else {
+                cfg.hosts().len()
+            };
             let (mut rows, unreachable, mut hidden) = crate::jobs::list(
                 &cfg,
                 &Ssh,
                 host.host.as_deref(),
                 all || key_prefix.is_some(),
             )?;
+            let failed_count = unreachable
+                .iter()
+                .filter(|u| u.kind == crate::jobs::UnreachableKind::Failed)
+                .count();
             if let Some(prefix) = &key_prefix {
+                // `--key-prefix` is an authoritative lookup: a host that was
+                // reached and failed, or a key that would not read, cannot be
+                // answered with exit 0 or a printed JSON payload (SPEC § ls).
+                if let Some(u) = unreachable
+                    .iter()
+                    .find(|u| u.kind == crate::jobs::UnreachableKind::Failed)
+                {
+                    match &u.remedy {
+                        Some(remedy) => {
+                            anyhow::bail!("{}: failed ({})\n  {remedy}", u.host, u.why)
+                        }
+                        None => anyhow::bail!("{}: failed ({})", u.host, u.why),
+                    }
+                }
                 // A key that would not read may be the one asked for: "no
                 // match" there is not an answer, and a caller acting on it
                 // would start the effect again.
@@ -1370,13 +1434,24 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 rows.retain(|row| prefix.matches(row.key.as_deref()));
                 hidden = 0;
             }
+            // If every queried host failed post-check (including a single
+            // `--host H`), print only stderr diagnostics and exit 1 so callers
+            // see a clean refusal with nothing on stdout (SPEC § Remote
+            // snippets fail closed).
+            if failed_count > 0 && failed_count == queried_hosts {
+                let mut stderr = std::io::stderr().lock();
+                write_unreachable_diagnostics(&unreachable, &mut stderr);
+                return Ok(1);
+            }
             // Filters narrow an answer; they run after the guards that decide
             // whether there is one. `--running` first dropped the job whose key
             // would not read, and the guard above then saw nothing to refuse.
             if running {
                 rows.retain(|row| row.unknown.is_none() && matches!(row.state, State::Running));
             }
-            print_jobs(
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            render_jobs(
                 &rows,
                 &unreachable,
                 if running { 0 } else { hidden },
@@ -1384,8 +1459,10 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 full,
                 quiet,
                 running,
+                &mut stdout,
+                &mut stderr,
             );
-            Ok(0)
+            Ok(if failed_count > 0 { 1 } else { 0 })
         }
         Commands::Lookup { host, key } => {
             let found = crate::run::lookup(&Ssh, cfg.host(host.host.as_deref())?, &key)?;
@@ -1562,7 +1639,34 @@ fn missing_tool_hint(log_tail: &[u8]) {
     }
 }
 
-fn print_jobs(
+fn write_unreachable_diagnostics(
+    unreachable: &[crate::jobs::Unreachable],
+    err_out: &mut impl Write,
+) {
+    for host in unreachable {
+        match host.kind {
+            crate::jobs::UnreachableKind::NoMaster => {
+                let _ = writeln!(err_out, "{}: unreachable ({})", host.host, host.why);
+                if let Some(remedy) = &host.remedy {
+                    let _ = writeln!(err_out, "  {remedy}");
+                    let _ = writeln!(
+                        err_out,
+                        "  a human may need to tap a hardware key; ask rather than retrying"
+                    );
+                }
+            }
+            crate::jobs::UnreachableKind::Failed => {
+                let _ = writeln!(err_out, "{}: failed ({})", host.host, host.why);
+                if let Some(remedy) = &host.remedy {
+                    let _ = writeln!(err_out, "  {remedy}");
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_jobs(
     rows: &[crate::jobs::Row],
     unreachable: &[crate::jobs::Unreachable],
     hidden: usize,
@@ -1570,14 +1674,10 @@ fn print_jobs(
     full: bool,
     quiet: bool,
     running_only: bool,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
 ) {
-    for host in unreachable {
-        eprintln!("{}: unreachable ({})", host.host, host.why);
-        if let Some(remedy) = &host.remedy {
-            eprintln!("  {remedy}");
-            eprintln!("  a human may need to tap a hardware key; ask rather than retrying");
-        }
-    }
+    write_unreachable_diagnostics(unreachable, err_out);
     if json {
         let items = rows
             .iter()
@@ -1606,6 +1706,7 @@ fn print_jobs(
             .iter()
             .map(|host| UnreachableJson {
                 host: &host.host,
+                kind: host.kind.as_str(),
                 why: &host.why,
                 // Carry the remedy in JSON too: a script cannot parse the
                 // stderr prose, and "unreachable" without the fix is not
@@ -1613,7 +1714,8 @@ fn print_jobs(
                 remedy: host.remedy.as_deref().unwrap_or(""),
             })
             .collect();
-        println!(
+        let _ = writeln!(
+            out,
             "{}",
             serde_json::to_string(&JobsJson {
                 items,
@@ -1622,7 +1724,7 @@ fn print_jobs(
             .expect("serializing string-backed job rows cannot fail")
         );
         if rows.is_empty() && hidden == 0 && !quiet {
-            eprintln!("no jobs; next: mule run <cmd>");
+            let _ = writeln!(err_out, "no jobs; next: mule run <cmd>");
         }
         return;
     }
@@ -1630,11 +1732,14 @@ fn print_jobs(
     if rows.is_empty() {
         if !quiet {
             if running_only {
-                eprintln!("no running jobs; next: mule run <cmd>");
+                let _ = writeln!(err_out, "no running jobs; next: mule run <cmd>");
             } else if hidden == 0 {
-                eprintln!("no jobs; next: mule run <cmd>");
+                let _ = writeln!(err_out, "no jobs; next: mule run <cmd>");
             } else {
-                eprintln!("{hidden} older finished jobs hidden; next: mule ls --all");
+                let _ = writeln!(
+                    err_out,
+                    "{hidden} older finished jobs hidden; next: mule ls --all"
+                );
             }
         }
         return;
@@ -1645,8 +1750,9 @@ fn print_jobs(
     // which the age -- and `--json` already covers the machine case, so this
     // one is for a person.
     // COMMAND is last so it can run long without padding every line -- which
-    // is why `print_table` never pads its final column.
-    print_table(
+    // is why `write_table` never pads its final column.
+    let _ = write_table(
+        out,
         &["ID", "HOST", "STATE", "RC", "RUNTIME", "COMMAND"],
         &rows
             .iter()
@@ -1677,9 +1783,12 @@ fn print_jobs(
     );
     if !quiet {
         let id = &rows[0].id;
-        eprintln!("next: mule poll {id}; mule tail {id}");
+        let _ = writeln!(err_out, "next: mule poll {id}; mule tail {id}");
         if hidden > 0 {
-            eprintln!("{hidden} older finished jobs hidden; next: mule ls --all");
+            let _ = writeln!(
+                err_out,
+                "{hidden} older finished jobs hidden; next: mule ls --all"
+            );
         }
     }
 }
@@ -1839,12 +1948,14 @@ fn collapse_whitespace(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, collapse_whitespace, command_from_args, display_command, host_info,
-        looks_like_missing_tool, poll_json, swallowed_run_flags, tui_hints,
+        Cli, collapse_whitespace, collect_host_info, command_from_args, display_command, host_info,
+        looks_like_missing_tool, poll_json, render_host_info, render_jobs, swallowed_run_flags,
+        tui_hints,
     };
-    use crate::config::Config;
+    use crate::config::{Config, Host};
+    use crate::jobs::{Row, Unreachable, UnreachableKind};
     use crate::probe::State;
-    use crate::transport::{Fake, Output};
+    use crate::transport::{Fake, MuxOp, Output, Transport};
     use clap::Parser;
 
     #[test]
@@ -2039,25 +2150,92 @@ mod tests {
         fake.push(Output::ok("Linux\tx86_64\t8\t16\tnone\n"))
             .push(Output::ok("Darwin\tarm64\t10\t32\tApple GPU\n"));
 
-        host_info(&cfg, &fake, None, true).unwrap();
+        assert_eq!(host_info(&cfg, &fake, None, true).unwrap(), 0);
 
         assert_eq!(fake.scripts().len(), 2);
+    }
+
+    struct BusyThenOkFake;
+
+    impl Transport for BusyThenOkFake {
+        fn run_unlocked(&self, host: &Host, _script: &str) -> anyhow::Result<Output> {
+            if host.name == "broken" {
+                return Err(crate::errors::MuleError::SessionChannelBusy.into());
+            }
+            Ok(Output::ok("Linux\tx86_64\t8\t16\tyes\tRTX\n"))
+        }
+
+        fn mux_op(&self, _host: &Host, _op: MuxOp) -> anyhow::Result<Output> {
+            Ok(Output::ok(""))
+        }
     }
 
     #[test]
     fn host_info_keeps_working_hosts_when_another_host_probe_fails() {
         let cfg = Config::parse("[hosts.broken]\n[hosts.good]\n").unwrap();
+
+        // Non-zero exit on broken, valid probe on good.
         let fake = Fake::new();
         fake.push(Output::fail(1, "remote probe failed"))
-            .push(Output::ok("Linux\tx86_64\t8\t16\tnone\t1\n"));
+            .push(Output::ok("Linux\tx86_64\t8\t16\tyes\tRTX\n"));
+        let rows = collect_host_info(&cfg, &fake, None).unwrap();
+        assert_eq!(fake.scripts().len(), 2);
 
-        host_info(&cfg, &fake, None, true).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = render_host_info(&rows, true, &mut out, &mut err).unwrap();
+        assert_eq!(code, 1, "post-check probe failure must still exit 1");
 
-        assert_eq!(
-            fake.scripts().len(),
-            2,
-            "broken host must not prevent probing good host"
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let items = json["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], "broken");
+        assert_eq!(items[0]["master"], true);
+        assert!(items[0]["tmux"].is_null());
+        assert!(
+            items[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("remote probe failed")
         );
+        assert_eq!(items[0]["remedy"], "");
+
+        assert_eq!(items[1]["name"], "good");
+        assert_eq!(items[1]["master"], true);
+        assert_eq!(items[1]["os"], "Linux");
+        assert_eq!(items[1]["arch"], "x86_64");
+        assert_eq!(items[1]["cores"], 8);
+        assert_eq!(items[1]["ram_gb"], 16);
+        assert_eq!(items[1]["tmux"], true);
+        assert_eq!(items[1]["gpu"], "RTX");
+        assert!(
+            items[1].get("error").is_none(),
+            "healthy row must omit `error`"
+        );
+
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("broken: probe failed"), "{stderr}");
+        assert!(
+            !stderr.contains("hardware key"),
+            "probe failure must not print a handback message: {stderr}"
+        );
+
+        // Classified MuleError preserves its actionable 2nd line in `remedy`.
+        let rows = collect_host_info(&cfg, &BusyThenOkFake, None).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            render_host_info(&rows, true, &mut out, &mut err).unwrap(),
+            1
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            json["items"][0]["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("ssh -O check")
+        );
+        assert!(String::from_utf8(err).unwrap().contains("ssh -O check"));
     }
 
     #[test]
@@ -2066,7 +2244,124 @@ mod tests {
         let fake = Fake::new();
         fake.push(Output::fail(1, "remote probe failed"));
 
-        assert!(host_info(&cfg, &fake, Some("broken"), true).is_err());
+        let rows = collect_host_info(&cfg, &fake, Some("broken")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = render_host_info(&rows, true, &mut out, &mut err).unwrap();
+
+        assert_eq!(code, 1, "single-host probe failure must exit 1");
+        assert!(
+            out.is_empty(),
+            "all-failed probe must print nothing to stdout: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("remote probe failed"), "{stderr}");
+    }
+
+    struct DyingProbeFake {
+        alive: std::sync::atomic::AtomicBool,
+    }
+
+    impl Transport for DyingProbeFake {
+        fn run_unlocked(&self, _host: &Host, _script: &str) -> anyhow::Result<Output> {
+            self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(Output::fail(255, "Control socket connect failed"))
+        }
+
+        fn mux_op(&self, _host: &Host, _op: MuxOp) -> anyhow::Result<Output> {
+            if self.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Output::ok(""))
+            } else {
+                Ok(Output::fail(255, "no master"))
+            }
+        }
+    }
+
+    #[test]
+    fn host_info_degrades_mid_call_master_death_to_down_with_remedy() {
+        let cfg = Config::parse("[hosts.dying]\n").unwrap();
+        let fake = DyingProbeFake {
+            alive: std::sync::atomic::AtomicBool::new(true),
+        };
+        let rows = collect_host_info(&cfg, &fake, Some("dying")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = render_host_info(&rows, true, &mut out, &mut err).unwrap();
+
+        assert_eq!(code, 0, "mid-call master death is a handback, not exit 1");
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["items"][0]["master"], false);
+        assert!(json["items"][0].get("error").is_none());
+        assert!(
+            json["items"][0]["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("ssh -MNf")
+        );
+        assert!(String::from_utf8(err).unwrap().contains("hardware key"));
+    }
+
+    #[test]
+    fn render_jobs_distinguishes_no_master_from_failed_in_json_and_stderr() {
+        let rows = vec![Row {
+            id: "abc123".into(),
+            host: "good".into(),
+            state: State::Running,
+            age_secs: 5,
+            runtime_secs: Some(5),
+            cmd: "sleep 10".into(),
+            key: None,
+            key_unreadable: false,
+            unknown: None,
+        }];
+        let unreachable = vec![
+            Unreachable {
+                host: "down".into(),
+                kind: UnreachableKind::NoMaster,
+                why: "no control master".into(),
+                remedy: Some("run: ssh -MNf -S /tmp/down.sock down".into()),
+            },
+            Unreachable {
+                host: "broken".into(),
+                kind: UnreachableKind::Failed,
+                why: "the master is down or its one slot is held".into(),
+                remedy: Some("run ssh -O check with mule's configured ControlPath".into()),
+            },
+        ];
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        render_jobs(
+            &rows,
+            &unreachable,
+            0,
+            true,
+            false,
+            false,
+            false,
+            &mut out,
+            &mut err,
+        );
+
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 1);
+        let down = json["unreachable"].as_array().unwrap();
+        assert_eq!(down.len(), 2);
+        assert_eq!(down[0]["host"], "down");
+        assert_eq!(down[0]["kind"], "no_master");
+        assert_eq!(down[1]["host"], "broken");
+        assert_eq!(down[1]["kind"], "failed");
+        assert!(down[1]["remedy"].as_str().unwrap().contains("ssh -O check"));
+
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("down: unreachable (no control master)"));
+        assert!(stderr.contains("broken: failed (the master is down or its one slot is held)"));
+        assert_eq!(
+            stderr.matches("hardware key").count(),
+            1,
+            "only NoMaster gets the hardware-key handback line: {stderr}"
+        );
     }
 
     #[test]
