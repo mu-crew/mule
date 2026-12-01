@@ -298,6 +298,164 @@ fn list_reports_unreachable_hosts_and_visits_live_hosts_sequentially() {
     assert_eq!(calls[1].0, "zulu");
 }
 
+struct FailingHostFake {
+    fail_mode: &'static str,
+}
+
+impl Transport for FailingHostFake {
+    fn run_unlocked(&self, host: &Host, _script: &str) -> anyhow::Result<Output> {
+        if host.name == "broken" {
+            return match self.fail_mode {
+                "exit" => Ok(Output::fail(1, "cannot list the jobs under ~/.mule/jobs")),
+                "err" => Err(mule::errors::MuleError::SessionChannelBusy.into()),
+                "bad-reply" => Ok(Output::ok("bad001\tnotanumber\t1\t\t1\tdHJ1ZQ==\n")),
+                _ => unreachable!(),
+            };
+        }
+        Ok(Output::ok("goo001\t1\t1\t\t1\tdHJ1ZQ==\n"))
+    }
+
+    fn mux_op(&self, _host: &Host, _op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        Ok(Output::ok(""))
+    }
+}
+
+#[test]
+fn list_keeps_working_hosts_when_another_host_fails_after_master_check() {
+    isolate_state();
+    let cfg = Config::parse(
+        "[hosts.broken]\nsocket = \"/tmp/b\"\n\
+         [hosts.good]\nsocket = \"/tmp/g\"\n",
+    )
+    .unwrap();
+
+    for mode in ["exit", "err", "bad-reply"] {
+        let fake = FailingHostFake { fail_mode: mode };
+        let (rows, unreachable, _) = list(&cfg, &fake, None, false)
+            .unwrap_or_else(|e| panic!("mode {mode} should not hide working hosts: {e}"));
+        assert_eq!(rows.len(), 1, "mode {mode}: good host's job must be shown");
+        assert_eq!(rows[0].host, "good");
+        assert_eq!(rows[0].id, "goo001");
+        assert_eq!(unreachable.len(), 1, "mode {mode}: broken host reported");
+        assert_eq!(unreachable[0].host, "broken");
+        assert_eq!(
+            unreachable[0].kind,
+            mule::jobs::UnreachableKind::Failed,
+            "mode {mode}: post-check failure must be typed as Failed, not NoMaster"
+        );
+        assert!(
+            !unreachable[0].why.is_empty(),
+            "mode {mode}: failure reason must be reported"
+        );
+        match mode {
+            "err" => {
+                let remedy = unreachable[0]
+                    .remedy
+                    .as_deref()
+                    .expect("classified MuleError must keep its actionable second line");
+                assert!(
+                    remedy.contains("ssh -O check"),
+                    "unexpected remedy: {remedy:?}"
+                );
+            }
+            "bad-reply" => {
+                assert!(
+                    unreachable[0].why.contains("invalid digit"),
+                    "inner ParseIntError cause must survive formatting: {:?}",
+                    unreachable[0].why
+                );
+                assert!(unreachable[0].remedy.is_none());
+            }
+            _ => assert!(unreachable[0].remedy.is_none()),
+        }
+    }
+}
+
+#[test]
+fn list_marks_single_host_failure_as_failed_for_cli_refusal() {
+    isolate_state();
+    let cfg = Config::parse(
+        "[hosts.broken]\nsocket = \"/tmp/b\"\n\
+         [hosts.good]\nsocket = \"/tmp/g\"\n",
+    )
+    .unwrap();
+
+    for mode in ["exit", "err", "bad-reply"] {
+        let fake = FailingHostFake { fail_mode: mode };
+        let (rows, unreachable, _) = list(&cfg, &fake, Some("broken"), false).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(unreachable.len(), 1);
+        assert_eq!(unreachable[0].host, "broken");
+        assert_eq!(unreachable[0].kind, mule::jobs::UnreachableKind::Failed);
+    }
+}
+
+struct DyingMasterFake {
+    alive: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for DyingMasterFake {
+    fn run_unlocked(&self, host: &Host, _script: &str) -> anyhow::Result<Output> {
+        if host.name == "dying" {
+            self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Ok(Output::fail(255, "Control socket connect failed"));
+        }
+        Ok(Output::ok("goo001\t1\t1\t\t1\tdHJ1ZQ==\n"))
+    }
+
+    fn mux_op(&self, host: &Host, _op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        if host.name == "dying" && !self.alive.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Output::fail(255, "no master"));
+        }
+        Ok(Output::ok(""))
+    }
+}
+
+#[test]
+fn list_degrades_mid_call_master_death_to_no_master_with_remedy() {
+    isolate_state();
+    let cfg = Config::parse(
+        "[hosts.dying]\nsocket = \"/tmp/dying.sock\"\n\
+         [hosts.good]\nsocket = \"/tmp/good.sock\"\n",
+    )
+    .unwrap();
+
+    // Multi-host: dying host degrades to NoMaster with handback remedy, good host still listed.
+    let fake = DyingMasterFake {
+        alive: std::sync::atomic::AtomicBool::new(true),
+    };
+    let (rows, unreachable, _) = list(&cfg, &fake, None, false).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].host, "good");
+    assert_eq!(unreachable.len(), 1);
+    assert_eq!(unreachable[0].host, "dying");
+    assert_eq!(unreachable[0].kind, mule::jobs::UnreachableKind::NoMaster);
+    assert_eq!(unreachable[0].why, "no control master");
+    assert!(
+        unreachable[0]
+            .remedy
+            .as_deref()
+            .unwrap_or("")
+            .contains("ssh -MNf")
+    );
+
+    // Single-host (`--host dying`): same degradation to NoMaster with handback remedy.
+    let fake_single = DyingMasterFake {
+        alive: std::sync::atomic::AtomicBool::new(true),
+    };
+    let (rows, unreachable, _) = list(&cfg, &fake_single, Some("dying"), false).unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(unreachable.len(), 1);
+    assert_eq!(unreachable[0].kind, mule::jobs::UnreachableKind::NoMaster);
+    assert!(
+        unreachable[0]
+            .remedy
+            .as_deref()
+            .unwrap_or("")
+            .contains("ssh -MNf")
+    );
+}
+
 #[test]
 fn kill_records_rc_before_destroying_the_session() {
     let fake = Fake::new();
