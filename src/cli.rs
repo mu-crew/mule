@@ -42,6 +42,10 @@ struct HostInfoJson<'a> {
     gpu: &'a str,
     socket: String,
     remedy: &'a str,
+    /// Why probing this host failed after its master answered `-O check`.
+    /// Absent when the probe succeeded or the master was down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -658,6 +662,51 @@ struct HostInfo<'a> {
     tmux: Option<bool>,
     gpu: String,
     remedy: Option<String>,
+    error: Option<String>,
+}
+
+impl<'a> HostInfo<'a> {
+    fn down(host: &'a Host) -> Self {
+        Self {
+            host,
+            master: false,
+            os: "unknown".into(),
+            arch: "unknown".into(),
+            cores: None,
+            ram_gb: None,
+            tmux: None,
+            gpu: "unknown".into(),
+            remedy: Some(crate::errors::master_command(host)),
+            error: None,
+        }
+    }
+
+    fn failed(host: &'a Host, error: String) -> Self {
+        Self {
+            host,
+            master: true,
+            os: "unknown".into(),
+            arch: "unknown".into(),
+            cores: None,
+            ram_gb: None,
+            tmux: None,
+            gpu: "unknown".into(),
+            remedy: None,
+            error: Some(error),
+        }
+    }
+}
+
+fn probe_host<'a>(t: &dyn Transport, host: &'a Host) -> Result<HostInfo<'a>> {
+    let output = t.run(host, host_info_script())?;
+    if output.code != 0 {
+        anyhow::bail!(
+            "probing host {} failed: {}",
+            host.name,
+            output.stderr.trim()
+        );
+    }
+    Ok(parse_host_info(host, &output.text()))
 }
 
 /// Probe only on explicit `host info`: `host list` is a lock-exempt
@@ -668,38 +717,46 @@ fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: b
         Some(name) => vec![cfg.host(Some(name))?],
         None => cfg.hosts().iter().collect(),
     };
+    let multi_host = hosts.len() > 1;
     let mut rows = Vec::with_capacity(hosts.len());
     for host in hosts {
         if !t.master_alive(host) {
-            rows.push(HostInfo {
-                host,
-                master: false,
-                os: "unknown".into(),
-                arch: "unknown".into(),
-                cores: None,
-                ram_gb: None,
-                tmux: None,
-                gpu: "unknown".into(),
-                remedy: Some(crate::errors::master_command(host)),
-            });
+            rows.push(HostInfo::down(host));
             continue;
         }
-        let output = t.run(host, host_info_script())?;
-        if output.code != 0 {
-            anyhow::bail!(
-                "probing host {} failed: {}",
-                host.name,
-                output.stderr.trim()
-            );
+        match probe_host(t, host) {
+            Ok(info) => rows.push(info),
+            Err(err) => {
+                let master_gone = matches!(
+                    err.downcast_ref::<MuleError>(),
+                    Some(MuleError::NoMaster { .. })
+                ) || !t.master_alive(host);
+                if master_gone {
+                    rows.push(HostInfo::down(host));
+                } else if multi_host {
+                    // One failing host must not hide working hosts in a
+                    // multi-host probe. Single-host probes (`--host H`,
+                    // including `mu-plugin-mule`'s reach check) still fail
+                    // non-zero rather than reporting a fake handback.
+                    let text = err.to_string();
+                    let why = text.lines().next().unwrap_or(&text).trim().to_string();
+                    rows.push(HostInfo::failed(host, why));
+                } else {
+                    return Err(err);
+                }
+            }
         }
-        rows.push(parse_host_info(host, &output.text()));
     }
 
-    for row in rows.iter().filter(|row| !row.master) {
-        eprintln!("{}: unreachable (no control master)", row.host.name);
-        if let Some(remedy) = &row.remedy {
-            eprintln!("  {remedy}");
-            eprintln!("  a human may need to tap a hardware key; ask rather than retrying");
+    for row in &rows {
+        if !row.master {
+            eprintln!("{}: unreachable (no control master)", row.host.name);
+            if let Some(remedy) = &row.remedy {
+                eprintln!("  {remedy}");
+                eprintln!("  a human may need to tap a hardware key; ask rather than retrying");
+            }
+        } else if let Some(err) = &row.error {
+            eprintln!("{}: probe failed ({err})", row.host.name);
         }
     }
 
@@ -718,6 +775,7 @@ fn host_info(cfg: &Config, t: &dyn Transport, host_filter: Option<&str>, json: b
                 gpu: &row.gpu,
                 socket: row.host.socket.to_string_lossy().into_owned(),
                 remedy: row.remedy.as_deref().unwrap_or(""),
+                error: row.error.as_deref(),
             })
             .collect::<Vec<_>>();
         println!(
@@ -854,6 +912,7 @@ fn parse_host_info<'a>(host: &'a Host, text: &str) -> HostInfo<'a> {
         tmux,
         gpu,
         remedy: None,
+        error: None,
     }
 }
 
@@ -1983,6 +2042,31 @@ mod tests {
         host_info(&cfg, &fake, None, true).unwrap();
 
         assert_eq!(fake.scripts().len(), 2);
+    }
+
+    #[test]
+    fn host_info_keeps_working_hosts_when_another_host_probe_fails() {
+        let cfg = Config::parse("[hosts.broken]\n[hosts.good]\n").unwrap();
+        let fake = Fake::new();
+        fake.push(Output::fail(1, "remote probe failed"))
+            .push(Output::ok("Linux\tx86_64\t8\t16\tnone\t1\n"));
+
+        host_info(&cfg, &fake, None, true).unwrap();
+
+        assert_eq!(
+            fake.scripts().len(),
+            2,
+            "broken host must not prevent probing good host"
+        );
+    }
+
+    #[test]
+    fn host_info_still_fails_when_the_only_requested_host_probe_fails() {
+        let cfg = Config::parse("[hosts.broken]\n[hosts.good]\n").unwrap();
+        let fake = Fake::new();
+        fake.push(Output::fail(1, "remote probe failed"));
+
+        assert!(host_info(&cfg, &fake, Some("broken"), true).is_err());
     }
 
     #[test]

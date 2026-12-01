@@ -298,6 +298,76 @@ fn list_reports_unreachable_hosts_and_visits_live_hosts_sequentially() {
     assert_eq!(calls[1].0, "zulu");
 }
 
+struct FailingHostFake {
+    fail_mode: &'static str,
+}
+
+impl Transport for FailingHostFake {
+    fn run_unlocked(&self, host: &Host, _script: &str) -> anyhow::Result<Output> {
+        if host.name == "broken" {
+            return match self.fail_mode {
+                "exit" => Ok(Output::fail(1, "cannot list the jobs under ~/.mule/jobs")),
+                "err" => Err(mule::errors::MuleError::SessionChannelBusy.into()),
+                "bad-reply" => Ok(Output::ok("not-a-valid-row\n")),
+                _ => unreachable!(),
+            };
+        }
+        Ok(Output::ok("goo001\t1\t1\t\t1\tdHJ1ZQ==\n"))
+    }
+
+    fn mux_op(&self, _host: &Host, _op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        Ok(Output::ok(""))
+    }
+}
+
+#[test]
+fn list_keeps_working_hosts_when_another_host_fails_after_master_check() {
+    isolate_state();
+    let cfg = Config::parse(
+        "[hosts.broken]\nsocket = \"/tmp/b\"\n\
+         [hosts.good]\nsocket = \"/tmp/g\"\n",
+    )
+    .unwrap();
+
+    for mode in ["exit", "err", "bad-reply"] {
+        let fake = FailingHostFake { fail_mode: mode };
+        let (rows, unreachable, _) = list(&cfg, &fake, None, false)
+            .unwrap_or_else(|e| panic!("mode {mode} should not hide working hosts: {e}"));
+        assert_eq!(rows.len(), 1, "mode {mode}: good host's job must be shown");
+        assert_eq!(rows[0].host, "good");
+        assert_eq!(rows[0].id, "goo001");
+        assert_eq!(unreachable.len(), 1, "mode {mode}: broken host reported");
+        assert_eq!(unreachable[0].host, "broken");
+        assert!(
+            !unreachable[0].why.is_empty(),
+            "mode {mode}: failure reason must be reported"
+        );
+        assert!(
+            unreachable[0].remedy.is_none(),
+            "mode {mode}: non-master failure must not invent a handback remedy"
+        );
+    }
+}
+
+#[test]
+fn list_still_fails_when_the_only_requested_host_errors() {
+    isolate_state();
+    let cfg = Config::parse(
+        "[hosts.broken]\nsocket = \"/tmp/b\"\n\
+         [hosts.good]\nsocket = \"/tmp/g\"\n",
+    )
+    .unwrap();
+
+    for mode in ["exit", "err", "bad-reply"] {
+        let fake = FailingHostFake { fail_mode: mode };
+        let err = list(&cfg, &fake, Some("broken"), false);
+        assert!(
+            err.is_err(),
+            "mode {mode}: explicit single-host listing must still fail closed"
+        );
+    }
+}
+
 #[test]
 fn kill_records_rc_before_destroying_the_session() {
     let fake = Fake::new();

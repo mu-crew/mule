@@ -60,8 +60,9 @@ pub fn list(
     let mut unreachable = Vec::new();
     let mut hidden = 0;
 
-    // Each host takes the same ticket lock, so parallel calls would only queue
-    // at the lock while making error reporting and ordering less predictable.
+    // Hosts are visited in config order for predictable output; each host has
+    // its own per-host ticket lock (`{host}.lock`).
+    let multi_host = hosts.len() > 1;
     for host in hosts {
         if !transport.master_alive(host) {
             unreachable.push(Unreachable {
@@ -71,17 +72,54 @@ pub fn list(
             });
             continue;
         }
-        let output = transport.run(host, &list_script(host))?;
-        if output.code != 0 {
-            bail!(
-                "listing jobs on {} failed: {}",
-                host.name,
-                output.stderr.trim()
-            );
+        match list_host(transport, host, all) {
+            Ok((host_rows, host_hidden)) => {
+                rows.extend(host_rows);
+                hidden += host_hidden;
+            }
+            Err(err) => {
+                let master_gone = matches!(
+                    err.downcast_ref::<crate::errors::MuleError>(),
+                    Some(crate::errors::MuleError::NoMaster { .. })
+                ) || !transport.master_alive(host);
+                if master_gone {
+                    unreachable.push(Unreachable {
+                        host: host.name.clone(),
+                        why: "no control master".into(),
+                        remedy: Some(crate::errors::master_command(host)),
+                    });
+                } else if multi_host {
+                    // One failing host must not hide working hosts in a
+                    // multi-host listing. Single-host listings still fail
+                    // closed (SPEC § ls).
+                    let text = err.to_string();
+                    let why = text.lines().next().unwrap_or(&text).trim().to_string();
+                    unreachable.push(Unreachable {
+                        host: host.name.clone(),
+                        why,
+                        remedy: None,
+                    });
+                } else {
+                    return Err(err);
+                }
+            }
         }
-        hidden += parse_rows(host, &output.text(), all, &mut rows)?;
     }
     Ok((rows, unreachable, hidden))
+}
+
+fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<Row>, usize)> {
+    let output = transport.run(host, &list_script(host))?;
+    if output.code != 0 {
+        bail!(
+            "listing jobs on {} failed: {}",
+            host.name,
+            output.stderr.trim()
+        );
+    }
+    let mut host_rows = Vec::new();
+    let host_hidden = parse_rows(host, &output.text(), all, &mut host_rows)?;
+    Ok((host_rows, host_hidden))
 }
 
 /// One round trip, and a bounded number of processes regardless of job count.
