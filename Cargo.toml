@@ -5,7 +5,7 @@
 name = "mule-cli"
 version = "0.7.3"
 edition = "2024"
-description = "Remote jobs, files and agent tools over one SSH connection it never holds."
+description = "Durable remote SSH jobs, files and agent tools — close your laptop, jobs keep running."
 license = "MIT"
 repository = "https://github.com/mu-crew/mule"
 homepage = "https://github.com/mu-crew/mule"

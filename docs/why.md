@@ -1,9 +1,20 @@
 # Why mule exists, and which jobs belong in it
 
-## Why a plain SSH command fails
+## Why plain SSH breaks for long-running work
 
-One connection to the host carries one session channel. A long command holds it
-for its whole run, and everything else is refused:
+Running a long command with `ssh host make` ties the job's life to your SSH
+connection. Two things go wrong immediately:
+
+1. **Close your laptop and the job is gone.** Sleep, a Wi-Fi switch, or a VPN
+   drop kills the pipe — taking the build with it, or leaving an orphan whose
+   logs and exit code you can no longer get back. The manual workaround (SSH in,
+   start `tmux`, name a session, redirect stdout/stderr to a file, remember to
+   capture `$?`, reattach later) is tedious for humans and brittle for scripts
+   and agents.
+2. **A held session blocks everything else.** On hosts that cap sessions per
+   connection (`MaxSessions 1`), one long command holds the only channel for its
+   entire run, and every other tool's `ssh` fails with an error that looks like
+   bad credentials:
 
 ```
   your machine                        host (MaxSessions 1)
@@ -21,16 +32,18 @@ for its whole run, and everything else is refused:
 Measured with `MaxSessions 1`: five concurrent calls produced **1 success out of
 5** ungated, **5 out of 5** gated.
 
-mule opens a *second* connection on its own `ControlPath` and uses it only for
-sub-second calls -- dispatch the job detached, then read the artifacts it leaves
-behind. The channel is free again before the work starts, and other tools are on
-other connections, so neither side takes the other's slot.
+## How mule fixes both
+
+mule uses a private SSH control master on its own `ControlPath` and touches it
+only for sub-second calls: dispatch the job detached under a private `tmux`
+server on the host, then later read the log and exit code it leaves on disk.
 
 ```
-  your machine                        host (MaxSessions 1)
+  your machine                        host
   +--------------+                    +----------------------+
   | mule run make|--- 125ms --------->| tmux -> make (12 min)|
   |              |<-- job id ---------|          |           |
+  | (laptop shut)|                    |          | (runs on) |
   | git fetch    |===================>|          v           |
   | rsync        |===================>|   log, rc on disk    |
   | collector    |===================>|          |           |
@@ -40,9 +53,15 @@ other connections, so neither side takes the other's slot.
   ---> mule's own connection    ===> everyone else's, uncontended
 ```
 
-Measured on the capped host: while a multi-minute job ran through mule, a
-concurrent plain `ssh dev` still succeeded. That coexistence is the promise:
-long work uses mule's private connection while ordinary tools keep theirs.
+That gives you both properties at once:
+
+- **Durability.** The job outlives your laptop, your terminal, and the SSH
+  connection. Reopen the master later and `mule ls`, `mule tail`, and
+  `mule wait` still return the full log and exact exit code.
+- **Zero contention.** The SSH channel is free again before the work starts,
+  and other tools stay on their own connections. Measured on a `MaxSessions 1`
+  host: while a multi-minute job ran through mule, a concurrent plain `ssh dev`
+  still succeeded.
 
 ## Which jobs belong here
 
@@ -68,9 +87,9 @@ existing master.
 
 | Command | Use mule? |
 | --- | --- |
-| Test suite, build, long-running script | Yes. Minutes of held channel starves every other tool. |
-| Anything that must survive a dropped connection | Yes. That is the only way to get an exit code back later. |
-| Several long commands at once | Yes. Ungated, 1 of 5 concurrent calls succeeded. |
+| Anything that must survive a closed laptop, dropped VPN, or dead SSH link | Yes. The job keeps running and you get the log and real exit code back later. |
+| Test suite, build, migration, long-running script | Yes. No tmux babysitting, and minutes of held channel won't starve other tools. |
+| Several long commands at once | Yes. Runs in parallel cleanly; ungated on `MaxSessions 1`, only 1 of 5 succeeded. |
 | A transfer between the host and a *third* machine | Yes. Both endpoints are remote. |
 | `git rev-parse`, a status poll, a state collector | Usually direct. Use mule if refusal can look like success: 8 concurrent bare `rev-parse` polls returned 1 sha and 7 empty results; mule dispatched all 8. |
 | A transfer to or from *this* machine | No. A job cannot reach its dispatcher. |

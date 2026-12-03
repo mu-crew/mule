@@ -1,18 +1,23 @@
 # mule
 
-On a host that allows one SSH session per connection (`MaxSessions 1`), a long
-remote command holds that session, and every other tool's ssh fails with an
-error that looks like bad credentials. `mule` keeps one private connection per
-host and never holds it: each job runs detached under a private tmux server on
-the host, and file reads and writes go over short `mule serve` batches. The
-build runs; `git fetch` keeps working.
+Durable long-running jobs over SSH. Start a build, test suite, migration, or
+script on a remote host, close your laptop, switch Wi-Fi, or drop VPN — the job
+keeps running detached under a private `tmux` server on the host, capturing its
+output and real exit code on disk. Reconnect later and `mule ls`, `mule tail`,
+or `mule wait` picks up right where you left off. No manual `ssh` + `tmux` +
+log-redirect ceremony.
 
-Three ways in: the `mule` CLI for jobs; [mu](https://github.com/mu-crew/mu)'s
-plugin for remote workers; and a [pi](https://github.com/earendil-works/pi)
-extension that keeps your agent local while its tools work on the remote tree.
+Because every dispatch and poll is a sub-second call over a private SSH control
+master that `mule` never holds open, you can run many long jobs in parallel
+without blocking `git fetch`, `rsync`, or choking on `MaxSessions 1` hosts
+(measured on a capped host: 5 concurrent plain `ssh` calls, 1 succeeded; through
+`mule`, 5 of 5). File reads and writes go over short `mule serve` batches.
 
-Measured on a capped host: 5 concurrent plain ssh calls, 1 succeeded; through
-mule, 5 of 5. [Why, with diagrams, and which jobs belong here](docs/why.md).
+Three ways in: standalone `mule` CLI for everyday remote jobs (zero agent setup
+required); [mu](https://github.com/mu-crew/mu)'s plugin for remote workers; and
+a [pi](https://github.com/earendil-works/pi) extension that keeps your agent
+local while its tools work on the remote tree.
+[Why, with diagrams, and which jobs belong here](docs/why.md).
 
 ## Install
 
@@ -65,20 +70,22 @@ Details in [pi/README.md](pi/README.md).
 ## 30-second demo
 
 ```console
-$ mule run 'printf "starting\n"; sleep 2; printf "done\n"'
+$ mule run 'cargo test --workspace'
 f61454
+# ... close your laptop, switch networks, come back later ...
+$ mule ls
 $ mule poll f61454
 running
 $ mule wait f61454; echo $?
 0
 $ mule tail f61454
-starting
-done
 ```
 
-`mule run --wait` combines dispatch, live output and the job's exit code. mule's
-flags go before the command. `--tui` runs a full-screen program, and murmur
-shows jobs as crew.
+`mule run --wait` combines dispatch, live output and the job's exit code (if
+your connection drops while waiting, the remote job keeps going). mule's flags
+go before the command. Also supports timeouts (`--max-secs`), idempotent
+dispatch (`--key`), and full-screen TUI jobs (`--tui`), and murmur shows jobs
+as crew.
 
 ## Exit 3 needs a human. Stop and ask.
 
@@ -95,7 +102,7 @@ for the whole job: the failure mule exists to remove.
 
 | Doc | For |
 | --- | --- |
-| [docs/why.md](docs/why.md) | The session cap, measurements, which jobs to route through mule |
+| [docs/why.md](docs/why.md) | Why plain SSH breaks (dropped links + session caps), measurements, which jobs belong here |
 | [docs/usage.md](docs/usage.md) | TUI jobs, the job's shell, output, timeouts, cleanup, exit codes, `--strict-codes`, the mu plugin |
 | [pi/README.md](pi/README.md) | The pi extension: remote workspace tools, policy, setup |
 | [SPEC.md](SPEC.md) | Design, invariants, failure behaviour, reproducing the cap locally |
