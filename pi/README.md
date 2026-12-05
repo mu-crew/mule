@@ -77,7 +77,10 @@ atomic replace.
 Detached commands use keyed dispatch and `poll --json`. Repeating the same
 session/tool-call ID reattaches; a new call (including a new `!` invocation)
 gets a new key. Completed commands return the bounded tail, not live output.
-Keyed artifacts are retained by mule until explicitly removed.
+New Pi jobs opt in to pruning seven days after completion. A later Mule
+dispatch removes the job and releases its key. Running jobs and jobs without
+a confirmed exit stay available; older jobs started without expiry are
+unchanged. The local Pi transcript is independent of this cleanup.
 
 ## Policy
 
@@ -97,8 +100,9 @@ Keyed artifacts are retained by mule until explicitly removed.
   (never `run --key`, which would start one), and watches it: a message
   says the job is still running and must not be run again, and a second
   one carries its exit code and output when it ends. A call whose job
-  never started is left alone, and a reported result is not reported
-  again on the next reopen. If the master drops while a job is watched,
+  is missing may have expired or never started. Pi reports that the result
+  is unavailable and does not rerun the command. A reported result is not
+  reported again on the next reopen. If the master drops while a job is watched,
   the user is told and the job runs on; the watch resumes on the next
   workspace call that succeeds (never on a timer), and the result is still
   reported once. With

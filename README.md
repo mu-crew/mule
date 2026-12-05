@@ -45,6 +45,26 @@ Rerun `mule init` and run the SSH command it prints for your host. mule never
 opens the control master itself: it can require a hardware-key tap. Without
 it, a job command exits 3 and prints the command again.
 
+## 30-second demo
+
+```console
+$ mule run 'cargo test --workspace'
+f61454
+# ... close your laptop, switch networks, come back later ...
+$ mule ls
+$ mule poll f61454
+running
+$ mule wait f61454; echo $?
+0
+$ mule tail f61454
+```
+
+`mule run --wait` combines dispatch, live output and the job's exit code (if
+your connection drops while waiting, the remote job keeps going). mule's flags
+go before the command. Also supports timeouts (`--max-secs`), idempotent
+dispatch (`--key`), and full-screen TUI jobs (`--tui`). See the
+[usage guide](docs/usage.md) for choosing a command and cleaning up jobs.
+
 ## Use it from mu
 
 `mu-plugin-mule` is mule's plugin for mu: mu runs `exec` and persistent `lease`
@@ -67,26 +87,6 @@ ls run on the host while the agent loop, its session and its credentials stay
 on your machine. mu starts this for you with `mu agent spawn --mule`.
 Details in [pi/README.md](pi/README.md).
 
-## 30-second demo
-
-```console
-$ mule run 'cargo test --workspace'
-f61454
-# ... close your laptop, switch networks, come back later ...
-$ mule ls
-$ mule poll f61454
-running
-$ mule wait f61454; echo $?
-0
-$ mule tail f61454
-```
-
-`mule run --wait` combines dispatch, live output and the job's exit code (if
-your connection drops while waiting, the remote job keeps going). mule's flags
-go before the command. Also supports timeouts (`--max-secs`), idempotent
-dispatch (`--key`), and full-screen TUI jobs (`--tui`), and murmur shows jobs
-as crew.
-
 ## Exit 3 needs a human. Stop and ask.
 
 Exit 3 means the control master is missing, and opening one can need a physical
@@ -103,7 +103,7 @@ for the whole job: the failure mule exists to remove.
 | Doc | For |
 | --- | --- |
 | [docs/why.md](docs/why.md) | Why plain SSH breaks (dropped links + session caps), measurements, which jobs belong here |
-| [docs/usage.md](docs/usage.md) | TUI jobs, the job's shell, output, timeouts, cleanup, exit codes, `--strict-codes`, the mu plugin |
+| [docs/usage.md](docs/usage.md) | Start a job, reconnect, read its output and exit code, and clean up |
 | [pi/README.md](pi/README.md) | The pi extension: remote workspace tools, policy, setup |
 | [SPEC.md](SPEC.md) | Design, invariants, failure behaviour, reproducing the cap locally |
 | [RELEASING.md](RELEASING.md) | Cutting a release |

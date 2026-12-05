@@ -33,7 +33,13 @@ impl Dispatched {
 
 /// Build the exact script handed to ssh, including prune and the advisory
 /// count, so `exec` can check its size without touching the transport.
-pub(crate) fn dispatch_script(host: &Host, job: &Job, key: Option<&JobKey>) -> String {
+pub(crate) fn dispatch_script(
+    host: &Host,
+    job: &Job,
+    key: Option<&JobKey>,
+    expire_key: bool,
+) -> String {
+    let dir = crate::wrapper::state_dir(&job.id);
     // The key is written before `new-session`, so no job ever runs without
     // the key that names it: a lookup that finds no key has proved no job
     // holds it.
@@ -49,10 +55,11 @@ pub(crate) fn dispatch_script(host: &Host, job: &Job, key: Option<&JobKey>) -> S
             // Inside the dispatch's guard, after its `pending`: a key write
             // that fails rolls back with the rest, never leaving the key held
             // by a dir that will not start.
-            format!(
-                "printf '%s\\n' {key} > {dir}/key && ",
-                dir = crate::wrapper::state_dir(&job.id)
-            ),
+            if expire_key {
+                format!("printf '%s\\n' {key} > {dir}/key && : > {dir}/expire-key && ")
+            } else {
+                format!("printf '%s\\n' {key} > {dir}/key && ")
+            },
         ),
         None => (String::new(), String::new()),
     };
@@ -86,10 +93,11 @@ pub fn dispatch(
     host: &Host,
     job: Job,
     key: Option<&JobKey>,
+    expire_key: bool,
     warnings: &mut dyn Write,
 ) -> Result<Dispatched> {
     crate::errors::require_master(transport, host)?;
-    let script = dispatch_script(host, &job, key);
+    let script = dispatch_script(host, &job, key, expire_key);
 
     // The retrospective count shares the measured 0s dispatch round trip. A
     // pre-flight warning would double both ssh round trips and lock cycles for

@@ -99,7 +99,7 @@ pub fn preflight(host: &Host, id: &JobId, request: &Request) -> Result<()> {
 }
 
 fn check_size(host: &Host, job: &Job) -> Result<()> {
-    let size = crate::run::dispatch_script(host, job, None).len();
+    let size = crate::run::dispatch_script(host, job, None, false).len();
     if size > MAX_DISPATCH_BYTES {
         bail!(
             "command too large for one dispatch ({size} bytes of remote script, limit \
@@ -125,7 +125,7 @@ fn exec_job(host: &Host, id: JobId, request: &Request) -> Job {
 pub fn start(transport: &dyn Transport, host: &Host, id: JobId, request: &Request) -> Result<()> {
     let job = exec_job(host, id, request);
     check_size(host, &job)?;
-    crate::run::dispatch(transport, host, job, None, &mut std::io::sink()).map(drop)
+    crate::run::dispatch(transport, host, job, None, false, &mut std::io::sink()).map(drop)
 }
 
 /// Wait for the job, print its output, remove it, and return the exit code.

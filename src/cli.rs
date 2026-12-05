@@ -261,13 +261,16 @@ pub enum Commands {
         /// For a caller that must survive its own crash without starting a
         /// job twice. K is stored as the job's `key` file and listed by
         /// `ls --json` (`--key-prefix` finds it); the id is still generated.
-        /// The check and the start are one locked round trip. A job keeps its
-        /// key until `rm`, at any state: a finished job's key returns that
+        /// The check and the start are one locked round trip. An ordinary job
+        /// keeps its key until `rm`: a finished job's key returns that
         /// job, not a new one. With --lease, a job found by its key is held
         /// as `--attach` would hold it, whatever its state, and --job-file
         /// names it. K is 1-128 characters of A-Z a-z 0-9 . _ -.
         #[arg(long, value_name = "K", conflicts_with = "attach")]
         key: Option<crate::key::JobKey>,
+        /// With --key: allow pruning the finished job and its key after seven days
+        #[arg(long, requires = "key", conflicts_with = "lease")]
+        expire_key: bool,
         /// With --lease: LOCAL:REMOTE unix sockets to forward; repeatable
         #[arg(long, value_name = "LOCAL:REMOTE", requires = "lease")]
         forward_unix: Vec<String>,
@@ -1129,6 +1132,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             job_file,
             attach,
             key,
+            expire_key,
             forward_unix,
             wait,
             strict_codes,
@@ -1194,6 +1198,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                     mode,
                 },
                 key.as_ref(),
+                expire_key,
                 &mut std::io::stderr(),
             );
             match dispatched {

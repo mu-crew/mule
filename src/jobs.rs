@@ -535,7 +535,10 @@ const ORPHAN_KEEP_MULTIPLIER: u32 = 4;
 
 pub fn prune(host: &Host) -> String {
     let orphan_days = host.keep_days.saturating_mul(ORPHAN_KEEP_MULTIPLIER);
-    // Two passes, because the two states have different horizons.
+    // Opted-in keys age from rc, so a long job still gets a full
+    // recovery window. Ordinary keys never enter age-based cleanup. Probe
+    // candidate files in a subshell so one unreadable record only spares
+    // that job. A failed shared probe still stops the expiry pass.
     //
     // A `running` job has no `rc`, so the orphan pass would match it by age
     // alone. Skip live `mule-{id}` sessions: keep_days can be 1, which makes
@@ -543,9 +546,9 @@ pub fn prune(host: &Host) -> String {
     //
     // Deleting is the one act here that cannot be undone, so every delete needs
     // a proof and anything less stops the whole prune, deleting nothing more
-    // ([`crate::remote`]): a dir goes only with its `key` seen not to exist (a
-    // keyed job is never pruned: its key must keep returning it), and either an
-    // `rc` read as a regular file (done) or, for an orphan, `rc` seen absent,
+    // ([`crate::remote`]): in the ordinary passes a dir goes only with its
+    // `key` seen not to exist, and either an `rc` read as a regular file
+    // (done) or, for an orphan, `rc` seen absent,
     // `cmd` present and neither session in a list tmux gave. A `find -exec
     // test` that failed used to read as "no key" and delete a keyed job. Runs
     // in a subshell, so a stop ends the prune and never the dispatch it rides
@@ -556,6 +559,22 @@ pub fn prune(host: &Host) -> String {
     format!(
         "( {prelude}mule_socket={socket}; root={JOBS_ROOT}; \
            if mule_absent \"$root\" \"jobs root\"; then exit 0; fi; \
+           ( expired=$(find \"$root\" -mindepth 2 -maxdepth 2 -name expire-key -type f -mmin +10079) \
+             || mule_u \"cannot list expiring keys\"; \
+           checked_sessions=; \
+           if [ -n \"$expired\" ]; then mule_now; cutoff=$((REPLY - 604800)); fi; \
+           printf '%s\\n' \"$expired\" | while IFS= read -r marker; do \
+             [ -n \"$marker\" ] || continue; \
+             d=${{marker%/expire-key}}; id=${{d##*/}}; rc=\"$d/rc\"; \
+             ( mule_regular \"$rc\" rc && mule_regular \"$marker\" \
+               && mule_absent \"$d/pending\" || exit 1; \
+               mule_mtime \"$rc\"; [ \"$REPLY\" -le \"$cutoff\" ] || exit 1; \
+               mule_read \"$d/key\" key; mule_read \"$rc\" rc; mule_digits rc \
+             ) || continue; \
+             if [ -z \"$checked_sessions\" ]; then mule_sessions; checked_sessions=1; fi; \
+             if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
+             rm -rf \"$d\" || mule_u \"cannot remove $d\"; \
+           done ) || :; \
            old=$(find \"$root\" -mindepth 1 -maxdepth 1 -type d -mtime +{keep}) \
              || mule_u \"cannot list old jobs\"; \
            printf '%s\\n' \"$old\" | while IFS= read -r d; do \

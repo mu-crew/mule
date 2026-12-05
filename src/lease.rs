@@ -273,7 +273,7 @@ pub fn start_keyed(
         metadata: request.metadata.clone(),
         mode: JobMode::Tui,
     };
-    let dispatched = crate::run::dispatch(t, host, job, key, warnings);
+    let dispatched = crate::run::dispatch(t, host, job, key, false, warnings);
     on_dispatch(None);
     match dispatched? {
         Dispatched::New(_) => Ok(owned),

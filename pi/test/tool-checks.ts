@@ -369,6 +369,8 @@ const checks = {
 			await s.bang("true");
 			await s.run("ls", { path: "src" });
 			assert.deepEqual(keys().slice(from).map((key) => key.replace(/(?:[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/, "")), ["mu.machine-1.7.pi-", "mu.machine-1.7.pi-user-", "mu.machine-1.7.pi-"]);
+			const policy = readFileSync(join(dir, "runs"), "utf8").trim().split("\n").slice(from).map((line) => JSON.parse(line).expireKey);
+			assert.deepEqual(policy, [true, true, true], "all detached workspace calls opt in to key expiry");
 			await s.stop();
 			process.env.MULE_PI_JOB_PREFIX = "bad prefix/";
 			const bad = enabled();
@@ -401,12 +403,15 @@ const checks = {
 			const before = calls().length;
 			const reopened = register(`fixture:${root}`, {}, {}, branch);
 			await reopened.start();
-			await waitFor("the reattach notice", () => reopened.messages.length > 0);
-			assert.match(reopened.messages[0].content, new RegExp(`toolu_lost[\\s\\S]*job ${job} kept running[\\s\\S]*Do not run it again`));
+			await waitFor("the reattach notice", () => reopened.messages.some((m) => m.details?.job === job));
+			assert.match(reopened.messages.find((m) => m.details?.job === job)!.content, new RegExp(`toolu_lost[\\s\\S]*job ${job} kept running[\\s\\S]*Do not run it again`));
 			writeFileSync(gate, "");
-			await waitFor("the reattached result", () => reopened.messages.length > 1);
-			assert.match(reopened.messages[1].content, /exited with code 4[\s\S]*lost answer/);
-			assert.deepEqual(reopened.messages[1].details, { toolCallId: "toolu_lost", job, exitCode: 4 });
+			await waitFor("the reattached result", () => reopened.messages.some((m) => m.details?.exitCode === 4));
+			const result = reopened.messages.find((m) => m.details?.exitCode === 4)!;
+			assert.match(result.content, /exited with code 4[\s\S]*lost answer/);
+			assert.deepEqual(result.details, { toolCallId: "toolu_lost", job, exitCode: 4 });
+			await waitFor("the unavailable result", () => reopened.messages.some((m) => m.details?.unavailable === true));
+			assert.match(reopened.messages.find((m) => m.details?.unavailable === true)!.content, /toolu_never[\s\S]*expired[\s\S]*was not rerun/);
 			assert.equal(readFileSync(join(dir, "lost-count"), "utf8"), "ran\n", "watched, never run again");
 			assert.equal(readFileSync(join(dir, "runs"), "utf8"), runs, "nothing dispatched: not the lost call, not the one never started");
 			assert.equal(calls().slice(before).match(/^lookup$/gm)?.length, 2, "one lookup per call without a result");
@@ -418,9 +423,9 @@ const checks = {
 			// make to finish, then stop, and name every key it asked for.
 			const after = calls().length;
 			const never = jobKey("fixture-session", "toolu_never", prefix);
-			const again = register(`fixture:${root}`, {}, {}, [...branch.slice(0, 3), { type: "custom_message", customType: "mule-reattach", details: reopened.messages[1].details }]);
+			const again = register(`fixture:${root}`, {}, {}, [...branch.slice(0, 3), { type: "custom_message", customType: "mule-reattach", details: result.details }]);
 			await again.start();
-			await waitFor("the never-started call's lookup", () => calls().slice(after).includes(`lookup-done ${never}\n`));
+			await waitFor("the never-started call's lookup", () => again.messages.length > 0);
 			await again.stop();
 			// stop aborts the watch but does not drain lookups already started:
 			// wait until every lookup that began has finished before counting.
@@ -428,7 +433,8 @@ const checks = {
 			await waitFor("every started lookup to finish", () => count(/^lookup-key /gm) === count(/^lookup-done /gm));
 			const looked = calls().slice(after).match(/^lookup-key .*$/gm)?.map((line) => line.slice("lookup-key ".length));
 			assert.deepEqual(looked, [never], "only the call never started is looked up, never the reported one");
-			assert.deepEqual(again.messages, [], "the reported result is not reported again");
+			assert.equal(again.messages.length, 1, "the recovered job result is not reported again");
+			assert.equal(again.messages[0].details?.toolCallId, "toolu_never");
 
 			// The master drops while a reattached job is watched: the user is
 			// told, nothing retries in the background, and the next workspace
@@ -649,7 +655,8 @@ esac
 		for (const [code, message] of [[3, /ssh -MNf fixture/], [1, /Fixture startup I\/O failure/]] as const) {
 			const down = join(dir, "down");
 			writeFileSync(down, String(code));
-			const s = enabled();
+			const branch: unknown[] = [];
+			const s = register(`fixture:${root}`, {}, {}, branch);
 			const beforeStart = calls();
 			await s.start();
 			assert.equal(calls().slice(beforeStart.length), "exec\n");
@@ -671,12 +678,18 @@ esac
 			assert.equal(calls().slice(beforeRetry.length), "exec\n", "loop_mu needs no remote startup");
 			rmSync(down);
 			const beforeRecovery = calls();
+			const id = "toolu_current";
+			const command = "pwd -P";
+			branch.push({ type: "message", message: { role: "assistant", content: [
+				{ type: "toolCall", name: "bash", id, arguments: { command } },
+			] } });
 			const [text, bash] = await Promise.all([
-				s.run("read", { path: "shared.txt" }), s.bang("pwd -P"),
+				s.run("read", { path: "shared.txt" }), s.run("bash", { command }, { id }),
 			]);
 			assert.match(text, /remote text/);
-			assert.equal(bash, root);
+			assert.equal(bash.trim(), root);
 			const recovery = calls().slice(beforeRecovery.length);
+			assert.doesNotMatch(recovery, /^lookup$/m, "startup retry must not look up this turn's active call");
 			assert.equal(recovery.match(/^exec$/gm)?.length, 1, "one root probe");
 			assert.equal(recovery.match(/^serve:read$/gm)?.length, 2, "one AGENTS read, one tool read");
 			assert.match(s.statuses.at(-1)!, /fixture:.*remote/);

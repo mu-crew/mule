@@ -31,7 +31,7 @@ if (verb === "exec") {
 	// Detached like mule: the job outlives this process, and a key names
 	// the job it first started, at any state.
 	const key = flag("--key");
-	appendFileSync(join(dir, "runs"), `${JSON.stringify({ key, maxSecs: flag("--max-secs") })}\n`);
+	appendFileSync(join(dir, "runs"), `${JSON.stringify({ key, maxSecs: flag("--max-secs"), expireKey: args.includes("--expire-key") })}\n`);
 	mkdirSync(join(dir, "keys"), { recursive: true });
 	if (key && existsSync(join(dir, "keys", key))) {
 		console.log(readFileSync(join(dir, "keys", key), "utf8"));
