@@ -3,7 +3,7 @@
 # suffix. Both targets below are still named `mule`, so nothing a user types
 # changes.
 name = "mule-cli"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 description = "Durable remote SSH jobs, files and agent tools — close your laptop, jobs keep running."
 license = "MIT"

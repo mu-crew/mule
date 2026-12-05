@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.7.4] — 2026-12-05
+
+### Added
+
+- New `pi --mule` jobs opt in to seven days of retention after completion.
+  Running or uncertain jobs, existing jobs, and ordinary `run --key` jobs
+  are unchanged.
+
+### Fixed
+
+- Pi recovery checks only calls interrupted before the session opened.
+  If the result is gone, Pi reports it without rerunning the command.
+- A failed host probe no longer hides results from other hosts in `mule ls`
+  and `mule host info`.
+
+### Changed
+
+- The README and usage guide lead with standalone SSH jobs and keep agent
+  setup under integrations.
+
 ## [0.7.3] — 2026-11-26
 
 ### Changed

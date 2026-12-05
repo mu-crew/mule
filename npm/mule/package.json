@@ -1,6 +1,6 @@
 {
   "name": "@mu-crew/mule",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Durable remote SSH jobs, files and agent tools — close your laptop, jobs keep running",
   "license": "MIT",
   "repository": {
@@ -26,9 +26,9 @@
     "prepack": "node ../../scripts/npm-pi.js"
   },
   "optionalDependencies": {
-    "@mu-crew/mule-linux-x64": "0.7.3",
-    "@mu-crew/mule-linux-arm64": "0.7.3",
-    "@mu-crew/mule-darwin-arm64": "0.7.3"
+    "@mu-crew/mule-linux-x64": "0.7.4",
+    "@mu-crew/mule-linux-arm64": "0.7.4",
+    "@mu-crew/mule-darwin-arm64": "0.7.4"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
