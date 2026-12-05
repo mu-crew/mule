@@ -1,5 +1,37 @@
 # Using mule
 
+## Start a job and come back to it
+
+Set up a host and open its SSH master using the command printed by
+`mule init` (see [Set up a host](../README.md#set-up-a-host)). Then run:
+
+```sh
+mule run --host build 'cargo test --workspace'
+# Prints a job ID, for example f61454. You can disconnect now.
+```
+
+The job runs on `build` even if your terminal closes or the SSH connection
+drops. Reopen the master if needed, then use the job ID to check on it:
+
+```sh
+mule ls --host build                     # find the ID again if needed
+mule tail --host build f61454             # recent output, even while running
+mule wait --host build f61454             # waits and returns the job's exit code
+printf 'exit: %s\n' "$?"
+```
+
+Choose how long you want the local command to wait and whether you need the
+job's artifacts afterward:
+
+| Command | Use it when |
+| --- | --- |
+| `mule run` | You want the job ID now and will collect the result later. |
+| `mule run --wait` | You want live output and the exit code now, with the job still available afterward. A dropped connection doesn't stop the job. |
+| [`mule exec`](#running-a-command-and-waiting-exec) | You need a short synchronous command with separate stdout and stderr. Mule removes the job after collecting the result. |
+
+Hosts store the job's log and exit status. See [Listing and cleanup](#listing-and-cleanup)
+for what Mule retains and how to remove it.
+
 ## Flags go before the command
 
 mule's own flags go **before** the command, because everything after the first
@@ -11,27 +43,20 @@ flags there. Use `--` when the command takes a flag mule also has:
 mule run -- ls --all
 ```
 
-## Agent metadata
-
-By default, the job command receives `MU_MANAGED_AGENT=1` and
-`MU_AGENT_NAME=mule-<job-id>`. If the caller has a non-empty `MU_WORKSTREAM`,
-mule forwards it unchanged, so murmur shows the job as crew. Use
-`mule run --human <cmd>` to omit all three variables for an ad-hoc agent.
-
 ## TUI jobs
 
 Commands that need a terminal use explicit TUI mode:
 
 ```sh
-id=$(mule run --tui 'pi --approve')
+id=$(mule run --tui 'top')
 mule tail "$id"                 # current screen, or final saved screen
 mule tail --transcript "$id"    # raw terminal transcript, explicitly
 ```
 
-TUI dispatch prints pasteable [`muster`](https://github.com/mu-crew/muster) `pick-and-connect`, `mu agent spawn`, and
-`mule kill --rm` commands on stderr. A mu worker uses `run --lease` instead
-(below): its pane is the job's life, not a viewer. `tail -f` refuses TUI jobs because a redraw
-stream is not a useful log; use the screen or attach through the muster agents view instead.
+`tail -f` refuses TUI jobs because a stream of redraws is not a useful log.
+Use `mule tail` to see the screen, or follow the printed
+[`muster`](https://github.com/mu-crew/muster) hint to interact with the pane.
+Use `mule kill --rm "$id"` to stop the job and remove its saved state.
 
 ## The job's shell
 
@@ -98,6 +123,11 @@ distinguish it from an ordinary failure. This is separate from
 running.
 
 ## Listing and cleanup
+
+Ordinary finished jobs age out after `keep_days` (14 days by default),
+when a later dispatch runs cleanup. Unkeyed orphans are kept for four times
+as long. Running jobs do not age out. Keyed jobs follow the separate rules
+below.
 
 `mule ls` shows the last 24 hours plus anything running or orphaned; `--all`
 reaches further back. Its `RUNTIME` column is elapsed time for running jobs,
@@ -182,10 +212,15 @@ says `key K already names job <id>; nothing was dispatched` on stderr, and
 starts nothing. Otherwise it dispatches as usual and stores the key with the
 job. The id is still generated. The key is 1-128 characters of `A-Z a-z 0-9
 . _ -`, compared as a string (`01` and `1` are two keys), and stays with the
-job until `mule rm`: prune never removes a keyed job, at any age. If the
-lookup cannot be completed (a `key` that will not read, say), the dispatch
-refuses rather than risk a second run. It works with `--wait`, `--tui` and
-`--lease`.
+job until `mule rm` by default, regardless of age. If a key cannot be read,
+the dispatch refuses rather than risk a second run. Keys work with `--wait`,
+`--tui` and `--lease`.
+
+Pass `--expire-key` at dispatch to let a later dispatch prune the finished
+job and release its key seven days after completion. This is an opt-in per
+job and does not work with `--lease`. The key can start a new job once pruned.
+Use it only if your caller can stop replaying a call after the recovery
+window. Existing keys are not changed.
 
 `mule ls --json --key-prefix P` lists the keyed jobs whose key starts with
 `P`, at any age (the 24-hour window does not apply), each with its `key`. A
@@ -227,87 +262,6 @@ that recorded forward too: leaving it in the master's table would let the next
 `forward` of the LOCAL put a second REMOTE on it, which wedges the table.
 Concurrent `forward`/`unforward` of the same LOCAL take turns on a local lock;
 different LOCALs never wait on each other.
-
-## Holding a job for a pane's life: `run --lease`
-
-```sh
-mule run --lease [--host H] [--cwd D] [--human] [--max-secs S] \
-  --job-file F [--forward-unix LOCAL:REMOTE ...] -- <cmd>
-```
-
-For a local pane whose life must be the job's. `mu-plugin-mule` serves this as
-mu's bound `lease` job kind (tmux-backed views, file handle, built-in `ctl`
-channel; see [As a mu plugin](#as-a-mu-plugin-mu-plugin-mule)), and the verb
-also works directly or from a mu lease template profile. It is `run --tui` plus
-a foreground holder, and holds no session in between: a probe per tick (1s
-settling to 5s) over mule's own connection.
-
-- **The id is in `F` before the job exists** (one line, mode 0600, written
-  atomically). If the write fails, nothing is dispatched (exit 1). The stop is
-  always `mule rm --host H $(cat F)`, even if the lease died a moment after
-  writing it.
-- **Forwards** each `--forward-unix` as `mule forward` does, straight away
-  (REMOTE need not exist yet), and re-forwards when LOCAL is removed or
-  replaced, or the master is replaced.
-- **Exits with the job.** The job's own code when it ends; 1 if it is missing;
-  5 if orphaned. On the way out it prints the final screen and unforwards.
-- **A lost master does not end it.** It prints once `master for H is gone; a
-  human must run: ssh -MNf …`, keeps checking every 5s, and re-forwards when the
-  master is back. Exit 3 happens only at startup, before anything is dispatched.
-- **SIGHUP/SIGINT/SIGTERM** (including a pane hangup) attempt to cancel the
-  forwards, hand cleanup to a detached `mule rm`, and exit 129/130/143.
-  The stop retries for up to 10 minutes and records failure in
-  `F.<id>.stop-failed`. `kill -9` bypasses cleanup. For proof, use the id in
-  `F` and require `mule rm <id> --host H` to succeed on the intended host.
-- **The pane shows** a status line (job, host, state, forwards, the
-  `muster pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-<id>` attach command and the stop command)
-  and mirrors the remote screen for 30s after the first forward, then only on
-  a change of state and at exit. Keystrokes are not forwarded; attach through
-  the muster agents view to interact.
-
-```sh
-mule run --host box --lease --human --cwd '~/w' --job-file /tmp/w1.job \
-  --forward-unix /tmp/w1.sock:/home/me/.mu/w1.sock -- env K=v sh -c 'pi'
-```
-
-With `--key K`, a lease whose key already names a job holds that job instead
-of starting one: `F` names it, and the lease ends with its code (at once, for
-a finished one). The key is claimed before `F` is written, so `F` only ever
-names the job holding `K`: two leases racing with one key both hold the one
-job, and both job files name it.
-
-### Reattaching to a running job
-
-```sh
-mule run --lease --attach <id> [--host H] --job-file F [--forward-unix LOCAL:REMOTE ...]
-```
-
-Puts a new carrier pane on a job whose lease died while the job ran on (a
-`kill -9`, or a hangup whose stop could not reach the host). mu's `agent
-reattach` runs it from the host's `attach` template. Nothing is dispatched:
-it is a lease minus the start.
-
-- **Refuses before holding or changing anything.** Exit 3 with no master.
-  Exit 1 if the job is not running (`mule: job <id> is not running (done 0 |
-  orphan | missing)`) or the probe fails.
-- **`F` is never replaced.** Missing, it is written (0600, atomic, never over
-  a file that appeared meanwhile). Naming `<id>`, it is kept. Naming another
-  job, empty, or unreadable: exit 1, `F` untouched.
-- **An old stop is fenced off.** If the dead lease left a stop retrying (for
-  instance waiting for a master), the attach waits out an attempt in flight,
-  then moves the job's stop fence; that old stop then exits without touching
-  the job, even once its master returns. The attach's own signal stop still
-  works.
-- **Then it holds exactly like a lease**: same pane output, exit codes and
-  signal stop.
-
-The first forward replaces what the dead carrier left: a stale listener for
-the same spec, a LOCAL file that was deleted while the master still holds the
-forward, or forwards lost with a replaced master. It cannot repair a wedged
-forwarding table (only `ssh -O exit` and a new master do), nor a surviving
-forward to a different REMOTE whose record is gone. Then the pane prints the
-error and keeps holding, and whatever connects to LOCAL (mu's ctl handshake)
-fails; restart the master and attach again.
 
 ## Running a command and waiting: `exec`
 
@@ -488,7 +442,100 @@ message from commands that need a live master; `mule host list` instead reports
 the host down and succeeds. The bundled `mule` and cleanup executable beside the running binary
 come before `PATH`. Remote commands are not resolved this way.
 
-## As a mu plugin: `mu-plugin-mule`
+## Integrations
+
+See the [Pi workspace guide](../pi/README.md) for `pi --mule`. No agent
+installation is needed to use the standalone CLI.
+
+### Agent metadata
+
+By default, the job command receives `MU_MANAGED_AGENT=1` and
+`MU_AGENT_NAME=mule-<job-id>`. If the caller has a non-empty `MU_WORKSTREAM`,
+mule forwards it unchanged, so murmur shows the job as crew. Use
+`mule run --human <cmd>` to omit all three variables for a command that should run without agent metadata.
+
+### Holding a job for a pane's life: `run --lease`
+
+```sh
+mule run --lease [--host H] [--cwd D] [--human] [--max-secs S] \
+  --job-file F [--forward-unix LOCAL:REMOTE ...] -- <cmd>
+```
+
+For a local pane whose life must be the job's. `mu-plugin-mule` serves this as
+mu's bound `lease` job kind (tmux-backed views, file handle, built-in `ctl`
+channel; see [As a mu plugin](#as-a-mu-plugin-mu-plugin-mule)), and the verb
+also works directly or from a mu lease template profile. It is `run --tui` plus
+a foreground holder, and holds no session in between: a probe per tick (1s
+settling to 5s) over mule's own connection.
+
+- **The id is in `F` before the job exists** (one line, mode 0600, written
+  atomically). If the write fails, nothing is dispatched (exit 1). The stop is
+  always `mule rm --host H $(cat F)`, even if the lease died a moment after
+  writing it.
+- **Forwards** each `--forward-unix` as `mule forward` does, straight away
+  (REMOTE need not exist yet), and re-forwards when LOCAL is removed or
+  replaced, or the master is replaced.
+- **Exits with the job.** The job's own code when it ends; 1 if it is missing;
+  5 if orphaned. On the way out it prints the final screen and unforwards.
+- **A lost master does not end it.** It prints once `master for H is gone; a
+  human must run: ssh -MNf …`, keeps checking every 5s, and re-forwards when the
+  master is back. Exit 3 happens only at startup, before anything is dispatched.
+- **SIGHUP/SIGINT/SIGTERM** (including a pane hangup) attempt to cancel the
+  forwards, hand cleanup to a detached `mule rm`, and exit 129/130/143.
+  The stop retries for up to 10 minutes and records failure in
+  `F.<id>.stop-failed`. `kill -9` bypasses cleanup. For proof, use the id in
+  `F` and require `mule rm <id> --host H` to succeed on the intended host.
+- **The pane shows** a status line (job, host, state, forwards, the
+  `muster pick-and-connect --mode agents  # (tmux: prefix a) ctrl-g shows crew, select mule-<id>` attach command and the stop command)
+  and mirrors the remote screen for 30s after the first forward, then only on
+  a change of state and at exit. Keystrokes are not forwarded; attach through
+  the muster agents view to interact.
+
+```sh
+mule run --host box --lease --human --cwd '~/w' --job-file /tmp/w1.job \
+  --forward-unix /tmp/w1.sock:/home/me/.mu/w1.sock -- env K=v sh -c 'pi'
+```
+
+With `--key K`, a lease whose key already names a job holds that job instead
+of starting one: `F` names it, and the lease ends with its code (at once, for
+a finished one). The key is claimed before `F` is written, so `F` only ever
+names the job holding `K`: two leases racing with one key both hold the one
+job, and both job files name it.
+
+#### Reattaching to a running job
+
+```sh
+mule run --lease --attach <id> [--host H] --job-file F [--forward-unix LOCAL:REMOTE ...]
+```
+
+Puts a new carrier pane on a job whose lease died while the job ran on (a
+`kill -9`, or a hangup whose stop could not reach the host). mu's `agent
+reattach` runs it from the host's `attach` template. Nothing is dispatched:
+it is a lease minus the start.
+
+- **Refuses before holding or changing anything.** Exit 3 with no master.
+  Exit 1 if the job is not running (`mule: job <id> is not running (done 0 |
+  orphan | missing)`) or the probe fails.
+- **`F` is never replaced.** Missing, it is written (0600, atomic, never over
+  a file that appeared meanwhile). Naming `<id>`, it is kept. Naming another
+  job, empty, or unreadable: exit 1, `F` untouched.
+- **An old stop is fenced off.** If the dead lease left a stop retrying (for
+  instance waiting for a master), the attach waits out an attempt in flight,
+  then moves the job's stop fence; that old stop then exits without touching
+  the job, even once its master returns. The attach's own signal stop still
+  works.
+- **Then it holds exactly like a lease**: same pane output, exit codes and
+  signal stop.
+
+The first forward replaces what the dead carrier left: a stale listener for
+the same spec, a LOCAL file that was deleted while the master still holds the
+forward, or forwards lost with a replaced master. It cannot repair a wedged
+forwarding table (only `ssh -O exit` and a new master do), nor a surviving
+forward to a different REMOTE whose record is gone. Then the pane prints the
+error and keeps holding, and whatever connects to LOCAL (mu's ctl handshake)
+fails; restart the master and attach again.
+
+### As a mu plugin: `mu-plugin-mule`
 
 `mu-plugin-mule` is a second binary in this package. It serves
 [mu](https://github.com/mu-crew/mu)'s plugin protocol (v1) over stdio, so a mu
@@ -565,7 +612,7 @@ Limits and fences:
   the in-flight RPC children and their `ssh` helpers. The bound lease is
   run by its own view, not by the RPC process.
 
-### Lease jobs
+#### Lease jobs
 
 `job.start` returns the interactive launcher, not a job ID. The view runs
 `mule run --lease --key`, using mu's command, working directory and remote

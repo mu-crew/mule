@@ -46,7 +46,14 @@ fn dispatch(
     k: &JobKey,
     cmd: &str,
 ) -> anyhow::Result<Dispatched> {
-    mule::run::dispatch(t, host, job(fresh, cmd), Some(k), &mut std::io::sink())
+    mule::run::dispatch(
+        t,
+        host,
+        job(fresh, cmd),
+        Some(k),
+        false,
+        &mut std::io::sink(),
+    )
 }
 
 fn job(fresh: &str, cmd: &str) -> Job {
@@ -514,6 +521,7 @@ fn the_real_listing_carries_the_key_and_none_for_an_unkeyed_job() {
         &host,
         job("d00002", "sleep 30"),
         None,
+        false,
         &mut std::io::sink(),
     )
     .unwrap();

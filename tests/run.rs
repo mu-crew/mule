@@ -38,7 +38,7 @@ fn dispatch(
         metadata: JobMetadata::Human,
         mode: JobMode::Pipe,
     };
-    mule::run::dispatch(t, &host, job, None, warnings).map(Dispatched::into_id)
+    mule::run::dispatch(t, &host, job, None, false, warnings).map(Dispatched::into_id)
 }
 
 fn host() -> mule::config::Host {

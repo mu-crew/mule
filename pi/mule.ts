@@ -33,7 +33,7 @@ const REMOTE_BASH = Symbol.for("@mu-crew/remote-bash");
 
 type Entry = {
 	type: string; message?: { role?: string; content?: unknown; toolCallId?: string };
-	customType?: string; details?: { toolCallId?: unknown; exitCode?: unknown };
+	customType?: string; details?: { toolCallId?: unknown; exitCode?: unknown; unavailable?: unknown };
 };
 
 /**
@@ -47,7 +47,8 @@ export function interruptedBashCalls(branch: Entry[]) {
 	// reopen would report it again.
 	const answered = new Set(branch.flatMap((entry) => {
 		if (entry.message?.role === "toolResult" && entry.message.toolCallId) return [entry.message.toolCallId];
-		const reported = entry.type === "custom_message" && entry.customType === "mule-reattach" && entry.details?.exitCode !== undefined;
+		const reported = entry.type === "custom_message" && entry.customType === "mule-reattach"
+			&& (entry.details?.exitCode !== undefined || entry.details?.unavailable === true);
 		return reported && typeof entry.details?.toolCallId === "string" ? [entry.details.toolCallId] : [];
 	}));
 	const calls: { id: string; command: string }[] = [];
@@ -196,6 +197,11 @@ export default function (pi: ExtensionAPI) {
 			return { ops, root, router, agents: agents?.toString("utf8") };
 		};
 		const sessionKey = (id: string) => jobKey(ctx.sessionManager.getSessionId(), id, prefix);
+		// Startup can finish from inside a tool call. Only recover calls
+		// already interrupted when this session opened, never this turn's calls.
+		const interruptedAtStart = new Set(
+			interruptedBashCalls((ctx.sessionManager.getBranch?.() ?? []) as Entry[]).map(({ id }) => id),
+		);
 		let reattaching: Promise<void> | undefined;
 		watching?.abort();
 		const watch = watching = new AbortController();
@@ -216,7 +222,7 @@ export default function (pi: ExtensionAPI) {
 		};
 		const reattach = async (ops: MuleServeBackend) => {
 			const lost = interruptedBashCalls((ctx.sessionManager.getBranch?.() ?? []) as Entry[])
-				.filter(({ id }) => !watched.has(id) && !reported.has(id));
+				.filter(({ id }) => interruptedAtStart.has(id) && !watched.has(id) && !reported.has(id));
 			await Promise.all(lost.map(async ({ id, command }) => {
 				watched.add(id);
 				let job: string | undefined;
@@ -224,8 +230,16 @@ export default function (pi: ExtensionAPI) {
 					// Look up, never `run --key`: that would start a job the
 					// lost call may never have dispatched.
 					job = await ops.lookup(sessionKey(id));
-					if (!job || watch.signal.aborted) return;
+					if (watch.signal.aborted) return;
 					const what = `bash call ${id}${command ? ` (\`${command.length > 200 ? `${command.slice(0, 200)}...` : command}\`)` : ""}`;
+					if (!job) {
+						reported.add(id);
+						pi.sendMessage({
+							customType: "mule-reattach", display: true, details: { toolCallId: id, unavailable: true },
+							content: `No retained Mule job was found on ${host} for interrupted ${what}. The job may have expired or never started. The command was not rerun.`,
+						}, { deliverAs: "steer" });
+						return;
+					}
 					if (!announced.has(id)) {
 						announced.add(id);
 						ctx.ui.notify(`mule: reattached to job ${job} on ${host}, from ${what} before Pi restarted`, "info");

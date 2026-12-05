@@ -381,6 +381,96 @@ fn a_keyed_job_is_kept_out_of_age_prune_until_rm() {
     assert_ne!(fresh, id);
 }
 
+#[test]
+fn expiring_keys_age_from_completion_and_keep_live_jobs() {
+    if skip() {
+        return;
+    }
+    let host = ShimHost::new("rg-expire-key");
+    let dispatch = |key| {
+        let out = host.mule(&["run", "--quiet", "--key", key, "--expire-key", "true"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let age = |path: &Path| {
+        assert!(
+            std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let id = dispatch("pi.expiring");
+    let dir = host.jobs().join(&id);
+    let session = format!("mule-{id}");
+    wait_until("rc", 10, || dir.join("rc").exists());
+    wait_until("session to end", 10, || !host.tmux.has_session(&session));
+    age(&dir.join("expire-key"));
+    age(&dir);
+    assert_eq!(dispatch("pi.expiring"), id, "a recent rc protects the key");
+
+    age(&dir.join("rc"));
+    assert!(
+        host.tmux
+            .command(&["new-session", "-d", "-s", &session, "sleep 30"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        dispatch("pi.expiring"),
+        id,
+        "a live session protects the key"
+    );
+    assert!(
+        host.tmux
+            .command(&["kill-session", "-t", &session])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let broken_tmux = tool("tmux", "#!/bin/sh\necho cannot query tmux >&2\nexit 1\n");
+    let out = with_tool(
+        &host,
+        &broken_tmux,
+        &[
+            "run",
+            "--quiet",
+            "--key",
+            "pi.expiring",
+            "--expire-key",
+            "true",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), id, "an unverified session protects the key");
+    assert_ne!(dispatch("pi.expiring"), id, "a finished key can expire");
+    assert!(!dir.exists(), "expiry removes the full job directory");
+
+    let uncertain = dispatch("pi.uncertain");
+    let uncertain_dir = host.jobs().join(&uncertain);
+    let ordinary = stdout(&host.mule(&["run", "--quiet", "true"]));
+    let ordinary_dir = host.jobs().join(&ordinary);
+    for (job, path) in [(&uncertain, &uncertain_dir), (&ordinary, &ordinary_dir)] {
+        wait_until("rc", 10, || path.join("rc").exists());
+        wait_until("session to end", 10, || {
+            !host.tmux.has_session(&format!("mule-{job}"))
+        });
+    }
+    std::fs::write(uncertain_dir.join("rc"), "").unwrap();
+    age(&uncertain_dir.join("rc"));
+    age(&uncertain_dir.join("expire-key"));
+    age(&ordinary_dir);
+    dispatch("pi.trigger");
+    assert!(uncertain_dir.exists(), "an unreadable result must be kept");
+    assert!(
+        !ordinary_dir.exists(),
+        "an uncertain keyed job must not block unkeyed pruning"
+    );
+}
+
 // -- low: SPEC describes the lookup the code runs --------------------------------
 
 #[test]
