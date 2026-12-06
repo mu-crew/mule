@@ -48,16 +48,8 @@
 
           strictDeps = true;
 
-          # Integration tests check ancestor ownership up to `/` (uid 65534 in
-          # the Nix sandbox) and spawn tmux/sshd; run unit tests here and the
-          # full suite via `nix develop -c cargo test --locked`.
-          cargoTestFlags = [ "--lib" ];
-
-          preCheck = ''
-            export HOME="$(mktemp -d)"
-            export XDG_STATE_HOME="$(mktemp -d)"
-            export XDG_CONFIG_HOME="$(mktemp -d)"
-          '';
+          # Full test suite runs in CI via nix develop.
+          doCheck = false;
 
           meta = {
             description = "Durable remote SSH jobs, files and agent tools";
