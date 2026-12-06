@@ -198,10 +198,18 @@ fn check_trust(
         meta.mode() & 0o022 == 0,
         "{path} is group- or world-writable\nnext: reinstall mule into a user-owned directory with both binaries mode 0755"
     );
-    // Match mu's getuid(), including when the path names a symlink.
-    if meta.uid() == unsafe { libc::getuid() } {
+    // Match mu's trust check: accept binaries owned by the current user or
+    // root (e.g. Nix store / system installs), as long as they are not
+    // group/world-writable and are executable by this user.
+    let my_uid = unsafe { libc::getuid() };
+    if meta.uid() == my_uid || meta.uid() == 0 {
+        let exec_bit = if meta.uid() == 0 && my_uid != 0 {
+            0o001
+        } else {
+            0o100
+        };
         ensure!(
-            meta.mode() & 0o100 != 0,
+            meta.mode() & exec_bit != 0,
             "{path} is not executable by you\nnext: run `chmod u+x {}` and rerun `mule init`",
             shell_quote(&plugin.to_string_lossy())
         );

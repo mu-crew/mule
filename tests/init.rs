@@ -38,13 +38,14 @@ impl Install {
             r#"
 case "$*" in
     'plugin list --json')
-        if [ -f "$HOME/registry" ]; then /bin/cat "$HOME/registry";
+        if [ -f "$HOME/registry" ]; then
+            while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/registry"
         else printf '{"ok":true,"data":{"items":[],"count":0},"next":null}\n'; fi ;;
     'plugin add mule -- '*)
         [ "$#" = 5 ]
         [ "$5" = "$HOME/bin/mu-plugin-mule" ]
-        version=$(/bin/cat "$HOME/version")
-        schema=$(/bin/cat "$HOME/schema")
+        IFS= read -r version < "$HOME/version" || true
+        IFS= read -r schema < "$HOME/schema" || true
         printf '{"ok":true,"data":{"items":[{"name":"mule","argv":["%s"],"version":"%s","schemaDigest":"%s"}],"count":1},"next":null}\n' \
             "$5" "$version" "$schema" > "$HOME/registry"
         echo add >> "$HOME/adds" ;;
@@ -132,8 +133,8 @@ fn adds_on_first_run_and_refreshes_only_when_version_or_schema_changes() {
         r#"
 IFS= read -r request
 case "$request" in *initialize*) ;; *) exit 42 ;; esac
-version=$(/bin/cat "$HOME/version")
-schema=$(/bin/cat "$HOME/schema")
+IFS= read -r version < "$HOME/version" || true
+IFS= read -r schema < "$HOME/schema" || true
 printf '{"jsonrpc":"2.0","id":1,"result":{"plugin":{"name":"mule","version":"%s"},"schema":"%s"}}\n' "$version" "$schema"
 "#,
     );
@@ -161,24 +162,26 @@ printf '{"jsonrpc":"2.0","id":1,"result":{"plugin":{"name":"mule","version":"%s"
 }
 
 #[test]
-fn refuses_a_root_owned_target_with_a_copy_remedy() {
+fn accepts_a_root_owned_non_writable_target() {
     let root_owned = Path::new("/bin/sh");
-    if unsafe { libc::getuid() } == fs::metadata(root_owned).unwrap().uid() {
-        // A root-run suite cannot use this system executable as a foreign owner.
+    if fs::metadata(root_owned).unwrap().uid() != 0 {
         return;
     }
     let h = Install::new();
     h.fake_mu();
+    fs::write(h.0.join("version"), "1.0.0").unwrap();
+    fs::write(h.0.join("schema"), "sha256:one").unwrap();
     symlink(root_owned, h.0.join("bin/mu-plugin-mule")).unwrap();
     let out = h.init(&[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(9), "{stderr}");
-    assert!(stderr.contains("not owned by you"), "{stderr}");
     assert!(
-        stderr.contains("install -m 0755") && stderr.contains("next:"),
-        "{stderr}"
+        !stderr.contains("not owned by you"),
+        "root-owned target should pass trust check: {stderr}"
     );
-    assert!(!h.0.join("adds").exists());
+    assert!(
+        h.0.join("adds").exists(),
+        "root-owned target should reach mu plugin add: {stderr}"
+    );
 }
 
 #[test]

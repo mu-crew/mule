@@ -22,7 +22,7 @@ local while its tools work on the remote tree.
 ## Install
 
 ```sh
-npm i -g @mu-crew/mule
+npm i -g @mu-crew/mule       # or: nix profile add github:mu-crew/mule (also exposes overlays.default)
 mule init
 ```
 
@@ -32,8 +32,8 @@ Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or `cargo install mule-cli`
 Run `mule init` after installing or upgrading. It seeds the config if missing,
 prints the master command for each host (it opens none), and registers the
 bundled `mu-plugin-mule` with [mu](https://github.com/mu-crew/mu) if `mu` is
-on `PATH`. It creates no mu host profiles. mu requires a plugin you own; use a
-user-owned install or follow the copy commands `mule init` prints.
+on `PATH`. It creates no mu host profiles. mu requires a plugin owned by you or
+root (such as a Nix store install) that is not group- or world-writable.
 
 ## Set up a host
 

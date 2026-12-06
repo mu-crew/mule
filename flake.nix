@@ -96,7 +96,7 @@
               pkgs.zsh
               pkgs.ripgrep
               pkgs.fd
-              pkgs.nodejs_24
+              pkgs.nodejs_26
             ]
             ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.procps;
           };
