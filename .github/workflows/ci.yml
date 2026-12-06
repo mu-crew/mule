@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   # release.yml calls this, so a tag cannot publish without passing the gate.
   workflow_call:
 
@@ -29,54 +30,55 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      # Layers 2 and 3 skip when tmux or /usr/sbin/sshd is missing, so a bare
-      # runner would pass while testing nothing those layers exist for.
-      # Install both so CI runs them.
-      - name: Install Rust and Pi test fixtures (Linux)
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      # Layer 3 tests invoke /usr/sbin/sshd directly, so install openssh-server
+      # on Linux. Everything else (rustc, tmux, zsh, rg, fd, procps, node 24)
+      # comes from the Nix devShell.
+      - name: Install openssh-server (Linux)
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux openssh-server zsh ripgrep fd-find procps
-          sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
-      - uses: actions/setup-node@v5
-        if: runner.os == 'Linux'
-        with:
-          node-version: '24.14.0'
+        run: sudo apt-get update && sudo apt-get install -y openssh-server
       - name: Install standalone Pi (Linux)
         if: runner.os == 'Linux'
         run: |
-          npm install --global @earendil-works/pi-coding-agent@1.6.0
-          echo "MULE_TEST_PI=$(command -v pi)" >> "$GITHUB_ENV"
+          nix develop -c env NPM_CONFIG_PREFIX="$RUNNER_TEMP/npm-global" \
+            npm install --global @earendil-works/pi-coding-agent@1.6.0
+          echo "MULE_TEST_PI=$RUNNER_TEMP/npm-global/bin/pi" >> "$GITHUB_ENV"
       - name: Test Pi routing and tool registration (Linux)
         if: runner.os == 'Linux'
-        run: node --test pi/routing.test.ts pi/tools.test.ts
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
-        run: brew install tmux
-      - name: Rust toolchain
-        run: rustup component add rustfmt clippy
+        run: nix develop -c node --test pi/routing.test.ts pi/tools.test.ts
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      # Fail, rather than skip, if the installs above did not take.
-      - run: cargo test --locked
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - name: Rust gate
         env:
+          # Fail, rather than skip, if tmux or /usr/sbin/sshd is missing.
           MULE_REQUIRE_LAYERS: "1"
+        run: |
+          nix develop -c bash -euc '
+            cargo fmt --check
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked
+          '
+      - name: Check flake formatting
+        if: runner.os == 'Linux'
+        run: nix fmt -- --check flake.nix
+      - name: Build and check the Nix package
+        if: runner.os == 'Linux'
+        run: nix flake check --print-build-logs --max-jobs 2 --cores 2
 
-  # Build with the rust-version Cargo.toml claims. It is read from the file
-  # so the claim and the check cannot drift apart. The first run of this job
-  # found the claim was 1.85 while let-chains need 1.88.
+  # Build with the rust-version Cargo.toml claims (read by flake.nix so the
+  # claim and the check cannot drift apart).
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Install the declared toolchain
-        run: |
-          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-          echo "MSRV=$msrv" >> "$GITHUB_ENV"
-          rustup toolchain install "$msrv" --profile minimal
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +"$MSRV" check --all-targets --locked
+        with:
+          key: msrv-${{ hashFiles('flake.lock') }}
+      - run: nix develop .#msrv -c cargo check --all-targets --locked
 
   # The crate ships only the `include` list in Cargo.toml. Catch a missing file
   # here rather than on release day.
@@ -84,5 +86,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo publish --dry-run --locked
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: nix develop -c cargo publish --dry-run --locked

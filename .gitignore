@@ -5,3 +5,4 @@
 
 # Copied from pi/ by scripts/npm-pi.js at pack time
 /npm/mule/pi/
+.direnv/
