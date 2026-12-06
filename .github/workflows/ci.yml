@@ -56,6 +56,11 @@ jobs:
           MULE_REQUIRE_LAYERS: "1"
         run: |
           nix develop -c bash -euc '
+            if [ "$(uname)" = Darwin ]; then
+              d=$(mktemp -d)
+              ln -s /usr/bin/stat "$d/stat"
+              export PATH="$d:$PATH"
+            fi
             cargo fmt --check
             cargo clippy --all-targets --locked -- -D warnings
             cargo test --locked
