@@ -119,6 +119,14 @@ impl Sshd {
         //   UsePAM no                    - PAM needs privilege
         //   StrictModes no               - the temp dir is world-writable
         //   Password/KbdInteractive no   - key auth only, so nothing prompts
+        // Forward the test runner's PATH so Nix devShell tools (tmux, fd, rg,
+        // zsh) remain reachable inside non-interactive SSH sessions, where
+        // sshd otherwise resets PATH to /usr/bin:/bin.
+        let set_env_path = std::env::var("PATH")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("SetEnv \"PATH={}\"\n", p.replace('"', "\\\"")))
+            .unwrap_or_default();
         let config = format!(
             "Port {port}\n\
              ListenAddress 127.0.0.1\n\
@@ -130,7 +138,8 @@ impl Sshd {
              StrictModes no\n\
              PasswordAuthentication no\n\
              KbdInteractiveAuthentication no\n\
-             AcceptEnv XDG_STATE_HOME\n",
+             AcceptEnv XDG_STATE_HOME\n\
+             {set_env_path}",
             dir = dir.display()
         );
         let config_path = dir.join("sshd_config");
