@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.7.5] — 2026-12-08
+
+### Added
+
+- `mule init --replace`: explicitly update an existing `mule` plugin registration in `mu` in place, and automatically replace `/nix/store/.../mu-plugin-mule` registrations when upgrading via Nix (rejecting `.`/`..` traversal paths).
+- Nix package exposes `share/pi/mule` and resolves `$out/bin/mule` natively without npm platform packages.
+
 ## [0.7.4] — 2026-12-05
 
 ### Added
