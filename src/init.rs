@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -156,7 +156,19 @@ fn register(mu: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
 
 /// True when `new` differs from `old` only by the Nix store path of the plugin.
 fn is_nix_store_upgrade(old: &[String], new: &[String]) -> bool {
-    let store = |s: &String| s.starts_with("/nix/store/") && s.ends_with("/mu-plugin-mule");
+    // Component-wise, so `/nix/store/../../home/...` (lexically matching,
+    // resolving outside the store) is not mistaken for a Nix registration.
+    let store = |s: &String| {
+        let c: Vec<Component> = Path::new(s).components().collect();
+        // `components()` silently drops interior `.`, so look at the raw text too.
+        !s.split('/').any(|seg| seg == "." || seg == "..")
+            && c.len() >= 5
+            && c[0] == Component::RootDir
+            && c[1] == Component::Normal("nix".as_ref())
+            && c[2] == Component::Normal("store".as_ref())
+            && c[3..].iter().all(|x| matches!(x, Component::Normal(_)))
+            && c[c.len() - 1] == Component::Normal("mu-plugin-mule".as_ref())
+    };
     old.len() == new.len()
         && !old.is_empty()
         && old[1..] == new[1..]
@@ -298,5 +310,12 @@ mod tests {
             &v(&["/nix/store/x/other"])
         ));
         assert!(!is_nix_store_upgrade(&[], &[]));
+        for bad in [
+            "/nix/store/../../home/u/.local/bin/mu-plugin-mule",
+            "/nix/store/./foo/bin/mu-plugin-mule",
+        ] {
+            assert!(!is_nix_store_upgrade(&v(&[bad]), &v(&[new])));
+            assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[bad])));
+        }
     }
 }
