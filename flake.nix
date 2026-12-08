@@ -32,6 +32,8 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./src
+              ./pi
+              ./npm/mule/package.json
               ./tests
               ./Cargo.toml
               ./Cargo.lock
@@ -47,6 +49,18 @@
           };
 
           strictDeps = true;
+
+          # Expose the pi extension as a package directory so
+          # `pi install <profile>/share/pi/mule` needs no node or npm.
+          postInstall = ''
+            pi=$out/share/pi/mule
+            mkdir -p $pi/pi
+            install -m 0644 npm/mule/package.json $pi/package.json
+            for f in pi/*.ts pi/README.md; do
+              case "$f" in *.test.ts) continue ;; esac
+              install -m 0644 "$f" $pi/pi/
+            done
+          '';
 
           # Full test suite runs in CI via nix develop.
           doCheck = false;

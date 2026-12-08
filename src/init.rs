@@ -15,7 +15,7 @@ use crate::config::{self, Config};
 const EXIT_REGISTRATION: i32 = 9;
 const PLUGIN: &str = "mu-plugin-mule";
 
-pub(crate) fn run(config_path: Option<&Path>, quiet: bool) -> Result<i32> {
+pub(crate) fn run(config_path: Option<&Path>, quiet: bool, replace: bool) -> Result<i32> {
     let path = match config_path {
         Some(path) => std::path::absolute(path)?,
         None => config::default_path()?,
@@ -43,7 +43,7 @@ pub(crate) fn run(config_path: Option<&Path>, quiet: bool) -> Result<i32> {
 
     let mu = crate::helper::mu_on_path();
     if let Some(mu) = mu {
-        if let Err(e) = register(mu, explicit) {
+        if let Err(e) = register(mu, explicit, replace) {
             let _ = writeln!(io::stderr(), "mule: {e:#}");
             return Ok(EXIT_REGISTRATION);
         }
@@ -87,7 +87,7 @@ struct Registration {
     schema_digest: String,
 }
 
-fn register(mu: &Path, config: Option<&Path>) -> Result<()> {
+fn register(mu: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
     // The npm launcher runs the native mule from its platform package. Only
     // use the companion beside that binary, not some other install on PATH.
     let mule = std::env::current_exe()?.canonicalize()?;
@@ -115,25 +115,53 @@ fn register(mu: &Path, config: Option<&Path>) -> Result<()> {
             Ok(reply.data)
         })
         .context("next: check that `mu plugin list --json` works, then rerun `mule init`")?;
+    let mut replacing = false;
     if let Some(row) = registered.items.into_iter().find(|row| row.name == "mule") {
-        // mu re-checks the same argv, but will not replace it. In particular,
-        // do not delete a manual registration (it may back live hosts/jobs).
-        ensure!(
-            row.argv == argv,
-            "mu already has a mule plugin with different arguments: {:?}\nnext: keep that registration, or remove it with `mu plugin rm mule` once unused and rerun `mule init`",
-            row.argv
-        );
-        let (version, schema) = installed_metadata(&argv)
-            .context("next: check the installed mule/plugin pair and rerun `mule init`")?;
-        if row.version == version && row.schema_digest == schema {
-            return Ok(());
+        if row.argv != argv {
+            // A Nix upgrade only changes the store hash in argv[0]; that is
+            // safe to follow. Anything else may be a deliberate manual
+            // registration that backs live hosts/jobs, so it needs --replace.
+            ensure!(
+                replace || is_nix_store_upgrade(&row.argv, &argv),
+                "mu already has a mule plugin with different arguments: {:?}\nnext: keep that registration, or run `mule init --replace` to switch it to this install (or `mu plugin rm mule` once unused) and rerun `mule init`",
+                row.argv
+            );
+            replacing = true;
+        } else {
+            let (version, schema) = installed_metadata(&argv)
+                .context("next: check the installed mule/plugin pair and rerun `mule init`")?;
+            if row.version == version && row.schema_digest == schema {
+                return Ok(());
+            }
         }
     }
-    let mut args = vec!["plugin", "add", "mule", "--"];
+    let mut args = vec!["plugin", "add"];
+    if replacing {
+        args.push("--replace");
+    }
+    args.extend(["mule", "--"]);
     args.extend(argv.iter().map(String::as_str));
-    mu_output(mu, &args).context("next: fix the `mu plugin add` error and rerun `mule init`")?;
-    writeln!(io::stdout(), "registered mule with mu")?;
+    if replacing {
+        mu_output(mu, &args).context(
+            "next: upgrade mu to a version whose `mu plugin add` supports --replace, or remove the plugin with `mu plugin rm mule` and rerun `mule init`",
+        )?;
+        writeln!(io::stdout(), "updated mule registration with mu")?;
+    } else {
+        mu_output(mu, &args)
+            .context("next: fix the `mu plugin add` error and rerun `mule init`")?;
+        writeln!(io::stdout(), "registered mule with mu")?;
+    }
     Ok(())
+}
+
+/// True when `new` differs from `old` only by the Nix store path of the plugin.
+fn is_nix_store_upgrade(old: &[String], new: &[String]) -> bool {
+    let store = |s: &String| s.starts_with("/nix/store/") && s.ends_with("/mu-plugin-mule");
+    old.len() == new.len()
+        && !old.is_empty()
+        && old[1..] == new[1..]
+        && store(&old[0])
+        && store(&new[0])
 }
 
 fn mu_output(mu: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -232,4 +260,43 @@ fn config_arg(config: Option<&Path>) -> String {
     config.map_or_else(String::new, |path| {
         format!(" --config {}", shell_quote(&path.to_string_lossy()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_nix_store_upgrade;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn nix_store_upgrade_rules() {
+        let old = "/nix/store/aaa-mule/bin/mu-plugin-mule";
+        let new = "/nix/store/bbb-mule/bin/mu-plugin-mule";
+        assert!(is_nix_store_upgrade(&v(&[old]), &v(&[new])));
+        let cfg = ["--config", "/c.toml"];
+        assert!(is_nix_store_upgrade(
+            &v(&[old, cfg[0], cfg[1]]),
+            &v(&[new, cfg[0], cfg[1]])
+        ));
+        assert!(!is_nix_store_upgrade(
+            &v(&[old, cfg[0], cfg[1]]),
+            &v(&[new, cfg[0], "/d.toml"])
+        ));
+        assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[new, "x"])));
+        assert!(!is_nix_store_upgrade(
+            &v(&["/home/u/.npm/mu-plugin-mule"]),
+            &v(&[new])
+        ));
+        assert!(!is_nix_store_upgrade(
+            &v(&[old]),
+            &v(&["/usr/bin/mu-plugin-mule"])
+        ));
+        assert!(!is_nix_store_upgrade(
+            &v(&[old]),
+            &v(&["/nix/store/x/other"])
+        ));
+        assert!(!is_nix_store_upgrade(&[], &[]));
+    }
 }

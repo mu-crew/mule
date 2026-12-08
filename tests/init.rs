@@ -200,3 +200,76 @@ fn refuses_group_writable_plugin() {
     assert!(stderr.contains("group- or world-writable"), "{stderr}");
     assert!(!h.0.join("adds").exists());
 }
+
+impl Install {
+    /// A mu that logs every call and has mule registered from `old` argv[0].
+    fn mu_with_registration(&self, old: &str, accept_replace: bool) {
+        fs::write(
+            self.0.join("registry"),
+            format!(
+                r#"{{"ok":true,"data":{{"items":[{{"name":"mule","argv":["{old}"],"version":"1","schemaDigest":"s"}}],"count":1}},"next":null}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        let replace = if accept_replace {
+            "echo replace >> \"$HOME/replaces\""
+        } else {
+            "echo 'error: unknown option --replace' >&2; exit 2"
+        };
+        self.script(
+            "mu",
+            &format!(
+                r#"
+case "$*" in
+    'plugin list --json') while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/registry" ;;
+    'plugin add --replace mule -- '*) {replace} ;;
+    *) echo "unexpected mu call: $*" >&2; exit 42 ;;
+esac
+"#
+            ),
+        );
+        self.script(
+            "mu-plugin-mule",
+            r#"printf '{"jsonrpc":"2.0","id":1,"result":{"plugin":{"name":"mule","version":"1"},"schema":"s"}}\n'"#,
+        );
+    }
+}
+
+#[test]
+fn refuses_a_differing_registration_and_hints_at_replace() {
+    let h = Install::new();
+    h.mu_with_registration("/home/u/.npm/bin/mu-plugin-mule", true);
+    let out = h.init(&[]);
+    assert_eq!(out.status.code(), Some(9));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mule init --replace"), "{stderr}");
+    assert!(!h.0.join("replaces").exists());
+}
+
+#[test]
+fn explicit_replace_updates_any_differing_registration() {
+    let h = Install::new();
+    h.mu_with_registration("/home/u/.npm/bin/mu-plugin-mule", true);
+    let out = success(h.init(&["--replace"]));
+    assert!(out.contains("updated mule registration with mu"), "{out}");
+    assert!(h.0.join("replaces").exists());
+}
+
+#[test]
+fn refuses_differing_config_even_for_nix_paths() {
+    let h = Install::new();
+    h.mu_with_registration("/nix/store/aaa-mule/bin/mu-plugin-mule", true);
+    let out = h.init(&["--config", h.0.join("c.toml").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(9));
+    assert!(!h.0.join("replaces").exists());
+}
+
+#[test]
+fn old_mu_without_replace_exits_9_with_upgrade_hint() {
+    let h = Install::new();
+    h.mu_with_registration("/home/u/.npm/bin/mu-plugin-mule", false);
+    let out = h.init(&["--replace"]);
+    assert_eq!(out.status.code(), Some(9));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("upgrade mu"), "{stderr}");
+}

@@ -198,7 +198,11 @@ pub struct HostArg {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Set up the config, print master commands and register the plugin if mu is installed
-    Init,
+    Init {
+        /// Replace a differing mule registration in mu (e.g. migrating from npm/cargo to Nix)
+        #[arg(long)]
+        replace: bool,
+    },
     /// Dispatch a command and print its job id
     Run {
         #[command(flatten)]
@@ -1106,8 +1110,8 @@ fn strict_remap(code: i32, strict: bool) -> i32 {
 }
 
 pub fn dispatch(cli: Cli) -> Result<i32> {
-    if matches!(cli.command, Commands::Init) {
-        return crate::init::run(cli.config.as_deref(), cli.quiet);
+    if let Commands::Init { replace } = cli.command {
+        return crate::init::run(cli.config.as_deref(), cli.quiet, replace);
     }
     let (cfg, stop_config) = if cli.lease_config_env {
         let snapshot = std::env::var(crate::config::LEASE_CONFIG_ENV)
@@ -1121,7 +1125,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
     };
     let quiet = cli.quiet;
     match cli.command {
-        Commands::Init => unreachable!("init handles its own config"),
+        Commands::Init { .. } => unreachable!("init handles its own config"),
         Commands::Run {
             host,
             cwd,
