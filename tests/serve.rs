@@ -1507,10 +1507,15 @@ fn setsid_of(t: &LocalSh) -> Option<String> {
 /// reaches, and finite), and stops. Its `stat` touches `dir/ran`. Resumed,
 /// a leader nobody killed runs the op after its deadline or its cancel.
 fn stalled_leader_host(t: LocalSh, real: &str, dir: &std::path::Path) -> LocalSh {
+    // Run `real` (setsid) in the foreground and let the new-session shell
+    // background the SIGCONT timer and exit: that reparents the timer to
+    // init in its own session before `L` stops, without leaving an exiting
+    // subshell in the batch's process group (which triggers an orphaned-group
+    // SIGHUP on macOS 26 when `L` calls `kill -STOP $$`).
     let wrapper = format!(
         "case \" $* \" in *\" mule-op \"*)\n\
+         {real} sh -c '( sleep 4; kill -CONT \"$1\" ) </dev/null >/dev/null 2>&1 &' x $$ </dev/null >/dev/null 2>&1\n\
          echo $$ > '{d}/leader'; : > '{d}/ready'\n\
-         ( {real} sh -c 'sleep 4; kill -CONT \"$1\"' x $$ </dev/null >/dev/null 2>&1 & )\n\
          kill -STOP $$;; esac\n\
          exec {real} \"$@\"",
         d = dir.display()
