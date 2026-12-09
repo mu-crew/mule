@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.7.6] — 2026-12-09
+
+### Fixed
+
+- `loop_mu` omits the trailing `[mu exit 0]` status line on clean `--json` invocations (exit 0, not truncated), so callers can `JSON.parse` the output directly.
+- Detach SIGCONT timer inside setsid session in `serve` test to avoid macOS 26 SIGHUP.
+
 ## [0.7.5] — 2026-12-08
 
 ### Added
