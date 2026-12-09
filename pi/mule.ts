@@ -424,7 +424,11 @@ export default function (pi: ExtensionAPI) {
 			async execute(_id, { args }, signal) {
 				if (process.env.MU_ORCHESTRATOR) throw new Error("An orchestrator cannot use a remote workspace loop");
 				const result = await pi.exec("mu", args, { signal, cwd, maxBuffer: 64 * 1024 });
-				return { content: [{ type: "text", text: `${result.stdout}${result.stderr}\n[mu exit ${result.code}${result.truncated ? ", output clipped" : ""}]` }], details: undefined };
+				const cleanJson = args.includes("--json") && result.code === 0 && !result.truncated;
+				const text = cleanJson
+					? result.stdout
+					: `${result.stdout}${result.stderr}\n[mu exit ${result.code}${result.truncated ? ", output clipped" : ""}]`;
+				return { content: [{ type: "text", text }], details: undefined };
 			},
 		});
 		const hidden = new Set(["powershell", ...(readOnly ? ["write", "edit"] : [])]);

@@ -182,8 +182,11 @@ const checks = {
 		for (const args of [["task", "show", "fixture"], ["wait", "--all"], ["agent", "list"]]) {
 			assert.match(await s.run("loop_mu", { args }), /local mu/);
 		}
+		const jsonOut = await s.run("loop_mu", { args: ["task", "show", "fixture", "--json"] });
+		assert.doesNotMatch(jsonOut, /\[mu exit /);
 		assert.deepEqual(s.localMu, [
 			["mu", ["task", "show", "fixture"], cwd], ["mu", ["wait", "--all"], cwd], ["mu", ["agent", "list"], cwd],
+			["mu", ["task", "show", "fixture", "--json"], cwd],
 		]);
 		assert.equal(calls(), beforeLocal);
 	},
