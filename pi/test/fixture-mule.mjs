@@ -3,7 +3,7 @@
 // the actual scripts against the disposable workspace (no SSH or real mu).
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -41,6 +41,8 @@ if (verb === "exec") {
 	const job = join(dir, "jobs", id);
 	mkdirSync(job, { recursive: true });
 	if (key) writeFileSync(join(dir, "keys", key), id);
+	// Survives rm --done, which takes the key away with the job.
+	appendFileSync(join(dir, "jobids"), `${key} ${id}\n`);
 	// mule's pipeline: the left end writes rc when the command exits, the
 	// right end caps the log and marks a cap only when every writer is gone,
 	// so rc can land before the log is final (poll's `drained`).
@@ -87,6 +89,21 @@ head -c "$3" >"$2/log"; cat >"$2/.overflow"; if [ -s "$2/.overflow" ]; then echo
 	}
 	// No `drained`: like mule's, the pipeline is cut, not finalized.
 	try { process.kill(group, "SIGKILL"); } catch { /* gone */ }
+} else if (verb === "rm" && args[0] === "--done") {
+	// mule's fail-closed batch: only a finished job (rc present, no pending)
+	// with no live session (the job's process group stands in for the tmux
+	// sessions) is removed, and its key goes with it. Anything else is skipped.
+	for (const id of args.slice(1)) {
+		const job = join(dir, "jobs", id);
+		if (!existsSync(join(job, "rc")) || existsSync(join(job, "pending"))) continue;
+		try { process.kill(-Number(readFileSync(join(job, "pid"), "utf8")), 0); continue; } catch { /* no live session */ }
+		rmSync(job, { recursive: true, force: true });
+		for (const key of existsSync(join(dir, "keys")) ? readdirSync(join(dir, "keys")) : []) {
+			if (readFileSync(join(dir, "keys", key), "utf8") === id) rmSync(join(dir, "keys", key));
+		}
+		appendFileSync(join(dir, "removed"), `${id}\n`);
+		console.log(id);
+	}
 } else if (verb === "lookup") {
 	// By key, at the start and once answered: a test can wait for one lookup
 	// to finish and name every key asked for, not just count them.

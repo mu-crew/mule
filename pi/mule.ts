@@ -13,7 +13,7 @@ import { muleBinary } from "./binary.ts";
 import { quote } from "./exec-backend.ts";
 import { MuleServeBackend } from "./serve-backend.ts";
 import { checkedKey, jobKey, loopResources, runJob, watchJob, workspaceRouter } from "./routing.ts";
-import { MasterRequired } from "./ops.ts";
+import { MasterRequired, type WorkspaceOps } from "./ops.ts";
 import { bashJob, readOnlyRefusal } from "./policy.ts";
 
 const extensionDir = dirname(fileURLToPath(import.meta.url));
@@ -37,20 +37,26 @@ type Entry = {
 };
 
 /**
+ * Call ids the branch has an answer for. A result reported by an earlier
+ * reattach answers the call too, or each reopen would report it again.
+ */
+function answeredCalls(branch: Entry[]) {
+	return new Set(branch.flatMap((entry) => {
+		if (entry.message?.role === "toolResult" && entry.message.toolCallId) return [entry.message.toolCallId];
+		const reported = entry.type === "custom_message" && entry.customType === "mule-reattach"
+			&& (entry.details?.exitCode !== undefined || entry.details?.unavailable === true);
+		return reported && typeof entry.details?.toolCallId === "string" ? [entry.details.toolCallId] : [];
+	}));
+}
+
+/**
  * bash calls on this branch that never got a result: Pi was closed or
  * crashed while they ran. Pi does not replay them on reopen -- its next
  * prompt gets a synthetic "No result provided" -- so their jobs, still
  * keyed by session and call id, are found here instead.
  */
 export function interruptedBashCalls(branch: Entry[]) {
-	// A result reported by an earlier reattach answers the call too, or each
-	// reopen would report it again.
-	const answered = new Set(branch.flatMap((entry) => {
-		if (entry.message?.role === "toolResult" && entry.message.toolCallId) return [entry.message.toolCallId];
-		const reported = entry.type === "custom_message" && entry.customType === "mule-reattach"
-			&& (entry.details?.exitCode !== undefined || entry.details?.unavailable === true);
-		return reported && typeof entry.details?.toolCallId === "string" ? [entry.details.toolCallId] : [];
-	}));
+	const answered = answeredCalls(branch);
 	const calls: { id: string; command: string }[] = [];
 	for (const entry of branch) {
 		if (entry.type !== "message" || entry.message?.role !== "assistant" || !Array.isArray(entry.message.content)) continue;
@@ -109,7 +115,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerFlag("mule", { type: "string", description: "Remote workspace via mule: host[:/root]" });
 	pi.registerFlag("mule-role", { type: "string", description: "full-access (default) or read-only: no write, edit or mutating bash" });
 	let enabled = false;
-	let bash: ((key: string, agent: boolean) => BashOperations) | undefined;
+	let bash: ((key: string, agent: boolean, toolCallId?: string) => BashOperations) | undefined;
 	let handedBack = false;
 	let role: string | undefined;
 	let userBash: ((context: ExtensionContext) => BashOperations) | undefined;
@@ -121,6 +127,30 @@ export default function (pi: ExtensionAPI) {
 	let watching: AbortController | undefined;
 	// The in-flight session_start, so a first turn that raced it can wait.
 	let starting: Promise<unknown> | undefined;
+	// Finished jobs for `mule rm --done`. Per extension instance, never module
+	// scope, so a switch/reload/fork never shares them. readyToRemove holds
+	// jobs nobody can ask for again; pendingBranchJobs (toolCallId -> job)
+	// holds bash and reattach jobs until Pi has persisted their answer: until
+	// then a reopen's lookup is the only way to recover the result.
+	const readyToRemove = new Set<string>();
+	const pendingBranchJobs = new Map<string, string>();
+	const promotePersistedJobs = (ctx: ExtensionContext) => {
+		if (!pendingBranchJobs.size) return;
+		const answered = answeredCalls((ctx.sessionManager.getBranch?.() ?? []) as Entry[]);
+		for (const [call, job] of pendingBranchJobs) {
+			if (!answered.has(call)) continue;
+			readyToRemove.add(job);
+			pendingBranchJobs.delete(call);
+		}
+	};
+	// Best effort, outside guarded(): a failure, exit 3 included, is never a
+	// handback. Unremoved jobs age out through --expire-key.
+	const flushReadyJobs = async (ops: Pick<WorkspaceOps, "removeDone"> | undefined, options?: { detached?: boolean }) => {
+		if (!ops || !readyToRemove.size) return;
+		const ids = [...readyToRemove];
+		readyToRemove.clear();
+		try { await ops.removeDone(ids, options); } catch { /* best effort */ }
+	};
 
 	pi.on("session_start", (_event, ctx) => starting = start(ctx));
 	const start = async (ctx: ExtensionContext) => {
@@ -128,6 +158,8 @@ export default function (pi: ExtensionAPI) {
 		// (project .pi/settings.json, which Pi reads only for a trusted project).
 		const flag = pi.getFlag("mule");
 		const option = typeof flag === "string" && flag ? flag : (pi.getSettings?.() as { mule?: unknown } | undefined)?.mule;
+		readyToRemove.clear();
+		pendingBranchJobs.clear();
 		if (typeof option !== "string" || !option) return;
 		enabled = true;
 		// Before startup can fail: the overrides route bash remote regardless.
@@ -253,6 +285,7 @@ export default function (pi: ExtensionAPI) {
 					const output = Buffer.concat(parts);
 					const tail = output.length > REATTACH_TAIL_BYTES ? `[mule: showing the last ${REATTACH_TAIL_BYTES} bytes]\n${output.subarray(-REATTACH_TAIL_BYTES).toString()}` : output.toString();
 					reported.add(id);
+					pendingBranchJobs.set(id, job);
 					pi.sendMessage({
 						customType: "mule-reattach", display: true, details: { toolCallId: id, job, exitCode },
 						content: `${what}, reattached as job ${job}, exited with code ${exitCode}. This is its result; do not run it again.\n\n${tail.trimEnd() || "(no output)"}`,
@@ -319,7 +352,7 @@ export default function (pi: ExtensionAPI) {
 		const remoteSearch = async (id: string, command: string, signal?: AbortSignal, noMatches = false) => {
 			const { ops, root } = await ready();
 			const parts: Buffer[] = [];
-			const { exitCode } = await runJob(ops, { command, cwd: root, key: sessionKey(id), timeout: 30 }, { signal, onData: (data) => parts.push(data), handedBack: isHandedBack });
+			const { exitCode } = await runJob(ops, { command, cwd: root, key: sessionKey(id), timeout: 30 }, { signal, onData: (data) => parts.push(data), handedBack: isHandedBack, onFinished: (job) => readyToRemove.add(job) });
 			const output = Buffer.concat(parts).toString().trimEnd();
 			if (exitCode && !(noMatches && exitCode === 1)) throw new Error(output || `Remote search exited ${exitCode}`);
 			return { content: [{ type: "text" as const, text: output || "No results" }], details: undefined };
@@ -364,7 +397,7 @@ export default function (pi: ExtensionAPI) {
 				writeFile: (_path, data) => router.write(params.path, Buffer.from(data), signal),
 			} }).execute(id, params, signal, update, context);
 		} }));
-		bash = (key, agent) => ({ async exec(command, _cwd, { signal, onData, timeout }) {
+		bash = (key, agent, toolCallId) => ({ async exec(command, _cwd, { signal, onData, timeout }) {
 			// Reserve direct mu calls for the loop. Never guess which parts of
 			// a shell program to evaluate locally.
 			if (/^\s*(?:mu|'mu'|"mu")(?=[\s;&|<>]|$)/.test(command)) {
@@ -375,14 +408,24 @@ export default function (pi: ExtensionAPI) {
 			if (refusal) throw new Error(`Read-only role: refused a bash command that may modify the workspace (${refusal}). Use read, grep, find, ls, or plain readers such as cat, rg, git diff and git log.`);
 			const { ops, root } = await ready();
 			const job = bashJob(command, { muzzle, timeout });
-			return runJob(ops, { command: job.command, cwd: root, key, timeout: job.timeout }, { signal, onData, handedBack: isHandedBack });
+			return runJob(ops, { command: job.command, cwd: root, key, timeout: job.timeout }, { signal, onData, handedBack: isHandedBack, onFinished: (finished) => {
+				if (agent && toolCallId) {
+					// Even when Esc killed it: gated on Pi persisting the call's answer.
+					pendingBranchJobs.set(toolCallId, finished);
+				} else {
+					// `!`: no call to recover, and flushes only readyToRemove, so it
+					// can never take an unpersisted agent bash job with it.
+					readyToRemove.add(finished);
+					void flushReadyJobs(ops);
+				}
+			} });
 		} });
 		userBash = (context) => {
 			const operations = bash!(checkedKey(prefix, `pi-user-${randomUUID()}`), false);
 			return { exec: guarded(operations.exec, () => context) };
 		};
 		pi.registerTool(tool({ ...local.bash, async execute(id, params, signal, update, context) {
-			return createBashToolDefinition(cwd, { operations: bash!(sessionKey(id), true), exposeSessionEnvironment: false })
+			return createBashToolDefinition(cwd, { operations: bash!(sessionKey(id), true, id), exposeSessionEnvironment: false })
 				.execute(id, params, signal, update, context);
 		} }));
 		pi.registerTool(tool({ ...local.grep, async execute(id, params, signal, update, context) {
@@ -440,11 +483,23 @@ export default function (pi: ExtensionAPI) {
 		await ready().catch(() => { /* Overrides stay installed; ready reports the failure. */ });
 	};
 
-	pi.on("session_shutdown", () => {
+	// turn_end fires on completed and aborted turns, after Pi has persisted the
+	// turn's messages. Synchronous promote, then a fire-and-forget flush that
+	// runs while the model thinks and the channel is idle.
+	pi.on("turn_end", (_event, ctx) => {
+		if (!enabled) return;
+		promotePersistedJobs(ctx);
+		void flushReadyJobs(serve);
+	});
+	pi.on("session_shutdown", (_event, ctx) => {
 		watching?.abort();
 		watching = undefined;
+		// Before the first await or close(): the branch is still live.
+		if (enabled) promotePersistedJobs(ctx);
+		const ops = serve;
 		serve?.close();
 		serve = undefined;
+		void flushReadyJobs(ops, { detached: true });
 		if (enabled) delete (globalThis as Record<symbol, unknown>)[REMOTE_BASH];
 	});
 	pi.on("user_bash", (_event, ctx) => {

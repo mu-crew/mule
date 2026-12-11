@@ -48,6 +48,7 @@ function register(flag?: string, settings: Record<string, unknown> = {}, flags: 
 		tools, active: () => active, statuses, notices, localMu, aborts, messages,
 		/** A turn is running: a handback may stop it. */
 		busy(value = true) { idle = !value; },
+		turnEnd: () => handlers.get("turn_end")!({}, ctx),
 		start: () => handlers.get("session_start")!({}, ctx),
 		stop: () => handlers.get("session_shutdown")!({}, ctx),
 		async prompt() {
@@ -97,6 +98,13 @@ async function checkFindGitNewline(s: ReturnType<typeof register>) {
 	assert.match(local, /(?:^|\/)a\.ts$/m, "Pi finds the tracked file despite the ignore above the repo");
 	assert.match(await s.run("find", params), /(?:^|\/)a\.ts$/m, "remote find must also find the tracked file");
 }
+
+const jobOf = (key: string) => readFileSync(join(dir, "jobids"), "utf8").trim().split("\n").map((line) => line.split(" ")).find(([k]) => k === key)![1];
+const lastJob = () => readFileSync(join(dir, "jobids"), "utf8").trim().split("\n").at(-1)!.split(" ")[1];
+const exists = (job: string) => existsSync(join(dir, "jobs", job));
+const rms = () => calls().match(/^rm$/gm)?.length ?? 0;
+const callJob = (call: string) => jobOf(jobKey("fixture-session", call));
+const answer = (call: string) => ({ type: "message", message: { role: "toolResult", toolCallId: call, content: [] } });
 
 const checks = {
 	async routing() {
@@ -481,6 +489,129 @@ const checks = {
 		} finally {
 			delete process.env.MULE_PI_JOB_PREFIX;
 		}
+	},
+	async cleanup() {
+		// One batch at turn_end for grep, find and ls: a single rm round trip.
+		const branch: unknown[] = [];
+		const s = register(`fixture:${root}`, {}, {}, branch);
+		await s.start();
+		await s.run("grep", { pattern: "A.B", literal: true }, { id: "g" });
+		await s.run("find", { pattern: "*.ts" }, { id: "f" });
+		await s.run("ls", { path: "src" }, { id: "l" });
+		const searches = ["g", "f", "l"].map(callJob);
+		assert.equal(rms(), 0, "nothing is removed mid-turn");
+		assert.ok(searches.every(exists));
+		await s.turnEnd();
+		await waitFor("the batch", () => searches.every((job) => !exists(job)));
+		assert.equal(rms(), 1, "one round trip");
+
+		// A mid-turn `!` flushes only what is ready: never an agent bash job
+		// whose result Pi has not persisted.
+		assert.match(await s.run("bash", { command: "echo agent" }, { id: "b1" }), /agent/);
+		const agent = callJob("b1");
+		assert.equal(await s.bang("echo user"), "user");
+		const bang = lastJob();
+		await waitFor("the `!` job to go", () => !exists(bang));
+		assert.ok(exists(agent), "unpersisted agent bash survives a `!`");
+		await s.turnEnd();
+		await delay(200);
+		assert.ok(exists(agent), "not in the branch yet");
+		branch.push(answer("b1"));
+		await s.turnEnd();
+		await waitFor("the persisted bash job to go", () => !exists(agent));
+
+		// Esc kills (rc 137 stays) and the job goes only once the branch answers it.
+		const controller = new AbortController();
+		const started = join(root, "esc-started");
+		const running = s.run("bash", { command: `touch ${quote(started)}; sleep 30` }, { id: "esc", signal: controller.signal });
+		await waitFor("the job", () => existsSync(started));
+		controller.abort();
+		await assert.rejects(running, /abort/i);
+		const aborted = callJob("esc");
+		// 137 from kill; the fixture's pipeline may land the hangup's 129 first.
+		assert.match(readFileSync(join(dir, "jobs", aborted, "rc"), "utf8"), /^(137|129)\n?$/);
+		assert.equal(readFileSync(join(dir, "killed"), "utf8").trim().split("\n").at(-1), aborted);
+		await s.turnEnd();
+		await delay(200);
+		assert.ok(exists(aborted), "an unpersisted abort is kept");
+		branch.push(answer("esc"));
+		await s.turnEnd();
+		await waitFor("the aborted job to go", () => !exists(aborted));
+
+		// rm's exit 3 is no handback.
+		await s.run("ls", { path: "src" }, { id: "l2" });
+		const l2 = callJob("l2");
+		const notices = s.notices.length;
+		const statuses = s.statuses.length;
+		writeFileSync(join(dir, "down"), "3");
+		const sent = rms();
+		await s.turnEnd();
+		await waitFor("the rm attempt", () => rms() > sent);
+		await delay(200);
+		rmSync(join(dir, "down"));
+		assert.ok(exists(l2));
+		assert.equal(s.notices.length, notices);
+		assert.equal(s.statuses.length, statuses);
+		assert.deepEqual(s.aborts, []);
+		await s.stop();
+	},
+	async cleanupsessions() {
+		const s = enabled();
+		await s.start();
+		// Watchdog-killed (rc, no drain, no session) goes; a live background
+		// child holding stdout keeps its session and is skipped.
+		const latest = lastJob;
+		const dying = s.bang("echo x; (sleep 20) & exit 0");
+		await waitFor("the job to dispatch", () => existsSync(join(dir, "jobids")) && /pi-user/.test(readFileSync(join(dir, "jobids"), "utf8").trim().split("\n").at(-1)!));
+		const watchdog = latest();
+		await waitFor("rc", () => existsSync(join(dir, "jobs", watchdog, "rc")));
+		process.kill(-Number(readFileSync(join(dir, "jobs", watchdog, "pid"), "utf8")), "SIGKILL");
+		await dying;
+		await waitFor("the watchdog-killed job to go", () => !exists(watchdog));
+		const before = rms();
+		const live = s.bang("echo x; (sleep 20) & exit 0");
+		await waitFor("the job to dispatch", () => latest() !== watchdog);
+		const alive = latest();
+		await live;
+		await waitFor("the flush", () => rms() > before);
+		await delay(200);
+		assert.ok(exists(alive), "a live session is never removed");
+		process.kill(-Number(readFileSync(join(dir, "jobs", alive, "pid"), "utf8")), "SIGKILL");
+		await s.stop();
+	},
+	async cleanupreattach() {
+		// Reattach: the recovered job is kept until mule-reattach is in the branch.
+		const gate = join(dir, "re-gate");
+		const lost = `while [ ! -f ${quote(gate)} ]; do sleep 0.05; done; echo lost answer`;
+		const seeded = spawnSync(join(dir, "mule"), ["--quiet", "run", "--host", "fixture", "--key", jobKey("fixture-session", "toolu_re"), "--cwd", root, "--", `exec bash -c ${quote(lost)}`], { encoding: "utf8" });
+		assert.equal(seeded.status, 0, seeded.stderr);
+		const job = seeded.stdout.trim();
+		const reBranch: unknown[] = [
+			{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "toolu_re", name: "bash", arguments: { command: lost } }] } },
+		];
+		const reopened = register(`fixture:${root}`, {}, {}, reBranch);
+		await reopened.start();
+		writeFileSync(gate, "");
+		await waitFor("the reattached result", () => reopened.messages.some((m) => m.details?.exitCode === 0));
+		await reopened.turnEnd();
+		await delay(200);
+		assert.ok(exists(job), "the result is not in the branch yet");
+		reBranch.push({ type: "custom_message", customType: "mule-reattach", details: reopened.messages.find((m) => m.details?.exitCode === 0)!.details });
+		await reopened.turnEnd();
+		await waitFor("the reattached job to go", () => !exists(job));
+
+		// Shutdown: persisted jobs go in a detached rm; unpersisted ones stay.
+		const endBranch: unknown[] = [];
+		const last = register(`fixture:${root}`, {}, {}, endBranch);
+		await last.start();
+		await last.run("bash", { command: "echo one" }, { id: "e1" });
+		await last.run("bash", { command: "echo two" }, { id: "e2" });
+		await last.run("ls", { path: "src" }, { id: "e3" });
+		const [e1, e2, e3] = ["e1", "e2", "e3"].map(callJob);
+		endBranch.push(answer("e1"));
+		await last.stop();
+		await waitFor("the detached rm", () => !exists(e1) && !exists(e3));
+		assert.ok(exists(e2), "unpersisted at shutdown: kept for reattach");
 	},
 	async handback() {
 		const s = enabled();

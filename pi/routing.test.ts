@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { muleBinary } from "./binary.ts";
+import { MuleExecBackend } from "./exec-backend.ts";
 import { checkedKey, jobKey, loopResources, runJob, watchJob, workspaceRouter } from "./routing.ts";
 import { bashJob, MUZZLE_QUEUE_SECS, readOnlyRefusal } from "./policy.ts";
 import { MasterRequired, type WorkspaceOps } from "./ops.ts";
@@ -258,5 +259,39 @@ test("a light command keeps Pi's timeout on a host without timeout(1)", async ()
 		assert.ok(!existsSync(late), "the timed-out command ran on");
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+	}
+});
+
+test("onFinished fires once for a collected job and for a killed one, never for a handback", async () => {
+	const finished: string[] = [];
+	const done = { async exec() { return "123abc"; }, async poll() { return { state: "done" as const, exitCode: 0, logBytes: 0, drained: true }; },
+		async output() { return { data: Buffer.alloc(0) }; }, async kill() { assert.fail("no kill"); } };
+	await runJob(done, { command: "c", cwd: "/r", key: "k" }, { onData: () => {}, onFinished: (job) => finished.push(job) });
+	assert.deepEqual(finished, ["123abc"]);
+	const controller = new AbortController();
+	const running = { async exec() { return "def456"; }, async poll() { controller.abort(); return { state: "running" as const }; },
+		async output() { assert.fail("no output"); }, async kill() {} };
+	await assert.rejects(runJob(running, { command: "c", cwd: "/r", key: "k" }, { signal: controller.signal, onData: () => {}, onFinished: (job) => finished.push(job) }), /aborted/);
+	assert.deepEqual(finished, ["123abc", "def456"]);
+	const gone = new AbortController();
+	const dropped = { async exec() { return "aaaaaa"; }, async poll() { gone.abort(); throw new MasterRequired("x"); },
+		async output() { assert.fail("no output"); }, async kill() { assert.fail("no kill"); } };
+	await assert.rejects(runJob(dropped, { command: "c", cwd: "/r", key: "k" }, { signal: gone.signal, onData: () => {}, onFinished: (job) => finished.push(job) }), MasterRequired);
+	assert.deepEqual(finished, ["123abc", "def456"]);
+});
+
+test("removeDone runs `mule rm --done` in chunks of 12 and ignores malformed ids", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "mule-rm-test-")));
+	try {
+		const bin = join(dir, "mule");
+		writeFileSync(bin, `#!/bin/sh\necho "$*" >> ${JSON.stringify(join(dir, "log"))}\n`);
+		chmodSync(bin, 0o700);
+		const ids = Array.from({ length: 25 }, (_, i) => i.toString(16).padStart(6, "0"));
+		await new MuleExecBackend({ bin, host: "h" }).removeDone([...ids, "../etc"]);
+		const lines = readFileSync(join(dir, "log"), "utf8").trim().split("\n");
+		assert.deepEqual(lines.map((line) => line.split(" ").length - 5), [12, 12, 1]);
+		assert.equal(lines[0], `--quiet rm --host h --done ${ids.slice(0, 12).join(" ")}`);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

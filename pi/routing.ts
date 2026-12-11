@@ -144,13 +144,17 @@ export async function watchJob(ops: JobOps, job: string, options: { signal?: Abo
  */
 export async function runJob(ops: Pick<WorkspaceOps, "exec" | "poll" | "output" | "kill">, request: Parameters<WorkspaceOps["exec"]>[0], options: {
 	signal?: AbortSignal; onData: (data: Buffer) => void; handedBack?: () => boolean;
+	/** The job is over: its tail was collected, or an abort killed it. */
+	onFinished?: (job: string) => void;
 }) {
-	const { signal, onData, handedBack } = options;
+	const { signal, onData, handedBack, onFinished } = options;
 	if (signal?.aborted) throw new Error("aborted");
 	// Even on abort, collect the dispatch answer so we can stop the exact job.
 	const job = await ops.exec(request);
 	try {
-		return await watchJob(ops, job, { signal, onData });
+		const result = await watchJob(ops, job, { signal, onData });
+		onFinished?.(job);
+		return result;
 	} catch (error) {
 		// Don't issue another mule call if a concurrent abort met a handback.
 		if (signal?.aborted && !(error instanceof MasterRequired) && handedBack?.()) {
@@ -158,6 +162,7 @@ export async function runJob(ops: Pick<WorkspaceOps, "exec" | "poll" | "output" 
 		}
 		if (signal?.aborted && !(error instanceof MasterRequired)) {
 			await ops.kill(job);
+			onFinished?.(job);
 			throw new Error("aborted", { cause: error });
 		}
 		throw error;

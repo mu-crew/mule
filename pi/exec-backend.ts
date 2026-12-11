@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { isAbsolute, posix } from "node:path";
 import { MasterRequired, MAX_FILE_BYTES, READ_PAGE_BYTES, type FileKind, type JobOutput, type JobState, type WorkspaceOps } from "./ops.ts";
 
@@ -11,6 +11,9 @@ const BATCH_OUTPUT_BYTES = 512 * 1024;
 const FILE_OP_SECONDS = 10;
 const MISSING = 44;
 const JOB_ID = /^[0-9a-f]{6}$/;
+// Each id costs ~6 forks (~12 ms each) under mule's lock: 12 ids stay near
+// 0.85 s, inside the ~1 s channel-hold budget.
+export const REMOVE_CHUNK = 12;
 
 type Reply = { code: number; data: Buffer };
 type Member = {
@@ -257,6 +260,23 @@ else printf missing; fi`, 9, signal);
 		return { data: stdout, ...(capped ? { cappedAt: Number(capped[1]) } : {}) };
 	}
 	async kill(job: string) { await this.#call("kill", [job]); }
+
+	async removeDone(jobs: string[], { detached = false }: { detached?: boolean } = {}) {
+		for (let i = 0; i < jobs.length; i += REMOVE_CHUNK) {
+			const chunk = jobs.slice(i, i + REMOVE_CHUNK).filter((job) => JOB_ID.test(job));
+			if (!chunk.length) continue;
+			if (!detached) {
+				await this.#call("rm", ["--done", ...chunk]);
+				continue;
+			}
+			// Outlives Pi. An async spawn failure (EAGAIN, EMFILE) must not
+			// become an uncaught exception during shutdown.
+			const child = spawn(this.#bin, ["--quiet", ...(this.#config ? ["--config", this.#config] : []), "rm", "--host", this.#host, "--done", ...chunk],
+				{ detached: true, stdio: "ignore" });
+			child.on("error", () => {});
+			child.unref();
+		}
+	}
 
 	async lookup(key: string) {
 		// mule's exact key lookup: the id as JSON, or null. It ignores ls's

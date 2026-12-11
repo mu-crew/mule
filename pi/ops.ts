@@ -27,4 +27,10 @@ export interface WorkspaceOps {
 	kill(job: string): Promise<void>;
 	/** The job a key started, in any state, or undefined when the key started none. */
 	lookup(key: string): Promise<string | undefined>;
+	/**
+	 * Best-effort `mule rm --done`: removes only finished jobs with no live
+	 * session; anything else is skipped. `detached` fires and forgets, so it
+	 * can outlive the caller (shutdown).
+	 */
+	removeDone(jobs: string[], options?: { detached?: boolean }): Promise<void>;
 }

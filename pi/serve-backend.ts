@@ -150,6 +150,7 @@ export class MuleServeBackend implements WorkspaceOps {
 	output(job: string) { return this.jobs.output(job); }
 	kill(job: string) { return this.jobs.kill(job); }
 	lookup(key: string) { return this.jobs.lookup(key); }
+	removeDone(jobs: string[], options?: { detached?: boolean }) { return this.jobs.removeDone(jobs, options); }
 
 	/** Hang up: serve exits when its stdin closes. */
 	close() {

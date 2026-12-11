@@ -111,6 +111,19 @@ unchanged. The local Pi transcript is independent of this cleanup.
   across Pi sessions. A prefix that would make an invalid key (more than
   128 characters, or outside `A-Z a-z 0-9 . _ -`) fails the call before
   anything runs.
+- **Retention and active cleanup.** Every detached job is started with
+  `--expire-key`, so a finished job's key and directory are pruned 24 hours
+  after it finished, a safety net for crashed sessions. Besides that, Pi
+  removes finished jobs itself with `mule rm --done <id>...` (up to 12 ids
+  per call, best effort, skipping anything running or with a live session).
+  `grep`, `find`, `ls` and `!` jobs go as soon as they finish (at the next
+  `turn_end`, or at once for `!`). `bash` jobs, Esc-aborted ones included,
+  and reattached jobs go only after their answer (the `toolResult`, or the
+  `mule-reattach` result) is in the session branch, so a crash before that
+  can still be recovered by `reattach` within the 24 hours. A flush at
+  `turn_end` or at session shutdown (detached) never blocks, and its
+  failure, exit 3 included, is not a handback. `mule tail` stays read-only,
+  and Esc still stops a job with `mule kill`.
 - **Handback (mule's exit 3).** Only mule's own 3 is a handback: file ops
   use `exec --strict-codes` (a script's 3 comes back as 8), and a detached
   job's code is the `rc` in `poll --json`. On a handback the extension
