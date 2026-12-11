@@ -104,6 +104,14 @@ const lastJob = () => readFileSync(join(dir, "jobids"), "utf8").trim().split("\n
 const exists = (job: string) => existsSync(join(dir, "jobs", job));
 const rms = () => calls().match(/^rm$/gm)?.length ?? 0;
 const callJob = (call: string) => jobOf(jobKey("fixture-session", call));
+// `!` fires a fire-and-forget `rm --done` when it ends. Wait until that job is
+// gone, so an exact calls() snapshot taken next cannot race the fixture's log.
+async function settledBang(s: { bang(command: string): Promise<string | undefined> }, command: string) {
+	const before = rms();
+	const result = await s.bang(command);
+	await waitFor("the `!` job's rm", () => rms() > before && !exists(lastJob()));
+	return result;
+}
 const answer = (call: string) => ({ type: "message", message: { role: "toolResult", toolCallId: call, content: [] } });
 
 const checks = {
@@ -171,7 +179,7 @@ const checks = {
 		await assert.rejects(s.run("write", { path: "src", content: "x" }), /directory/);
 		await assert.rejects(s.run("read", { path: "absent.txt" }), /not found/);
 		assert.equal((await s.run("bash", { command: "pwd -P" })).trim(), root);
-		assert.equal(await s.bang("pwd -P"), root);
+		assert.equal(await settledBang(s, "pwd -P"), root);
 		// Every remote command carries mu's remote-workspace marker (D1.2c); an explicit
 		// MU_DB_PATH in the command still overrides its sibling var.
 		assert.equal(await s.run("bash", { command: 'printf "%s" "$MU_REMOTE_WORKSPACE"' }), "1");
@@ -664,7 +672,7 @@ const checks = {
 			assert.match(await s.run("bash", { command: "cat shared.txt 2>/dev/null | grep -c 'remote|x' ; ls src >/dev/null && echo ok" }), /ok/);
 			assert.match(await s.run("read", { path: "shared.txt" }), /remote text/);
 			// `!` is the user's own command, not the agent's.
-			assert.equal(await s.bang("touch by-user && echo done"), "done");
+			assert.equal(await settledBang(s, "touch by-user && echo done"), "done");
 			rmSync(join(root, "by-user"));
 			await s.stop();
 		}

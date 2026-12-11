@@ -77,7 +77,7 @@ atomic replace.
 Detached commands use keyed dispatch and `poll --json`. Repeating the same
 session/tool-call ID reattaches; a new call (including a new `!` invocation)
 gets a new key. Completed commands return the bounded tail, not live output.
-New Pi jobs opt in to pruning seven days after completion. A later Mule
+New Pi jobs opt in to pruning 24 hours after completion. A later Mule
 dispatch removes the job and releases its key. Running jobs and jobs without
 a confirmed exit stay available; older jobs started without expiry are
 unchanged. The local Pi transcript is independent of this cleanup.
