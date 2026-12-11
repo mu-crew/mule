@@ -551,20 +551,33 @@ fn expiry_rotation_drains_past_unprunable_jobs() {
         return;
     }
     let host = ShimHost::new("rg-expire-rotate");
-    // Five unreadable-rc jobs sort first and could eat every probe slot.
-    let dirs = aged_expiring_jobs(&host, 8, 5);
-    for _ in 0..40 {
-        assert!(host.mule(&["run", "--quiet", "true"]).status.success());
-        if remaining(&dirs) == 5 {
-            break;
-        }
-    }
-    assert_eq!(
-        remaining(&dirs),
-        5,
-        "the three good jobs drain, the bad stay"
+    // Five unreadable-rc jobs and one good one: total = 6 whatever order
+    // `find` returns them in. A pinned clock makes the rotation offset exact.
+    let dirs = aged_expiring_jobs(&host, 6, 5);
+    let good = &dirs[5];
+    let shim = tool(
+        "date",
+        "#!/bin/sh\nif [ \"$*\" = '+%s' ]; then echo \"$MULE_TEST_NOW\"; else exec /bin/date \"$@\"; fi\n",
     );
-    assert!(dirs[..5].iter().all(|d| d.exists()));
+    let dispatch_at = |now: u64| {
+        let out = host
+            .command(&["run", "--quiet", "true"])
+            .env("PATH", host.path_env(Some(&shim)))
+            .env("MULE_TEST_NOW", now.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    // 1_800_000_000 % 6 == 0, so skip = 0 then 3: two disjoint 3-slot
+    // windows of the 6-cycle. Bad jobs burn probe slots, so the good job
+    // can only go in the window that holds it.
+    let t = 1_800_000_000;
+    dispatch_at(t);
+    let after_first = good.exists();
+    assert_eq!(remaining(&dirs), if after_first { 6 } else { 5 });
+    dispatch_at(t + 3);
+    assert!(!good.exists(), "rotation reaches the good job");
+    assert!(dirs[..5].iter().all(|d| d.exists()), "bad jobs are spared");
 }
 
 // -- low: SPEC describes the lookup the code runs --------------------------------
