@@ -412,6 +412,37 @@ pub enum Target {
     /// That is what makes `--all` safe enough to need no confirmation. `rm
     /// <id>` ends the named job; only this bulk path is non-destructive.
     AllDone,
+    /// The listed jobs that are provably finished and have no live session.
+    ///
+    /// Best-effort like `AllDone`, scoped to a caller's list: anything it
+    /// cannot prove finished is skipped, never killed.
+    Done(Vec<JobId>),
+}
+
+/// The remote script behind `rm --done <id>...`.
+///
+/// Fail-closed ([`crate::remote`]) with stop status 1. Each id is probed in a
+/// subshell so one unreadable or non-regular `rc` skips only that id; the
+/// session list is taken lazily, once, before the first delete, so a failed
+/// list deletes nothing. Never `kill-session`. `rm`'s own output is silenced:
+/// a faulted `rm` must not leak text into the removed-id list.
+pub fn remove_done_script(host: &Host, ids: &[JobId]) -> String {
+    let socket = &host.tmux_socket;
+    let ids: Vec<&str> = ids.iter().map(JobId::as_str).collect();
+    format!(
+        "{prelude}mule_u_code=1; mule_socket={socket}; root={JOBS_ROOT}; \
+         if mule_absent \"$root\" \"jobs root\"; then exit 0; fi; \
+         checked_sessions=; \
+         for id in {ids}; do \
+           d=\"$root/$id\"; \
+           ( mule_read \"$d/rc\" rc && mule_digits rc && mule_absent \"$d/pending\" pending ) >/dev/null 2>&1 || continue; \
+           if [ -z \"$checked_sessions\" ]; then mule_sessions; checked_sessions=1; fi; \
+           if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
+           rm -rf \"$d\" >/dev/null 2>&1 && echo \"$id\" || :; \
+         done; exit 0",
+        prelude = crate::remote::PRELUDE,
+        ids = ids.join(" "),
+    )
 }
 
 /// The remote script behind `rm <id>`, exposed so layer 2 can drive it against
@@ -501,6 +532,7 @@ pub fn remove(transport: &dyn Transport, host: &Host, target: &Target) -> Result
         Target::One(id) => remove_one_script(host, id),
         // Presence of `rc` IS the definition of finished, the same test prune
         // uses -- so this is "prune now, ignoring the horizon".
+        Target::Done(ids) => remove_done_script(host, ids),
         Target::AllDone => format!(
             "root={JOBS_ROOT}; [ -d \"$root\" ] || exit 0; \
              for d in \"$root\"/*; do \
@@ -514,13 +546,23 @@ pub fn remove(transport: &dyn Transport, host: &Host, target: &Target) -> Result
     if output.code != 0 {
         bail!("rm failed on {}: {}", host.name, output.stderr.trim());
     }
-    Ok(output
-        .text()
+    let text = output.text();
+    let lines = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
+        .map(str::to_string);
+    if matches!(target, Target::Done(_)) {
+        // Only ids we asked about may come back; anything else is noise from
+        // a faulted remote and must not be reported as removed.
+        return lines
+            .map(|line| match line.parse::<JobId>() {
+                Ok(_) => Ok(line),
+                Err(_) => bail!("rm --done on {}: unexpected output {line:?}", host.name),
+            })
+            .collect();
+    }
+    Ok(lines.collect())
 }
 
 /// How much longer an `orphan` is kept than a finished job.

@@ -429,15 +429,29 @@ pub enum Commands {
     },
     /// Stop a job and drop its state directory; exit 0 proves both
     Rm {
-        /// The job to remove. Omit with --all.
-        id: Option<crate::wrapper::JobId>,
+        /// The job to remove: exactly one, or one or more with --done. Omit with --all.
+        ids: Vec<crate::wrapper::JobId>,
         /// Remove every FINISHED job, ignoring keep_days.
         ///
         /// Running jobs and orphans are kept: `--all` never stops work, and an
         /// orphan is evidence rather than mud. Use `mule rm <id>` or `mule kill`
         /// to end a named job.
-        #[arg(long, conflicts_with = "id")]
+        #[arg(long, conflicts_with = "ids")]
         all: bool,
+        /// Best-effort removal of the listed jobs that are provably finished
+        ///
+        /// One round trip for any number of ids. A job goes only if its `rc`
+        /// is a readable number, it has no `pending`, and neither `mule-<id>`
+        /// nor `watch-<id>` is live; anything else (missing, running, pending,
+        /// orphaned, unreadable) is skipped silently and never killed. Prints
+        /// the ids removed. Exit 3 without a master, 1 if the jobs root or the
+        /// session list cannot be verified (nothing deleted), else 0 -- unlike
+        /// `rm <id>`, exit 0 does not prove every id is gone.
+        #[arg(
+            long,
+            conflicts_with_all = ["all", "retry_for", "fence_gen", "failed_file"]
+        )]
+        done: bool,
         /// Retry for up to SECS (monotonic) until the job is proven gone
         ///
         /// For a lease's detached signal-path stop. A missing master is waited
@@ -1506,8 +1520,9 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Commands::Rm {
-            id,
+            ids,
             all,
+            done,
             retry_for,
             fence_gen,
             failed_file,
@@ -1515,7 +1530,8 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         } => {
             let host = cfg.host(host.host.as_deref())?;
             if let Some(secs) = retry_for {
-                let id = id.ok_or_else(|| anyhow::anyhow!("--retry-for needs a job id"))?;
+                let [id] = <[_; 1]>::try_from(ids)
+                    .map_err(|_| anyhow::anyhow!("--retry-for needs exactly one job id"))?;
                 let policy = crate::jobs::RetryPolicy {
                     retry_for: std::time::Duration::from_secs(secs),
                     fence_gen,
@@ -1542,16 +1558,28 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 }
                 return Ok(outcome.exit_code());
             }
-            let target = match (id, all) {
-                (Some(id), _) => crate::jobs::Target::One(id),
-                (None, true) => crate::jobs::Target::AllDone,
-                // clap cannot express "one of these is required" across a
-                // positional and a flag, so say what to do rather than
-                // printing a bare usage error.
-                (None, false) => anyhow::bail!(
-                    "name a job, or pass --all to remove every finished one\n  \
-                     mule rm <id>\n  mule rm --all"
-                ),
+            // clap cannot express "one of these is required" across a
+            // positional and a flag, so say what to do rather than
+            // printing a bare usage error.
+            let target = if done {
+                if ids.is_empty() {
+                    anyhow::bail!("--done needs at least one job id\n  mule rm --done <id>...");
+                }
+                crate::jobs::Target::Done(ids)
+            } else if all {
+                crate::jobs::Target::AllDone
+            } else {
+                match <[_; 1]>::try_from(ids) {
+                    Ok([id]) => crate::jobs::Target::One(id),
+                    Err(ids) if ids.is_empty() => anyhow::bail!(
+                        "name a job, or pass --all to remove every finished one\n  \
+                         mule rm <id>\n  mule rm --all"
+                    ),
+                    Err(_) => anyhow::bail!(
+                        "name exactly one job, or pass --done to remove several\n  \
+                         mule rm <id>\n  mule rm --done <id>..."
+                    ),
+                }
             };
             let removed = crate::jobs::remove(&Ssh, host, &target)?;
             // Report what happened: `--all` on a clean host is silent

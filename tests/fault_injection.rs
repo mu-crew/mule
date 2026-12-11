@@ -482,6 +482,7 @@ const SCENARIOS: &[&str] = &[
     "prune",
     "rm-running",
     "rm-done",
+    "rm-done-batch",
     "run-key",
     "run-key-new",
     "run-key-new-strict",
@@ -983,6 +984,62 @@ fn prune_in_a_dispatch() {
 }
 
 // -- rm ---------------------------------------------------------------------------
+
+/// `rm --done` over one deletable job and jobs it may never delete: no `rc`
+/// (running), a non-regular `rc`, an unreadable `rc`, a `pending` marker, and a
+/// finished job whose `mule-<id>` session is alive. The verb is best-effort, so
+/// a fault may leave the deletable job behind or fail the call -- but no
+/// injected failure may take any of the others.
+#[test]
+fn rm_done_never_deletes_what_it_may_not() {
+    exercise(&Scenario {
+        name: "rm-done-batch",
+        baseline: |host, ids, out| {
+            exited(out, 0)?;
+            let now = jobs(host);
+            if now.contains(&ids[0]) {
+                return Err("the finished job is still there".into());
+            }
+            kept(host, &ids[1..])
+        },
+        hold_for: None,
+        max_call: None,
+        setup: |h| {
+            let done = finished(h, &["run", "--quiet", "exit 1"]);
+            let running = running(h, &["run", "--quiet", "sleep 60"]);
+            let live = finished(h, &["run", "--quiet", "exit 1"]);
+            let pending = finished(h, &["run", "--quiet", "exit 1"]);
+            let dir_rc = finished(h, &["run", "--quiet", "exit 1"]);
+            let unreadable = finished(h, &["run", "--quiet", "exit 1"]);
+            std::fs::write(h.jobs().join(&pending).join("pending"), "").unwrap();
+            let rc = h.jobs().join(&dir_rc).join("rc");
+            std::fs::remove_file(&rc).unwrap();
+            std::fs::create_dir(&rc).unwrap();
+            std::fs::set_permissions(
+                h.jobs().join(&unreadable).join("rc"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+            h.tmux
+                .command(&[
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &format!("mule-{live}"),
+                    "sleep 60",
+                ])
+                .status()
+                .unwrap();
+            vec![done, running, live, pending, dir_rc, unreadable]
+        },
+        verb: |ids| {
+            let mut v = vec!["rm".to_string(), "--done".into()];
+            v.extend(ids.iter().cloned());
+            v
+        },
+        check: |host, ids, _| kept(host, &ids[1..]),
+    });
+}
 
 fn rm_check(_: &ShimHost, _: &[String], out: &Output) -> Result<(), String> {
     if out.status.success() {

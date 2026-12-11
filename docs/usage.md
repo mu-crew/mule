@@ -151,6 +151,17 @@ running jobs and orphans alone. Prefer `mule kill` when you want the exit code
 recorded as **137** without dropping state; use `kill --rm` to end and discard
 in one invocation.
 
+`mule rm --done <id>...` removes, in one round trip, only those of the listed
+jobs that are provably finished: `rc` is a readable number, there is no
+`pending` marker, and neither `mule-<id>` nor `watch-<id>` is alive. Anything
+else (missing, running, pending, orphaned, unreadable) is skipped silently and
+never killed. It prints the ids it removed. This is best-effort pruning, like
+`rm --all` limited to your list: exit 0 does **not** prove every id is gone
+(use `rm <id>` for that). Exit 3 means no master; exit 1 means the jobs root or
+session list could not be verified, and nothing was deleted. It needs at least
+one id and cannot be combined with `--all` or `--retry-for`; plain `rm` takes
+exactly one id.
+
 `mule rm <id> --retry-for SECS` is the signal-path stop a lease or `exec`
 spawns. You rarely type it. It waits for a missing master (a `-O check` every
 5s; it never opens one), retries a failed `rm` after 5, 10, 20, then every 30s,
