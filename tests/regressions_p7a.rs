@@ -568,14 +568,45 @@ fn expiry_rotation_drains_past_unprunable_jobs() {
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
     };
-    // 1_800_000_000 % 6 == 0, so skip = 0 then 3: two disjoint 3-slot
-    // windows of the 6-cycle. Bad jobs burn probe slots, so the good job
-    // can only go in the window that holds it.
-    let t = 1_800_000_000;
-    dispatch_at(t);
-    let after_first = good.exists();
-    assert_eq!(remaining(&dirs), if after_first { 6 } else { 5 });
-    dispatch_at(t + 3);
+    // Query find's actual directory order so we can pick a bad-only 3-slot
+    // window first, then a window that reaches `good` on probe #3.
+    let good_rc = good.join("rc");
+    let find_good_pos = || -> u64 {
+        let out = std::process::Command::new("find")
+            .arg(host.jobs())
+            .args([
+                "-mindepth",
+                "2",
+                "-maxdepth",
+                "2",
+                "-name",
+                "rc",
+                "-type",
+                "f",
+                "-mmin",
+                "+1439",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines.len(), 6, "expected 6 aged rc files: {lines:?}");
+        lines
+            .iter()
+            .position(|l| std::path::Path::new(l) == good_rc)
+            .expect("good rc in find output") as u64
+    };
+    let t = 1_800_000_000u64; // 1_800_000_000 % 6 == 0
+    let pos1 = find_good_pos();
+    // Window {(pos1+3)%6, (pos1+4)%6, (pos1+5)%6}: 3 bad jobs, excludes good.
+    dispatch_at(t + (pos1 + 3) % 6);
+    assert!(
+        good.exists() && remaining(&dirs) == 6,
+        "3 unprunable probes must consume all 3 slots and spare good"
+    );
+    let pos2 = find_good_pos();
+    // Window {(pos2+4)%6, (pos2+5)%6, pos2}: 2 bad jobs then good as probe #3.
+    dispatch_at(t + (pos2 + 4) % 6);
     assert!(!good.exists(), "rotation reaches the good job");
     assert!(dirs[..5].iter().all(|d| d.exists()), "bad jobs are spared");
 }
