@@ -601,20 +601,28 @@ pub fn prune(host: &Host) -> String {
     format!(
         "( {prelude}mule_socket={socket}; root={JOBS_ROOT}; \
            if mule_absent \"$root\" \"jobs root\"; then exit 0; fi; \
-           ( expired=$(find \"$root\" -mindepth 2 -maxdepth 2 -name expire-key -type f -mmin +10079) \
+           ( expired=$(find \"$root\" -mindepth 2 -maxdepth 2 -name rc -type f -mmin +1439) \
              || mule_u \"cannot list expiring keys\"; \
-           checked_sessions=; \
-           if [ -n \"$expired\" ]; then mule_now; cutoff=$((REPLY - 604800)); fi; \
-           printf '%s\\n' \"$expired\" | while IFS= read -r marker; do \
-             [ -n \"$marker\" ] || continue; \
-             d=${{marker%/expire-key}}; id=${{d##*/}}; rc=\"$d/rc\"; \
+           [ -n \"$expired\" ] || exit 0; \
+           mule_now; now=$REPLY; cutoff=$((now - 86400)); \
+           total=$(printf '%s\\n' \"$expired\" | wc -l) || mule_u \"cannot count expiring keys\"; \
+           total=$((total + 0)); [ \"$total\" -gt 0 ] || exit 0; \
+           skip=$((now % total)); checked_sessions=; probed=0; \
+           printf '%s\\n' \"$expired\" | awk -v s=\"$skip\" \
+             '{{ a[NR] = $0 }} END {{ for (i = s + 1; i <= NR; i++) print a[i]; for (i = 1; i <= s; i++) print a[i] }}' \
+             | while IFS= read -r rc; do \
+             [ -n \"$rc\" ] || continue; \
+             d=${{rc%/rc}}; id=${{d##*/}}; marker=\"$d/expire-key\"; \
+             [ -f \"$marker\" ] && [ ! -e \"$d/pending\" ] || continue; \
+             if [ -z \"$checked_sessions\" ]; then mule_sessions; checked_sessions=1; fi; \
+             if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
+             [ \"$probed\" -ge 3 ] && break; \
+             probed=$((probed + 1)); \
              ( mule_regular \"$rc\" rc && mule_regular \"$marker\" \
                && mule_absent \"$d/pending\" || exit 1; \
                mule_mtime \"$rc\"; [ \"$REPLY\" -le \"$cutoff\" ] || exit 1; \
                mule_read \"$d/key\" key; mule_read \"$rc\" rc; mule_digits rc \
              ) || continue; \
-             if [ -z \"$checked_sessions\" ]; then mule_sessions; checked_sessions=1; fi; \
-             if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
              rm -rf \"$d\" || mule_u \"cannot remove $d\"; \
            done ) || :; \
            old=$(find \"$root\" -mindepth 1 -maxdepth 1 -type d -mtime +{keep}) \

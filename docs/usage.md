@@ -228,7 +228,7 @@ the dispatch refuses rather than risk a second run. Keys work with `--wait`,
 `--tui` and `--lease`.
 
 Pass `--expire-key` at dispatch to let a later dispatch prune the finished
-job and release its key seven days after completion. This is an opt-in per
+job and release its key 24 hours after completion. This is an opt-in per
 job and does not work with `--lease`. The key can start a new job once pruned.
 Use it only if your caller can stop replaying a call after the recovery
 window. Existing keys are not changed.

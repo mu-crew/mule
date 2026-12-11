@@ -471,6 +471,102 @@ fn expiring_keys_age_from_completion_and_keep_live_jobs() {
     );
 }
 
+/// Make `n` finished, aged `expire-key` jobs by hand; `bad` of them (the
+/// lexically first) carry an empty `rc`, so they are never prunable.
+fn aged_expiring_jobs(host: &ShimHost, n: usize, bad: usize) -> Vec<PathBuf> {
+    let touch = |path: &Path, stamp: &str| {
+        assert!(
+            std::process::Command::new("touch")
+                .args(["-t", stamp])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    (0..n)
+        .map(|i| {
+            let dir = host.jobs().join(format!("{:06x}", 0xa00000 + i));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("key"), format!("k{i}")).unwrap();
+            std::fs::write(dir.join("expire-key"), "").unwrap();
+            std::fs::write(dir.join("rc"), if i < bad { "" } else { "0" }).unwrap();
+            touch(&dir.join("rc"), "202001010000");
+            dir
+        })
+        .collect()
+}
+
+fn remaining(dirs: &[PathBuf]) -> usize {
+    dirs.iter().filter(|d| d.exists()).count()
+}
+
+#[test]
+fn expiring_keys_wait_a_full_day_from_rc() {
+    if skip() {
+        return;
+    }
+    let host = ShimHost::new("rg-expire-24h");
+    let dirs = aged_expiring_jobs(&host, 2, 0);
+    // 12h old: kept. 30h old: pruned.
+    let stamp = |hours: u64| {
+        let t = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(dirs[0].join("rc"))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    };
+    stamp(12);
+    std::fs::File::options()
+        .write(true)
+        .open(dirs[1].join("rc"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 3600))
+        .unwrap();
+    assert!(host.mule(&["run", "--quiet", "true"]).status.success());
+    assert!(dirs[0].exists(), "12h after rc is inside the window");
+    assert!(!dirs[1].exists(), "30h after rc is past the window");
+}
+
+#[test]
+fn expiry_probes_at_most_three_jobs_per_dispatch() {
+    if skip() {
+        return;
+    }
+    let host = ShimHost::new("rg-expire-cap");
+    let dirs = aged_expiring_jobs(&host, 8, 0);
+    assert!(host.mule(&["run", "--quiet", "true"]).status.success());
+    assert_eq!(remaining(&dirs), 5, "one dispatch removes at most three");
+    for _ in 0..3 {
+        assert!(host.mule(&["run", "--quiet", "true"]).status.success());
+    }
+    assert_eq!(remaining(&dirs), 0, "later dispatches drain the backlog");
+}
+
+#[test]
+fn expiry_rotation_drains_past_unprunable_jobs() {
+    if skip() {
+        return;
+    }
+    let host = ShimHost::new("rg-expire-rotate");
+    // Five unreadable-rc jobs sort first and could eat every probe slot.
+    let dirs = aged_expiring_jobs(&host, 8, 5);
+    for _ in 0..40 {
+        assert!(host.mule(&["run", "--quiet", "true"]).status.success());
+        if remaining(&dirs) == 5 {
+            break;
+        }
+    }
+    assert_eq!(
+        remaining(&dirs),
+        5,
+        "the three good jobs drain, the bad stay"
+    );
+    assert!(dirs[..5].iter().all(|d| d.exists()));
+}
+
 // -- low: SPEC describes the lookup the code runs --------------------------------
 
 #[test]

@@ -272,7 +272,7 @@ pub enum Commands {
         /// names it. K is 1-128 characters of A-Z a-z 0-9 . _ -.
         #[arg(long, value_name = "K", conflicts_with = "attach")]
         key: Option<crate::key::JobKey>,
-        /// With --key: allow pruning the finished job and its key after seven days
+        /// With --key: allow pruning the finished job and its key after 24 hours
         #[arg(long, requires = "key", conflicts_with = "lease")]
         expire_key: bool,
         /// With --lease: LOCAL:REMOTE unix sockets to forward; repeatable
