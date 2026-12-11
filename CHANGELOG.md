@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [0.7.7] — 2026-12-11
+
+### Added
+
+- `mule rm --done <id>...`: fail-closed batched removal of finished jobs (proves readable numeric `rc`, absent `pending`, and absent `mule-`/`watch-` sessions in one locked round trip without ever calling `kill-session`).
+- Active post-persistence cleanup in `pi --mule`: `grep`, `find`, `ls`, `!`, and persisted `bash`/`reattach` jobs are swept in batches of up to 12 IDs via `mule rm --done` at `turn_end` (non-blocking) and `session_shutdown` (detached).
+
+### Changed
+
+- `--expire-key` retention window shortened from 7 days to 24 hours from `rc` mtime, with `prune()` searching `rc` files, rotating by `now % total`, checking live sessions before probing, and capping probed candidates at 3 per dispatch.
+
 ## [0.7.6] — 2026-12-09
 
 ### Fixed
