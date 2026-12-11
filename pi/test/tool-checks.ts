@@ -561,6 +561,25 @@ const checks = {
 		assert.equal(s.notices.length, notices);
 		assert.equal(s.statuses.length, statuses);
 		assert.deepEqual(s.aborts, []);
+
+		// turn_end must not block on rm --done (runs in the background while
+		// the model thinks on the next turn).
+		await s.run("ls", { path: "src" }, { id: "l3" });
+		const l3 = callJob("l3");
+		const holdRm = join(dir, "hold-rm");
+		writeFileSync(holdRm, "");
+		try {
+			const beforeHold = rms();
+			const t0 = performance.now();
+			await s.turnEnd();
+			const elapsed = performance.now() - t0;
+			assert.ok(elapsed < 500, `turn_end blocked on rm --done (${Math.round(elapsed)}ms)`);
+			await waitFor("the held rm to start", () => rms() > beforeHold);
+			assert.ok(exists(l3), "rm is still blocked on hold-rm after turn_end returned");
+		} finally {
+			rmSync(holdRm, { force: true });
+		}
+		await waitFor("l3 removed after hold-rm lifted", () => !exists(l3));
 		await s.stop();
 	},
 	async cleanupsessions() {

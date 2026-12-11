@@ -295,3 +295,15 @@ test("removeDone runs `mule rm --done` in chunks of 12 and ignores malformed ids
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("removeDone detached swallows async spawn errors without crashing", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "mule-rm-err-")));
+	try {
+		const missing = join(dir, "no-such-mule");
+		await new MuleExecBackend({ bin: missing, host: "h" }).removeDone(["abcdef"], { detached: true });
+		// Give Node's event loop time to deliver ENOENT to the child's error listener.
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

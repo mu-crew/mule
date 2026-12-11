@@ -90,6 +90,7 @@ head -c "$3" >"$2/log"; cat >"$2/.overflow"; if [ -s "$2/.overflow" ]; then echo
 	// No `drained`: like mule's, the pipeline is cut, not finalized.
 	try { process.kill(group, "SIGKILL"); } catch { /* gone */ }
 } else if (verb === "rm" && args[0] === "--done") {
+	while (existsSync(join(dir, "hold-rm"))) await new Promise((r) => setTimeout(r, 25));
 	// mule's fail-closed batch: only a finished job (rc present, no pending)
 	// with no live session (the job's process group stands in for the tmux
 	// sessions) is removed, and its key goes with it. Anything else is skipped.
