@@ -38,9 +38,6 @@ use serde_json::{Map, Value, json};
 const PROTOCOL: u64 = 1;
 /// mu3 refuses a request line over 1 MiB; so does this.
 const MAX_REQUEST: usize = 1024 * 1024;
-/// mu3 refuses a response line over 4 MiB. `link.exec` clips each stream to
-/// this many bytes AFTER JSON escaping, leaving room for the envelope.
-const ENCODED_STREAM: usize = 1_500_000;
 /// Read cap for a `mule` child's stream, before escaping.
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// Read cap for a `link.fetch` pack (base64): mule's own default `max_log_bytes`
@@ -971,72 +968,6 @@ fn link_check(ctx: &Ctx, p: &Value) -> Reply {
     }
 }
 
-fn parse_timeout_ms(p: &Value) -> Res<Option<u64>> {
-    match p.get("timeout_ms") {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .filter(|ms| *ms > 0)
-            .map(Some)
-            .ok_or_else(|| RpcError::invalid("'timeout_ms' must be a positive integer")),
-    }
-}
-
-fn link_exec(ctx: &Ctx, p: &Value) -> Reply {
-    let go = || -> Res<Value> {
-        let host = ctx.host(Some(req_str(p, "host_ref")?))?;
-        let argv: Vec<&str> = p
-            .get("argv")
-            .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::invalid("'argv' must be a non-empty array of strings"))?
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| RpcError::invalid("'argv' must hold only strings"))
-            })
-            .collect::<Res<_>>()?;
-        if argv.is_empty() {
-            return Err(RpcError::invalid("'argv' must not be empty"));
-        }
-        let cwd = opt_str(p, "cwd")?;
-        // Always ONE shell word list, each element quoted: the remote shell
-        // sees exactly these argv boundaries (even for a single element).
-        let command = argv
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Res<Vec<_>>>()?
-            .join(" ");
-        // mu3's own deadline is timeout_ms + 10s (>= 30s): stay inside it.
-        let secs = parse_timeout_ms(p)?.map_or(20, |ms| ms.div_ceil(1000));
-        let ran = ctx
-            .exec(&host, cwd, &command, secs, MAX_OUTPUT)
-            .map_err(Remote::into_error)?;
-        let mut stderr = ran.stderr;
-        let mut code = ran.code.unwrap_or(-1);
-        // --strict-codes: the command's own 3 arrives as 8 with this first line.
-        const NOTE: &str = "mule: command exited 3 (remapped to 8)\n";
-        if code == 8
-            && !ran.partial
-            && let Some(rest) = stderr.strip_prefix(NOTE)
-        {
-            stderr = rest.to_string();
-            code = 3;
-        }
-        let (stdout, cut_o) = clip_encoded(
-            String::from_utf8_lossy(&ran.stdout).into_owned(),
-            ENCODED_STREAM,
-        );
-        let (stderr, cut_e) = clip_encoded(stderr, ENCODED_STREAM);
-        Ok(json!({
-            "exit_code": code,
-            "stdout": stdout,
-            "stderr": stderr,
-            "partial": ran.partial || cut_o || cut_e,
-        }))
-    };
-    go().map_or_else(Reply::Err, Reply::Ok)
-}
-
 // ---------------------------------------------------------------------------
 // Methods: link.fetch (read-only on the remote; writes one local ref)
 // ---------------------------------------------------------------------------
@@ -1606,7 +1537,6 @@ fn handle(ctx: &Ctx, method: &str, params: &Value) -> Reply {
         "effect.reconcile" => reconcile(ctx, params),
         "host.status" => host_status(ctx, params),
         "link.check" => link_check(ctx, params),
-        "link.exec" => link_exec(ctx, params),
         "link.fetch" => link_fetch(ctx, params),
         "workspace.prepare" => workspace_prepare(ctx, params),
         "workspace.status" => workspace_status(ctx, params),

@@ -13,6 +13,7 @@ pub static SSH_ADD: Helper = Helper::new("ssh-add");
 pub static PS: Helper = Helper::new("ps");
 pub static MULE: Helper = Helper::new("mule");
 static MU: Helper = Helper::new("mu");
+static MU3: Helper = Helper::new("mu3");
 
 struct SearchPath {
     explicit: bool,
@@ -46,6 +47,11 @@ pub fn snapshot_path() {
 pub(crate) fn mu_on_path() -> Option<&'static Path> {
     // `mule init` skips registry discovery when PATH is unset.
     SEARCH.explicit.then(|| MU.path().ok()).flatten()
+}
+
+pub(crate) fn mu3_on_path() -> Option<&'static Path> {
+    // `mule init` skips registry discovery when PATH is unset.
+    SEARCH.explicit.then(|| MU3.path().ok()).flatten()
 }
 
 pub struct Helper {

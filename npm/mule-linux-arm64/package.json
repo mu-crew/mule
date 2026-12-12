@@ -1,6 +1,6 @@
 {
   "name": "@mu-crew/mule-linux-arm64",
-  "version": "0.7.7",
+  "version": "0.8.0",
   "description": "mule binary for Linux arm64",
   "license": "MIT",
   "repository": {
@@ -15,9 +15,10 @@
   ],
   "files": [
     "bin/mule",
-    "bin/mu-plugin-mule"
+    "bin/mu-plugin-mule",
+    "bin/mu3-plugin-mule"
   ],
   "scripts": {
-    "prepublishOnly": "node -e \"const fs=require('fs'); for (const p of ['bin/mule','bin/mu-plugin-mule']) { const s=fs.statSync(p); if(!s.isFile()||!s.size||!(s.mode&0o111)){console.error(p+' missing, empty, or not executable'); process.exit(1)} }\""
+    "prepublishOnly": "node -e \"const fs=require('fs'); for (const p of ['bin/mule','bin/mu-plugin-mule','bin/mu3-plugin-mule']) { const s=fs.statSync(p); if(!s.isFile()||!s.size||!(s.mode&0o111)){console.error(p+' missing, empty, or not executable'); process.exit(1)} }\""
   }
 }

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.8.0] — 2026-12-12
+
+### Added
+
+- `mu3-plugin-mule`: native `mu3` plugin binary implementing plugin protocol v1 (`host`, `link`, `workspace` seams; 10 RPCs) over `mule`'s SSH master and remote workspaces.
+- `mule init` now detects both `mu` and `mu3` on `PATH` and registers `mu-plugin-mule` and/or `mu3-plugin-mule` independently.
+
 ## [0.7.7] — 2026-12-11
 
 ### Added

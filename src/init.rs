@@ -14,6 +14,7 @@ use crate::config::{self, Config};
 
 const EXIT_REGISTRATION: i32 = 9;
 const PLUGIN: &str = "mu-plugin-mule";
+const MU3_PLUGIN: &str = "mu3-plugin-mule";
 
 pub(crate) fn run(config_path: Option<&Path>, quiet: bool, replace: bool) -> Result<i32> {
     let path = match config_path {
@@ -42,13 +43,24 @@ pub(crate) fn run(config_path: Option<&Path>, quiet: bool, replace: bool) -> Res
     }
 
     let mu = crate::helper::mu_on_path();
-    if let Some(mu) = mu {
-        if let Err(e) = register(mu, explicit, replace) {
-            let _ = writeln!(io::stderr(), "mule: {e:#}");
-            return Ok(EXIT_REGISTRATION);
-        }
-    } else {
-        writeln!(io::stdout(), "mu not on PATH; skipping plugin registration")?;
+    let mu3 = crate::helper::mu3_on_path();
+    if let Some(mu) = mu
+        && let Err(e) = register(mu, explicit, replace)
+    {
+        let _ = writeln!(io::stderr(), "mule: {e:#}");
+        return Ok(EXIT_REGISTRATION);
+    }
+    if let Some(mu3) = mu3
+        && let Err(e) = register_mu3(mu3, explicit, replace)
+    {
+        let _ = writeln!(io::stderr(), "mule: {e:#}");
+        return Ok(EXIT_REGISTRATION);
+    }
+    if mu.is_none() && mu3.is_none() {
+        writeln!(
+            io::stdout(),
+            "neither mu nor mu3 on PATH; skipping plugin registration"
+        )?;
     }
 
     if !quiet {
@@ -57,6 +69,8 @@ pub(crate) fn run(config_path: Option<&Path>, quiet: bool, replace: bool) -> Res
                 "edit {} to configure a host, then rerun `{init}`",
                 path.display()
             )
+        } else if mu3.is_some() && mu.is_none() {
+            "open the needed masters; add each mu3 host with `mu3 host acquire <name> --plugin mule`".into()
         } else if mu.is_some() {
             "open the needed masters; add each mu host with `mu host add <name> --plugin mule --fetch '<fetch command>'`".into()
         } else {
@@ -122,7 +136,7 @@ fn register(mu: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
             // safe to follow. Anything else may be a deliberate manual
             // registration that backs live hosts/jobs, so it needs --replace.
             ensure!(
-                replace || is_nix_store_upgrade(&row.argv, &argv),
+                replace || is_nix_store_upgrade(&row.argv, &argv, PLUGIN),
                 "mu already has a mule plugin with different arguments: {:?}\nnext: keep that registration, or run `mule init --replace` to switch it to this install (or `mu plugin rm mule` once unused) and rerun `mule init`",
                 row.argv
             );
@@ -154,8 +168,90 @@ fn register(mu: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct Mu3PluginListReply {
+    ok: bool,
+    data: Mu3PluginListData,
+}
+
+#[derive(Deserialize)]
+struct Mu3PluginListData {
+    plugins: Vec<Mu3PluginRow>,
+}
+
+#[derive(Deserialize)]
+struct Mu3PluginRow {
+    name: String,
+    argv: Vec<String>,
+}
+
+fn register_mu3(mu3: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
+    let mule = std::env::current_exe()?.canonicalize()?;
+    let plugin = mule.with_file_name(MU3_PLUGIN);
+    let meta = std::fs::metadata(&plugin).with_context(|| {
+        format!(
+            "missing companion {}\nnext: install a mule package that includes {MU3_PLUGIN} and rerun `mule init`",
+            plugin.display()
+        )
+    })?;
+    check_trust(&mule, &plugin, &meta, config)?;
+
+    let utf8 = |p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            anyhow!(
+                "mu3 cannot register a non-UTF-8 path\nnext: move {} to a UTF-8 path and rerun `mule init`",
+                p.display()
+            )
+        })
+    };
+    let mut argv = vec![utf8(&plugin)?];
+    if let Some(config) = config {
+        argv.extend(["--config".into(), utf8(config)?]);
+    }
+
+    let registered = mu3_output(mu3, &["plugin", "list"])
+        .and_then(|out| {
+            let reply: Mu3PluginListReply =
+                serde_json::from_slice(&out).context("reading mu3's plugin list")?;
+            ensure!(reply.ok, "mu3 plugin list did not report success");
+            Ok(reply.data.plugins)
+        })
+        .context("next: check that `mu3 plugin list` works, then rerun `mule init`")?;
+
+    let mut updating = false;
+    if let Some(row) = registered.into_iter().find(|row| row.name == "mule") {
+        if row.argv != argv {
+            ensure!(
+                replace || is_nix_store_upgrade(&row.argv, &argv, MU3_PLUGIN),
+                "mu3 already has a mule plugin with different arguments: {:?}\nnext: keep that registration, or run `mule init --replace` to switch it to this install (or `mu3 plugin rm mule` once unused) and rerun `mule init`",
+                row.argv
+            );
+        }
+        updating = true;
+    }
+
+    let mut args = vec!["plugin", "add", "mule"];
+    if updating {
+        args.push("--update");
+    }
+    args.push("--");
+    args.extend(argv.iter().map(String::as_str));
+    mu3_output(mu3, &args).context("next: fix the `mu3 plugin add` error and rerun `mule init`")?;
+    if updating {
+        writeln!(io::stdout(), "updated mule registration with mu3")?;
+    } else {
+        writeln!(io::stdout(), "registered mule with mu3")?;
+    }
+    Ok(())
+}
+
+fn mu3_output(mu3: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new(mu3).args(args).stdin(Stdio::null()).output()?;
+    checked_output(&format!("mu3 {} {}", args[0], args[1]), out)
+}
+
 /// True when `new` differs from `old` only by the Nix store path of the plugin.
-fn is_nix_store_upgrade(old: &[String], new: &[String]) -> bool {
+fn is_nix_store_upgrade(old: &[String], new: &[String], bin_name: &str) -> bool {
     // Component-wise, so `/nix/store/../../home/...` (lexically matching,
     // resolving outside the store) is not mistaken for a Nix registration.
     let store = |s: &String| {
@@ -167,7 +263,7 @@ fn is_nix_store_upgrade(old: &[String], new: &[String]) -> bool {
             && c[1] == Component::Normal("nix".as_ref())
             && c[2] == Component::Normal("store".as_ref())
             && c[3..].iter().all(|x| matches!(x, Component::Normal(_)))
-            && c[c.len() - 1] == Component::Normal("mu-plugin-mule".as_ref())
+            && c[c.len() - 1] == Component::Normal(bin_name.as_ref())
     };
     old.len() == new.len()
         && !old.is_empty()
@@ -284,38 +380,50 @@ mod tests {
 
     #[test]
     fn nix_store_upgrade_rules() {
+        use super::{MU3_PLUGIN, PLUGIN};
         let old = "/nix/store/aaa-mule/bin/mu-plugin-mule";
         let new = "/nix/store/bbb-mule/bin/mu-plugin-mule";
-        assert!(is_nix_store_upgrade(&v(&[old]), &v(&[new])));
+        assert!(is_nix_store_upgrade(&v(&[old]), &v(&[new]), PLUGIN));
+        assert!(is_nix_store_upgrade(
+            &v(&["/nix/store/aaa-mule/bin/mu3-plugin-mule"]),
+            &v(&["/nix/store/bbb-mule/bin/mu3-plugin-mule"]),
+            MU3_PLUGIN
+        ));
+        assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[new]), MU3_PLUGIN));
         let cfg = ["--config", "/c.toml"];
         assert!(is_nix_store_upgrade(
             &v(&[old, cfg[0], cfg[1]]),
-            &v(&[new, cfg[0], cfg[1]])
+            &v(&[new, cfg[0], cfg[1]]),
+            PLUGIN
         ));
         assert!(!is_nix_store_upgrade(
             &v(&[old, cfg[0], cfg[1]]),
-            &v(&[new, cfg[0], "/d.toml"])
+            &v(&[new, cfg[0], "/d.toml"]),
+            PLUGIN
         ));
-        assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[new, "x"])));
+        assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[new, "x"]), PLUGIN));
         assert!(!is_nix_store_upgrade(
             &v(&["/home/u/.npm/mu-plugin-mule"]),
-            &v(&[new])
+            &v(&[new]),
+            PLUGIN
         ));
         assert!(!is_nix_store_upgrade(
             &v(&[old]),
-            &v(&["/usr/bin/mu-plugin-mule"])
+            &v(&["/usr/bin/mu-plugin-mule"]),
+            PLUGIN
         ));
         assert!(!is_nix_store_upgrade(
             &v(&[old]),
-            &v(&["/nix/store/x/other"])
+            &v(&["/nix/store/x/other"]),
+            PLUGIN
         ));
-        assert!(!is_nix_store_upgrade(&[], &[]));
+        assert!(!is_nix_store_upgrade(&[], &[], PLUGIN));
         for bad in [
             "/nix/store/../../home/u/.local/bin/mu-plugin-mule",
             "/nix/store/./foo/bin/mu-plugin-mule",
         ] {
-            assert!(!is_nix_store_upgrade(&v(&[bad]), &v(&[new])));
-            assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[bad])));
+            assert!(!is_nix_store_upgrade(&v(&[bad]), &v(&[new]), PLUGIN));
+            assert!(!is_nix_store_upgrade(&v(&[old]), &v(&[bad]), PLUGIN));
         }
     }
 }

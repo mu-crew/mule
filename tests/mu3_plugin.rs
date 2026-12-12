@@ -286,12 +286,6 @@ fn invalid_params_are_rejected_before_anything_runs() {
             "workspace.remove",
             json!({"effect_id": "e", "path": "/p", "force": "yes"}),
         ),
-        ("link.exec", json!({"host_ref": "box", "argv": []})),
-        ("link.exec", json!({"host_ref": "box", "argv": ["ok", 3]})),
-        (
-            "link.exec",
-            json!({"host_ref": "box", "argv": ["ok"], "timeout_ms": 0}),
-        ),
         (
             "link.fetch",
             json!({"host_ref": "box", "remote_repo": "/r", "local_repo": "/l",
@@ -362,7 +356,6 @@ fn unknown_host_profile_is_not_found() {
     for (method, params) in [
         ("host.status", json!({"host_ref": "nope"})),
         ("link.check", json!({"host_ref": "nope"})),
-        ("link.exec", json!({"host_ref": "nope", "argv": ["true"]})),
         (
             "workspace.status",
             json!({"host_ref": "nope", "path": "/p"}),
@@ -387,8 +380,8 @@ fn a_missing_config_is_not_found() {
     std::fs::remove_file(fx.config()).unwrap();
     let e = fx.err(
         "ok",
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["true"]}),
+        "workspace.status",
+        json!({"host_ref": "box", "path": "/p"}),
     );
     assert_eq!(e["code"], -32003);
     assert_eq!(e["data"]["kind"], "config_missing");
@@ -399,28 +392,16 @@ fn a_missing_control_master_needs_a_human() {
     let fx = Fx::new();
     let e = fx.err(
         "nomaster",
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["true"]}),
-    );
-    assert_eq!(e["code"], -32002);
-    assert_eq!(e["data"]["remedy"], "ssh -MNf -S /tmp/box.sock box");
-    let e = fx.err(
-        "nomaster",
         "workspace.status",
         json!({"host_ref": "box", "path": "/p"}),
     );
     assert_eq!(e["code"], -32002);
+    assert_eq!(e["data"]["remedy"], "ssh -MNf -S /tmp/box.sock box");
 }
 
 #[test]
 fn network_failure_is_host_unreachable() {
     let fx = Fx::new();
-    let e = fx.err(
-        "unreachable",
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["true"]}),
-    );
-    assert_eq!(e["code"], -32004);
     let e = fx.err(
         "unreachable",
         "workspace.status",
@@ -469,59 +450,6 @@ fn host_status_and_link_check_read_the_master_state() {
 
     let t = fx.rpc("no_tmux", "host.status", json!({"host_ref": "box"}));
     assert_eq!(t.reply.unwrap()["result"]["state"], "degraded");
-}
-
-#[test]
-fn link_exec_passes_argv_as_argv_and_reports_the_result() {
-    let fx = Fx::new();
-    // Every one of these would break a naive `join(" ")`.
-    let nasty = "a b'c\"d$HOME;`id`\n*";
-    let r = fx.ok(
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["printf", "%s|%s", nasty, "x y"]}),
-    );
-    assert_eq!(r["exit_code"], 0);
-    assert_eq!(r["stdout"], format!("{nasty}|x y"));
-    assert_eq!(r["partial"], false);
-
-    // A single element is one command word, not a shell string.
-    let r = fx.ok(
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["echo hi; echo bye"]}),
-    );
-    assert_eq!(r["exit_code"], 127, "{r}");
-
-    // cwd, a nonzero exit and stderr are the command's.
-    let r = fx.ok(
-        "link.exec",
-        json!({"host_ref": "box", "cwd": fx.work(), "timeout_ms": 5000,
-            "argv": ["sh", "-c", "pwd -P; echo oops >&2; exit 4"]}),
-    );
-    assert_eq!(r["exit_code"], 4);
-    assert_eq!(
-        r["stdout"].as_str().unwrap().trim(),
-        fx.work().to_str().unwrap()
-    );
-    assert_eq!(r["stderr"].as_str().unwrap().trim(), "oops");
-
-    // A command's own exit 3 is a result, never a hand-back to a human.
-    let r = fx.ok(
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["sh", "-c", "echo e >&2; exit 3"]}),
-    );
-    assert_eq!(r["exit_code"], 3);
-    assert_eq!(r["stderr"].as_str().unwrap(), "e\n");
-}
-
-#[test]
-fn link_exec_stdout_is_clipped_to_fit_mu3s_response_bound() {
-    let fx = Fx::new();
-    let r = fx.ok(
-        "link.exec",
-        json!({"host_ref": "box", "argv": ["sh", "-c", "head -c 3000000 /dev/zero | tr '\\0' 'x'"]}),
-    );
-    assert_eq!(r["partial"], true);
-    assert!(r["stdout"].as_str().unwrap().len() <= 1_500_000);
 }
 
 // --- workspace --------------------------------------------------------------

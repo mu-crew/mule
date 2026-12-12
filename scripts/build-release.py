@@ -52,7 +52,7 @@ def main(target):
         check=True,
     )
     output = Path("target") / target / "release"
-    check_paths((output / "mule", output / "mu-plugin-mule"), remaps)
+    check_paths((output / "mule", output / "mu-plugin-mule", output / "mu3-plugin-mule"), remaps)
 
 
 if __name__ == "__main__":

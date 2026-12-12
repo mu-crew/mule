@@ -87,7 +87,9 @@ fn no_mu_seeds_once_without_needing_the_plugin() {
     let h = Install::new();
     let out = success(h.init(&[]));
     assert_eq!(
-        out.lines().filter(|l| l.contains("mu not on PATH")).count(),
+        out.lines()
+            .filter(|l| l.contains("neither mu nor mu3 on PATH"))
+            .count(),
         1
     );
     let seeded = fs::read_to_string(h.config()).unwrap();
