@@ -1350,7 +1350,8 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Host(HostCmd::List { json }) => {
             host_list(&cfg, &Ssh, json)?;
             if !quiet && cfg.hosts().is_empty() {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "next: no hosts configured; uncomment a block in the config, \
                      or add `[hosts.dev]` with `target = \"dev\"`"
                 );
@@ -1364,7 +1365,10 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 } else {
                     "mule host info"
                 };
-                eprintln!("next: {next} for OS, cores, RAM, and GPU");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "next: {next} for OS, cores, RAM, and GPU"
+                );
             }
             Ok(0)
         }
