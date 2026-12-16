@@ -342,17 +342,143 @@ fn empty_config_ls_and_key_prefix_fail_closed() {
 fn empty_config_host_info_is_empty_but_named_host_is_unknown() {
     let out = run_empty(&["host", "info"]);
     assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
     let out = run_empty(&["host", "info", "--json"]);
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         r#"{"count":0,"items":[]}"#
     );
-    let out = run_empty(&["host", "info", "--host", "dev"]);
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("unknown host \"dev\"; no hosts configured"),
-        "{err}"
+    for args in [
+        &["host", "info", "--host", "dev"][..],
+        &["host", "info", "--host", "dev", "--json"][..],
+    ] {
+        let out = run_empty(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("unknown host \"dev\"; no hosts configured"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("config.toml"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn default_config_missing_seeds_then_empty_lists_zero() {
+    let dir = std::env::temp_dir().join(format!("mule-default-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let seeded = dir.join("mule").join("config.toml");
+
+    // First run without --config: seeds template and exits 1.
+    let first = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["host", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1));
+    assert!(first.stdout.is_empty());
+    assert!(seeded.exists(), "expected template at {}", seeded.display());
+    let err = String::from_utf8_lossy(&first.stderr);
+    assert!(err.contains("no hosts configured yet"), "{err}");
+
+    // Second run against the seeded empty template: succeeds with empty JSON.
+    let second = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["host", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&second.stdout).trim(),
+        r#"{"count":0,"items":[]}"#
     );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn empty_lease_config_snapshot_is_rejected() {
+    for snapshot in ["", "# empty\n"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+            .env("MULE_LEASE_CONFIG", snapshot)
+            .args(["--lease-config-env", "host", "list", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "snapshot={snapshot:?}");
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("invalid plugin lease configuration snapshot"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_pipes_never_panic_on_host_list_or_info() {
+    use std::os::fd::FromRawFd;
+    use std::process::Stdio;
+
+    fn closed_write_end() -> Stdio {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe {
+            libc::close(fds[0]);
+            Stdio::from_raw_fd(fds[1])
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("mule-epipe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty_cfg = dir.join("empty.toml");
+    let one_cfg = dir.join("one.toml");
+    std::fs::write(&empty_cfg, "# no hosts\n").unwrap();
+    std::fs::write(
+        &one_cfg,
+        "[hosts.dev]\ntarget = \"dev\"\nsocket = \"/nonexistent/mule-epipe.sock\"\n",
+    )
+    .unwrap();
+
+    // Closed stdout on JSON listings: clean exit 1 (never 101 panic).
+    for (cfg, args) in [
+        (&empty_cfg, &["host", "list", "--json"][..]),
+        (&empty_cfg, &["host", "info", "--json"][..]),
+        (&one_cfg, &["host", "list", "--json"][..]),
+    ] {
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+            .arg("--config")
+            .arg(cfg)
+            .args(args)
+            .stdout(closed_write_end())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "closed stdout {args:?}");
+    }
+
+    // Closed stderr on hints/remedies: clean exit 0 (never 101 panic).
+    for (cfg, args) in [
+        (&empty_cfg, &["host", "list"][..]),
+        (&empty_cfg, &["host", "list", "--json"][..]),
+        (&one_cfg, &["host", "list"][..]),
+        (&one_cfg, &["host", "list", "--json"][..]),
+    ] {
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+            .arg("--config")
+            .arg(cfg)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(closed_write_end())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "closed stderr {args:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -640,13 +640,14 @@ pub fn host_list(cfg: &Config, t: &dyn Transport, json: bool) -> Result<()> {
                 master: *master,
             })
             .collect::<Vec<_>>();
-        println!(
+        writeln!(
+            std::io::stdout().lock(),
             "{}",
             serde_json::to_string(&JsonItems {
                 count: items.len(),
                 items,
             })?
-        );
+        )?;
         return Ok(());
     }
 
@@ -665,7 +666,8 @@ pub fn host_list(cfg: &Config, t: &dyn Transport, json: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     if rows.iter().any(|(_, up)| !up) {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "\nsome hosts have no control master. mule cannot open one \
              (ssh -MNf needs a TTY for a hardware token).\n\
              A human may need to tap a key; ask rather than retrying:"
@@ -676,7 +678,7 @@ pub fn host_list(cfg: &Config, t: &dyn Transport, json: bool) -> Result<()> {
                 // socket directory is prepared here too: ssh cannot create it
                 // and the printed command fails without it, after the 2FA
                 // prompt.
-                eprintln!("  {}", crate::errors::master_command(h));
+                let _ = writeln!(std::io::stderr(), "  {}", crate::errors::master_command(h));
             }
         }
     }
@@ -1150,6 +1152,10 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             .context("missing plugin lease configuration snapshot")?;
         let cfg =
             Config::parse(&snapshot).context("invalid plugin lease configuration snapshot")?;
+        anyhow::ensure!(
+            !cfg.hosts().is_empty(),
+            "invalid plugin lease configuration snapshot: no hosts configured"
+        );
         (cfg, crate::lease::StopConfig::Snapshot(snapshot))
     } else {
         let cfg = load_config(cli.config.as_deref())?;

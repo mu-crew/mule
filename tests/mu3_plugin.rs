@@ -378,9 +378,28 @@ fn unknown_host_profile_is_not_found() {
 fn a_config_with_no_hosts_is_unknown_host() {
     let fx = Fx::new();
     std::fs::write(fx.config(), "# no hosts\n").unwrap();
-    let e = fx.err("ok", "host.status", json!({"host_ref": "box"}));
-    assert_eq!(e["code"], -32003, "{e}");
-    assert_eq!(e["data"]["kind"], "unknown_host");
+    for (method, params) in [
+        ("host.status", json!({"host_ref": "box"})),
+        ("link.check", json!({"host_ref": "box"})),
+        ("workspace.status", json!({"path": "/p"})),
+        (
+            "workspace.prepare",
+            json!({"effect_id": "e1", "host_ref": "box", "repo": "/r",
+            "base_sha": "b".repeat(40)}),
+        ),
+        (
+            "workspace.remove",
+            json!({"effect_id": "e2", "host_ref": "box", "path": "/p"}),
+        ),
+        ("workspace.remove", json!({"effect_id": "e3", "path": "/p"})),
+    ] {
+        let e = fx.err("ok", method, params);
+        assert_eq!(e["code"], -32003, "{method}: {e}");
+        assert_eq!(e["data"]["kind"], "unknown_host", "{method}: {e}");
+    }
+    assert!(!fx.ledger("e1").exists());
+    assert!(!fx.ledger("e2").exists());
+    assert!(!fx.ledger("e3").exists());
 }
 
 #[test]

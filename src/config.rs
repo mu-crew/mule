@@ -91,6 +91,7 @@ struct RawConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     hosts: Vec<Host>,
+    source: Option<PathBuf>,
 }
 
 /// Is `value` safe to use as one component of a filesystem path?
@@ -225,7 +226,9 @@ impl Config {
     fn read(path: &Path, parse: fn(&str) -> Result<Self>) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        parse(&text).with_context(|| format!("in config {}", path.display()))
+        let mut cfg = parse(&text).with_context(|| format!("in config {}", path.display()))?;
+        cfg.source = Some(path.to_path_buf());
+        Ok(cfg)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -283,7 +286,10 @@ impl Config {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { hosts })
+        Ok(Self {
+            hosts,
+            source: None,
+        })
     }
 
     pub fn hosts(&self) -> &[Host] {
@@ -303,9 +309,15 @@ impl Config {
         };
         if self.hosts.is_empty() {
             const FIX: &str = "uncomment a block, or add:\n\n    [hosts.dev]\n    target = \"dev\"";
+            let where_prefix = match &self.source {
+                Some(path) => format!("in config {}: ", path.display()),
+                None => String::new(),
+            };
             return Err(match name {
-                Some(n) => anyhow!("unknown host {n:?}; no hosts configured\n  {FIX}"),
-                None => anyhow!("no hosts configured\n  {FIX}"),
+                Some(n) => {
+                    anyhow!("{where_prefix}unknown host {n:?}; no hosts configured\n  {FIX}")
+                }
+                None => anyhow!("{where_prefix}no hosts configured\n  {FIX}"),
             });
         }
         match name {

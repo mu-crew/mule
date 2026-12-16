@@ -423,6 +423,18 @@ fn link_exec(ctx: &Ctx, live: &Live, id: &Value, params: &Value) {
     let Some(snap) = snapshot(ctx, id) else {
         return;
     };
+    let Some(cfg) = snap.hosts.as_ref() else {
+        return fail(
+            &ctx.out,
+            id,
+            "permanent",
+            "mule's configuration was invalid at this session's handshake; nothing ran",
+            None,
+        );
+    };
+    if let Err(e) = cfg.host(Some(&host)) {
+        return fail(&ctx.out, id, "permanent", &format!("{e:#}"), None);
+    }
     let cwd = params["cwd"].as_str().unwrap_or(".");
     let timeout = Duration::from_millis(params["timeoutMs"].as_u64().unwrap_or(20_000));
     let args: Vec<String> = [

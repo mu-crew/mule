@@ -137,13 +137,16 @@ fn a_config_with_no_hosts_loads_but_host_lookups_fail() {
     let p = write_config("empty", "# nothing here\n");
     let c = Config::load(&p).unwrap();
     assert!(c.hosts().is_empty());
+    let path_str = p.display().to_string();
     let err = chain(c.host(None).unwrap_err());
     assert!(err.contains("no hosts"), "{err}");
     assert!(err.contains("[hosts.dev]"), "{err}");
+    assert!(err.contains(&path_str), "must name config path: {err}");
     let err = chain(c.host(Some("dev")).unwrap_err());
     assert!(err.contains("unknown host"), "{err}");
     assert!(err.contains("no hosts"), "{err}");
     assert!(err.contains("[hosts.dev]"), "{err}");
+    assert!(err.contains(&path_str), "must name config path: {err}");
     std::fs::remove_dir_all(tmp("empty")).ok();
 }
 

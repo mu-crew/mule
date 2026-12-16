@@ -872,3 +872,34 @@ fn eof_after_a_timeout_reply_still_kills_the_stalled_helper() {
         );
     }
 }
+
+#[test]
+fn zero_host_config_refuses_link_exec_and_job_calls() {
+    let h = ShimHost::new("zero-hosts");
+    std::fs::write(&h.config, "# no hosts\n").unwrap();
+    let mut p = Plugin::start(&h);
+
+    let v = p.exec("true", 5_000);
+    assert!(
+        v["result"].is_null(),
+        "link.exec must return RPC error: {v}"
+    );
+    assert_eq!(v["error"]["data"]["kind"], "permanent", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no hosts configured"),
+        "{v}"
+    );
+
+    let v = lookup(&mut p, "k1");
+    assert_eq!(v["error"]["data"]["kind"], "permanent", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no hosts configured"),
+        "{v}"
+    );
+}
