@@ -31,7 +31,7 @@ pub(crate) fn run(config_path: Option<&Path>, quiet: bool, replace: bool) -> Res
     })? {
         writeln!(io::stdout(), "wrote {}", path.display())?;
     }
-    let config = Config::load_for_init(&path)
+    let config = Config::load(&path)
         .with_context(|| format!("next: fix {} and rerun `{init}`", path.display()))?;
     for host in config.hosts() {
         writeln!(

@@ -222,10 +222,6 @@ impl Config {
         Self::read(path, Self::parse)
     }
 
-    pub(crate) fn load_for_init(path: &Path) -> Result<Self> {
-        Self::read(path, |text| Self::resolve(toml::from_str(text)?))
-    }
-
     fn read(path: &Path, parse: fn(&str) -> Result<Self>) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
@@ -233,16 +229,9 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
+        // Zero hosts is a valid config (a template with every block commented
+        // out); host-targeting verbs fail later in `host()`.
         let raw: RawConfig = toml::from_str(text)?;
-        if raw.hosts.is_empty() {
-            // Reached via the template, whose hosts are all commented out, so
-            // point at the two lines that actually turn it into a config.
-            bail!(
-                "no hosts configured\n  \
-                 uncomment a block, or add:\n\n    \
-                 [hosts.dev]\n    target = \"dev\""
-            );
-        }
         Self::resolve(raw)
     }
 
@@ -312,6 +301,13 @@ impl Config {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        if self.hosts.is_empty() {
+            const FIX: &str = "uncomment a block, or add:\n\n    [hosts.dev]\n    target = \"dev\"";
+            return Err(match name {
+                Some(n) => anyhow!("unknown host {n:?}; no hosts configured\n  {FIX}"),
+                None => anyhow!("no hosts configured\n  {FIX}"),
+            });
+        }
         match name {
             Some(n) => self
                 .hosts

@@ -133,9 +133,14 @@ fn missing_file_says_where_it_looked() {
 }
 
 #[test]
-fn a_config_with_no_hosts_is_an_error_not_an_empty_success() {
+fn a_config_with_no_hosts_loads_but_host_lookups_fail() {
     let p = write_config("empty", "# nothing here\n");
-    let err = chain(Config::load(&p).unwrap_err());
+    let c = Config::load(&p).unwrap();
+    assert!(c.hosts().is_empty());
+    let err = chain(c.host(None).unwrap_err());
+    assert!(err.contains("no hosts"), "{err}");
+    let err = chain(c.host(Some("dev")).unwrap_err());
+    assert!(err.contains("unknown host"), "{err}");
     assert!(err.contains("no hosts"), "{err}");
     std::fs::remove_dir_all(tmp("empty")).ok();
 }
@@ -217,9 +222,11 @@ fn seeding_creates_missing_parent_directories() {
 
 #[test]
 fn the_template_is_a_valid_but_empty_config() {
-    // As written it configures nothing, so mule still says "no hosts" rather
+    // As written it configures nothing, and host lookups say "no hosts" rather
     // than inventing a host that does not exist.
-    let err = chain(Config::parse(mule::config::TEMPLATE).unwrap_err());
+    let c = Config::parse(mule::config::TEMPLATE).unwrap();
+    assert!(c.hosts().is_empty());
+    let err = chain(c.host(None).unwrap_err());
     assert!(err.contains("no hosts"), "{err}");
 }
 

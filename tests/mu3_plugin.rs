@@ -375,6 +375,15 @@ fn unknown_host_profile_is_not_found() {
 }
 
 #[test]
+fn a_config_with_no_hosts_is_unknown_host() {
+    let fx = Fx::new();
+    std::fs::write(fx.config(), "# no hosts\n").unwrap();
+    let e = fx.err("ok", "host.status", json!({"host_ref": "box"}));
+    assert_eq!(e["code"], -32003, "{e}");
+    assert_eq!(e["data"]["kind"], "unknown_host");
+}
+
+#[test]
 fn a_missing_config_is_not_found() {
     let fx = Fx::new();
     std::fs::remove_file(fx.config()).unwrap();

@@ -278,3 +278,54 @@ fn the_host_list_hint_matches_the_callers_surface() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn run_empty(args: &[&str]) -> std::process::Output {
+    let dir = std::env::temp_dir().join(format!(
+        "mule-empty-{}-{}",
+        std::process::id(),
+        args.join("_").replace(['-', ' '], "")
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "# no hosts\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+        .arg("--config")
+        .arg(&config)
+        .args(args)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    out
+}
+
+#[test]
+fn empty_config_lists_nothing_and_exits_zero() {
+    let out = run_empty(&["host", "list"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    let out = run_empty(&["host", "list", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"count":0,"items":[]}"#
+    );
+}
+
+#[test]
+fn empty_config_host_info_is_empty_but_named_host_is_unknown() {
+    let out = run_empty(&["host", "info"]);
+    assert!(out.status.success());
+    let out = run_empty(&["host", "info", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"count":0,"items":[]}"#
+    );
+    let out = run_empty(&["host", "info", "--host", "dev"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("unknown host \"dev\"; no hosts configured"),
+        "{err}"
+    );
+}

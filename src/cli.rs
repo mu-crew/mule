@@ -611,12 +611,20 @@ pub fn load_config(path: Option<&std::path::Path>) -> Result<Config> {
     Config::load(&default)
 }
 
+const EMPTY_ITEMS_JSON: &str = r#"{"count":0,"items":[]}"#;
+
 /// `mule host list`.
 ///
 /// A down master is *information* for this verb, not an error: "which of my
 /// hosts can I use right now" is the question being asked, so it prints the
 /// state and exits 0. Every other verb treats a down master as exit 3.
 pub fn host_list(cfg: &Config, t: &dyn Transport, json: bool) -> Result<()> {
+    if cfg.hosts().is_empty() {
+        if json {
+            println!("{}", EMPTY_ITEMS_JSON);
+        }
+        return Ok(());
+    }
     let rows: Vec<(&crate::config::Host, bool)> =
         cfg.hosts().iter().map(|h| (h, t.master_alive(h))).collect();
 
@@ -863,6 +871,16 @@ fn host_info(
     host_filter: Option<&str>,
     json: bool,
 ) -> Result<i32> {
+    if cfg.hosts().is_empty() {
+        // `Some(name)` fails with "unknown host"; `None` is an empty listing.
+        if host_filter.is_some() {
+            cfg.host(host_filter)?;
+        }
+        if json {
+            println!("{EMPTY_ITEMS_JSON}");
+        }
+        return Ok(0);
+    }
     let rows = collect_host_info(cfg, t, host_filter)?;
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
@@ -1331,7 +1349,12 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         }
         Commands::Host(HostCmd::List { json }) => {
             host_list(&cfg, &Ssh, json)?;
-            if !quiet {
+            if !quiet && cfg.hosts().is_empty() {
+                eprintln!(
+                    "next: no hosts configured; uncomment a block in the config, \
+                     or add `[hosts.dev]` with `target = \"dev\"`"
+                );
+            } else if !quiet {
                 // Mirror the surface the caller actually asked for. Handing
                 // `--json` to someone who just read a table gives a human a
                 // machine format, and dropping it for someone parsing JSON
