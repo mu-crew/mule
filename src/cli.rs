@@ -621,7 +621,7 @@ const EMPTY_ITEMS_JSON: &str = r#"{"count":0,"items":[]}"#;
 pub fn host_list(cfg: &Config, t: &dyn Transport, json: bool) -> Result<()> {
     if cfg.hosts().is_empty() {
         if json {
-            println!("{}", EMPTY_ITEMS_JSON);
+            writeln!(std::io::stdout().lock(), "{EMPTY_ITEMS_JSON}")?;
         }
         return Ok(());
     }
@@ -877,7 +877,7 @@ fn host_info(
             cfg.host(host_filter)?;
         }
         if json {
-            println!("{EMPTY_ITEMS_JSON}");
+            writeln!(std::io::stdout().lock(), "{EMPTY_ITEMS_JSON}")?;
         }
         return Ok(0);
     }

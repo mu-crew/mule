@@ -303,12 +303,39 @@ fn empty_config_lists_nothing_and_exits_zero() {
     let out = run_empty(&["host", "list"]);
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("next: no hosts configured"), "{err}");
+
+    let out = run_empty(&["--quiet", "host", "list"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(
+        out.stderr.is_empty(),
+        "--quiet must suppress empty hint: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     let out = run_empty(&["host", "list", "--json"]);
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         r#"{"count":0,"items":[]}"#
     );
+}
+
+#[test]
+fn empty_config_ls_and_key_prefix_fail_closed() {
+    for args in [
+        &["ls"][..],
+        &["ls", "--json", "--key-prefix", "mu."][..],
+        &["--quiet", "ls", "--json", "--key-prefix", "mu."][..],
+    ] {
+        let out = run_empty(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("no hosts configured"), "{args:?}: {err}");
+    }
 }
 
 #[test]

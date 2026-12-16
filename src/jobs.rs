@@ -78,6 +78,7 @@ pub fn list(
 ) -> Result<(Vec<Row>, Vec<Unreachable>, usize)> {
     let hosts: Vec<&Host> = match host_filter {
         Some(name) => vec![cfg.host(Some(name))?],
+        None if cfg.hosts().is_empty() => return Err(cfg.host(None).unwrap_err()),
         None => cfg.hosts().iter().collect(),
     };
     let mut rows = Vec::new();
