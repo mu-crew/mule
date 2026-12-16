@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.8.1] — 2026-12-16
+
+### Fixed
+
+- Allow valid 0-host configurations (such as configs synced from an empty `hosts.toml`) to load cleanly: `mule host list` and unfiltered `mule host info` exit `0` with empty output (`{"count":0,"items":[]}` under `--json`), while host-selecting verbs (`mule ls`, `mule host info --host <name>`, `mu3-plugin-mule`, `mu-plugin-mule`) fail closed with config path and `[hosts.dev]` hint.
+- Avoid `println!`/`eprintln!` panics (exit 101) on broken stdout/stderr pipes in `mule host list` and `mule host info`.
+- Reject empty `MULE_LEASE_CONFIG` snapshots at the parse boundary and validate configured hosts before spawning in `mu-plugin-mule` `link.exec`.
+
 ## [0.8.0] — 2026-12-12
 
 ### Added
