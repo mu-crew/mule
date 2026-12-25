@@ -14,7 +14,8 @@ without blocking `git fetch`, `rsync`, or choking on `MaxSessions 1` hosts
 `mule`, 5 of 5). File reads and writes go over short `mule serve` batches.
 
 Three ways in: standalone `mule` CLI for everyday remote jobs (zero agent setup
-required); [mu](https://github.com/mu-crew/mu)'s plugin for remote workers; and
+required); plugins for [mu](https://github.com/mu-crew/mu) and
+[mu3](https://github.com/mu-crew/mu3) remote workers; and
 a [pi](https://github.com/earendil-works/pi) extension that keeps your agent
 local while its tools work on the remote tree.
 [Why, with diagrams, and which jobs belong here](docs/why.md).
@@ -32,8 +33,10 @@ Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or `cargo install mule-cli`
 Run `mule init` after installing or upgrading. It seeds the config if missing,
 prints the master command for each host (it opens none), and registers the
 bundled `mu-plugin-mule` with [mu](https://github.com/mu-crew/mu) if `mu` is
-on `PATH`. It creates no mu host profiles. mu requires a plugin owned by you or
-root (such as a Nix store install) that is not group- or world-writable.
+on `PATH`, and `mu3-plugin-mule` with [mu3](https://github.com/mu-crew/mu3)
+if `mu3` is on `PATH`. It creates no mu or mu3 host profiles. mu and mu3
+require a plugin owned by you or root (such as a Nix store install) that is
+not group- or world-writable.
 
 ## Set up a host
 
@@ -65,7 +68,7 @@ go before the command. Also supports timeouts (`--max-secs`), idempotent
 dispatch (`--key`), and full-screen TUI jobs (`--tui`). See the
 [usage guide](docs/usage.md) for choosing a command and cleaning up jobs.
 
-## Use it from mu
+## Use it from mu and mu3
 
 `mu-plugin-mule` is mule's plugin for mu: mu runs `exec` and persistent `lease`
 workers (bound tmux views with a file handle) through mule's private connection
@@ -76,8 +79,19 @@ mu host add box --plugin mule --fetch '<your fetch command>'
 mu host check box
 ```
 
-Details (including setup, `lease` capabilities, and exit codes) in
-[docs/usage.md](docs/usage.md#as-a-mu-plugin-mu-plugin-mule).
+`mu3-plugin-mule` is mule's plugin for mu3: mu3 checks the host, prepares and
+observes a remote workspace, and fetches a run's commits through the same
+private connection. After `mule init`:
+
+```sh
+mu3 host add box --plugin mule --host-ref box
+mu3 host check box
+```
+
+`--host-ref` is the mule host name (`[hosts.box]`). Details for mu (including
+setup, `lease` capabilities, and exit codes) are in
+[docs/usage.md](docs/usage.md#as-a-mu-plugin-mu-plugin-mule); mu3 setup is in
+[docs/usage.md](docs/usage.md#as-a-mu3-plugin-mu3-plugin-mule).
 
 ## Use it from pi
 

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed
+
+- README and usage guide mention mu3 alongside mu: `mule init` registers
+  `mu3-plugin-mule`, and `mu3 host add --plugin mule --host-ref` is the
+  matching host setup.
+
+### Fixed
+
+- `mule init` now hints `mu3 host add <name> --plugin mule --host-ref <name>`
+  when only `mu3` is on `PATH`. The previous `mu3 host acquire` hint called a
+  plugin method `mu3-plugin-mule` does not implement.
+- The private-copy recovery printed by `mule init` now copies `mule` and every
+  companion plugin beside it, so a follow-up `init` can register both `mu` and
+  `mu3`.
+
 ## [0.8.1] — 2026-12-16
 
 ### Fixed

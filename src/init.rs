@@ -70,7 +70,7 @@ pub(crate) fn run(config_path: Option<&Path>, quiet: bool, replace: bool) -> Res
                 path.display()
             )
         } else if mu3.is_some() && mu.is_none() {
-            "open the needed masters; add each mu3 host with `mu3 host acquire <name> --plugin mule`".into()
+            "open the needed masters; add each mu3 host with `mu3 host add <name> --plugin mule --host-ref <name>`".into()
         } else if mu.is_some() {
             "open the needed masters; add each mu host with `mu host add <name> --plugin mule --fetch '<fetch command>'`".into()
         } else {
@@ -352,15 +352,23 @@ fn check_trust(
         return Ok(());
     }
     let config_arg = config_arg(config);
-    // Keep both binaries together so the copied plugin runs the matching mule
-    // rather than falling back to whichever mule happens to be on mu's PATH.
+    // Copy mule and every companion beside it. init registers mu first, so a
+    // recovery that copied only mu-plugin-mule left mu3-plugin-mule behind and
+    // the private init then exited 9.
+    let dir = mule.parent().unwrap_or(Path::new("."));
+    let mut bins = vec![shell_quote(&mule.to_string_lossy())];
+    for name in [PLUGIN, MU3_PLUGIN] {
+        let companion = dir.join(name);
+        if companion.is_file() {
+            bins.push(shell_quote(&companion.to_string_lossy()));
+        }
+    }
     bail!(
-        "{path} is not owned by you; mu won't register it\nnext: as your normal user, install a private copy of both binaries:\n  \
+        "{path} is not owned by you; mu won't register it\nnext: as your normal user, install a private copy of mule and its plugin binaries:\n  \
          mkdir -p -m 0700 \"$HOME/.local/libexec/mule\"\n  \
-         install -m 0755 {} {} \"$HOME/.local/libexec/mule/\"\n  \
+         install -m 0755 {} \"$HOME/.local/libexec/mule/\"\n  \
          \"$HOME/.local/libexec/mule/mule\" init{config_arg}",
-        shell_quote(&mule.to_string_lossy()),
-        shell_quote(&plugin.to_string_lossy())
+        bins.join(" ")
     );
 }
 

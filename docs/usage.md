@@ -642,3 +642,56 @@ with an exit code, a proven missing or orphaned job, and a state mule cannot
 verify. Stop acknowledges only after `mule rm` proves the job and its sessions
 are gone. A missing master is a hand-back, not proof of loss or stop. Open the
 master as directed before retrying close.
+
+### As a mu3 plugin: `mu3-plugin-mule`
+
+`mu3-plugin-mule` is a third binary in this package. It serves
+[mu3](https://github.com/mu-crew/mu3)'s plugin protocol (v1) over stdio, so a
+mu3 host can use mule for host checks, remote workspaces, and commit
+collection instead of holding a session itself. The plugin uses `--mule PATH`
+when given, else `mule` beside itself, else `mule` on `PATH`. `host_ref` is
+the mule host name (`[hosts.<name>]` in mule's config).
+
+```sh
+mule init
+mu3 plugin list
+mu3 host add box --plugin mule --host-ref box
+mu3 host check box
+```
+
+`mule init` writes the commented config template only if missing and prints
+the master command for every configured host without opening any masters. It
+skips mu3 registration if `mu3` is not on `PATH`. Rerun it after upgrading
+mule: if mu3 already has a mule plugin, `init` updates that registration in
+place. It refuses a differing registration unless the change is only a Nix
+store path, or you pass `--replace`. It never creates mu3 host profiles.
+
+mu3 requires a plugin owned by you or root and not group- or world-writable,
+and it also checks ancestor directories. If the install is owned by someone
+else, follow the printed commands to copy `mule`, `mu-plugin-mule`, and
+`mu3-plugin-mule` into a private directory and run `init` there. Refresh that
+copy after upgrading.
+
+The mu3 host's name is independent of the mule host; `--host-ref` ties them.
+`mule init --config PATH` seeds and uses that config instead of the default
+and records its absolute path in the plugin registration. To register
+manually, use
+`mu3 plugin add mule -- /abs/path/to/mu3-plugin-mule [--config PATH]`.
+`init` will not replace an existing registration with different arguments
+unless the change is only a Nix store path, or you pass `--replace`.
+
+`init` exits 0 on success (including when mu and mu3 are absent), 1 on a
+local setup error such as invalid config, and 9 when plugin registration
+fails.
+
+The **host** and **link** seams are `host.status` and `link.check` /
+`link.fetch`. Checks run `mule host info --json`: a master that is up is a
+passing reach, and a master that is down is a hand-back naming the command
+to run. The plugin never opens a master itself. `fetch` lands the remote
+head in `refs/mu3/<run>` on the local repo.
+
+The **workspace** seam prepares, observes, and removes a remote git worktree
+beside the host repo, under `.mu3-worktrees`. Mutating calls are idempotent on
+`effect_id`. After the host is added, `mu3 workspace prepare` and the rest of
+[mu3's remote-workers recipe](https://github.com/mu-crew/mu3/blob/main/skills/mu3/recipes/remote-workers.md)
+drive a `remote_workspace` run.
