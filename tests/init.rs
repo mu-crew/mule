@@ -275,3 +275,100 @@ fn old_mu_without_replace_exits_9_with_upgrade_hint() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("upgrade mu"), "{stderr}");
 }
+
+impl Install {
+    fn fake_mu3(&self) {
+        self.script(
+            "mu3",
+            r#"
+case "$*" in
+    'plugin list')
+        printf '{"ok":true,"data":{"plugins":[]}}\n' ;;
+    'plugin add mule -- '*|'plugin add mule --update -- '*)
+        echo add >> "$HOME/mu3-adds" ;;
+    *) echo "unexpected mu3 call: $*" >&2; exit 42 ;;
+esac
+"#,
+        );
+    }
+}
+
+#[test]
+fn mu3_only_init_hints_host_add_not_acquire() {
+    let h = Install::new();
+    h.fake_mu3();
+    h.script("mu3-plugin-mule", "exit 0");
+    fs::create_dir_all(h.config().parent().unwrap()).unwrap();
+    fs::write(h.config(), "[hosts.box]\ntarget = \"box\"\n").unwrap();
+    let out = h.init(&[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}: {stderr}", out.status);
+    assert!(
+        stderr.contains("mu3 host add <name> --plugin mule --host-ref <name>"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("host acquire"), "{stderr}");
+}
+
+fn foreign_owned_executable() -> Option<PathBuf> {
+    let probe = scratch("uid").join("probe");
+    fs::create_dir_all(probe.parent()?).ok()?;
+    fs::write(&probe, b"x").ok()?;
+    let my_uid = fs::metadata(&probe).ok()?.uid();
+    let _ = fs::remove_file(&probe);
+    for dir in ["/usr/bin", "/bin", "/usr/sbin"] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_file()
+                && meta.uid() != 0
+                && meta.uid() != my_uid
+                && meta.mode() & 0o111 != 0
+                && meta.mode() & 0o022 == 0
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn foreign_owned_plugin_recovery_copies_both_companions() {
+    let Some(foreign) = foreign_owned_executable() else {
+        eprintln!("skipping: no foreign-owned executable to stand in for an untrusted plugin");
+        return;
+    };
+    let h = Install::new();
+    h.fake_mu();
+    h.fake_mu3();
+    fs::copy(
+        env!("CARGO_BIN_EXE_mu-plugin-mule"),
+        h.0.join("bin/mu-plugin-mule"),
+    )
+    .unwrap();
+    fs::copy(
+        env!("CARGO_BIN_EXE_mu3-plugin-mule"),
+        h.0.join("bin/mu3-plugin-mule"),
+    )
+    .unwrap();
+    fs::remove_file(h.0.join("bin/mu-plugin-mule")).unwrap();
+    symlink(&foreign, h.0.join("bin/mu-plugin-mule")).unwrap();
+    let out = h.init(&[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(9), "{stderr}");
+    assert!(stderr.contains("not owned by you"), "{stderr}");
+    let install = stderr
+        .lines()
+        .find(|line| line.contains("install -m 0755"))
+        .unwrap_or("");
+    assert!(
+        install.contains("mu-plugin-mule") && install.contains("mu3-plugin-mule"),
+        "recovery must copy both companions, got: {stderr}"
+    );
+}
