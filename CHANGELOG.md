@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.2] — 2026-12-28
+
 ### Changed
 
 - README and usage guide mention mu3 alongside mu: `mule init` registers
