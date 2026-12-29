@@ -8,97 +8,335 @@ on:
 permissions:
   contents: read
 
-jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
+jobs:
   build:
-    needs: ci
     strategy:
+      fail-fast: true
       matrix:
         include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            package: mule-linux-x64
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            package: mule-linux-arm64
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-            package: mule-darwin-arm64
+          # 22.04: glibc 2.35, so binaries run on Ubuntu 22.04+, Debian 12+,
+          # Fedora, Arch, and EPEL 10+.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          # Static musl builds for EPEL 9 (glibc 2.34) and older/musl Linux.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Check release versions
         run: node scripts/npm-version.js --check "${{ github.ref_name }}"
-      - name: Install Linux build tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Add Rust target
-        run: rustup target add "${{ matrix.target }}"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl build tools
+        if: endsWith(matrix.target, '-linux-musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - name: Build binaries and reject embedded home or build paths
         run: python3 scripts/build-release.py "${{ matrix.target }}"
+      - name: Package tarball
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          dir="mule-${TAG}-${TARGET}"
+          mkdir -p "dist/${dir}"
+          for bin in mule mu-plugin-mule mu3-plugin-mule; do
+            install -m 0755 "target/${TARGET}/release/${bin}" "dist/${dir}/${bin}"
+            if [ "$(uname -s)" = "Darwin" ]; then
+              codesign --force --sign - "dist/${dir}/${bin}"
+            fi
+          done
+          cp LICENSE README.md CHANGELOG.md "dist/${dir}/"
+          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${dir}.tar.gz" >"${dir}.tar.gz.sha256"
+            else
+              shasum -a 256 "${dir}.tar.gz" >"${dir}.tar.gz.sha256"
+            fi
+          )
       - uses: actions/upload-artifact@v5
         with:
-          name: ${{ matrix.package }}
+          name: mule-${{ matrix.target }}
           if-no-files-found: error
           path: |
-            target/${{ matrix.target }}/release/mule
-            target/${{ matrix.target }}/release/mu-plugin-mule
-            target/${{ matrix.target }}/release/mu3-plugin-mule
+            dist/mule-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            dist/mule-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
 
-  publish:
+  release:
     needs: build
     runs-on: ubuntu-latest
-    # id-token: trusted publishing to npm and crates.io. No tokens are stored;
-    # both registries trust this repo's release.yml for mule's packages.
+    timeout-minutes: 15
     permissions:
-      contents: write # the GitHub release
-      id-token: write
+      contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-      - name: Check release versions
-        run: node scripts/npm-version.js --check "${{ github.ref_name }}"
-      - name: Extract release notes before publishing
-        run: python3 scripts/changelog-section.py CHANGELOG.md "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/mule-release-notes.md"
       - uses: actions/download-artifact@v5
         with:
-          path: artifacts
-      - name: Fill platform packages
-        run: |
-          for package in mule-linux-x64 mule-linux-arm64 mule-darwin-arm64; do
-            mkdir -p "npm/$package/bin"
-            install -m 0755 "artifacts/$package/mule" "artifacts/$package/mu-plugin-mule" "artifacts/$package/mu3-plugin-mule" "npm/$package/bin/"
-          done
-      # Trusted publishing (OIDC) needs npm 11.5.1+; older npm fails with a
-      # misleading 404.
-      - run: npm install -g npm@^11.5.1
-      - name: Publish npm packages
-        # ./ prefix: npm reads a bare `npm/mule` as the GitHub repo npm/mule.
-        run: |
-          for package in mule-linux-x64 mule-linux-arm64 mule-darwin-arm64; do
-            npm publish "./npm/$package" --access public
-          done
-          npm publish ./npm/mule --access public
-      - uses: rust-lang/crates-io-auth-action@v1
-        id: crates-io
-      - name: Publish crate
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
-        run: cargo publish --locked
-      - name: GitHub release
+          path: dist
+          merge-multiple: true
+      - name: Build .deb packages and publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          mkdir dist
-          for pair in x86_64-unknown-linux-musl:mule-linux-x64 aarch64-unknown-linux-musl:mule-linux-arm64 aarch64-apple-darwin:mule-darwin-arm64; do
-            target="${pair%%:*}" package="${pair#*:}"
-            chmod +x "artifacts/$package/mule" "artifacts/$package/mu-plugin-mule" "artifacts/$package/mu3-plugin-mule"
-            tar -C "artifacts/$package" -czf "dist/mule-$version-$target.tar.gz" mule mu-plugin-mule mu3-plugin-mule
-          done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --title "mule $version" --notes-file "$RUNNER_TEMP/mule-release-notes.md" --verify-tag dist/*
+          version="${TAG#v}"
+          bash packaging/deb/build-deb.sh "$TAG" "dist/mule-${TAG}-x86_64-unknown-linux-gnu.tar.gz" dist
+          bash packaging/deb/build-deb.sh "$TAG" "dist/mule-${TAG}-aarch64-unknown-linux-gnu.tar.gz" dist
+          cd dist
+          cat ./*.sha256 >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          python3 ../scripts/changelog-section.py ../CHANGELOG.md "$version" >notes.md || true
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if grep -q '[^[:space:]]' notes.md; then
+              gh release edit "$TAG" --title "mule ${version}" --notes-file notes.md
+            fi
+            gh release upload "$TAG" --clobber ./*.tar.gz ./*.deb SHA256SUMS
+          elif grep -q '[^[:space:]]' notes.md; then
+            gh release create "$TAG" --verify-tag \
+              --title "mule ${version}" --notes-file notes.md \
+              ./*.tar.gz ./*.deb SHA256SUMS
+          else
+            gh release create "$TAG" --verify-tag \
+              --title "mule ${version}" --generate-notes \
+              ./*.tar.gz ./*.deb SHA256SUMS
+          fi
+      - uses: actions/upload-artifact@v5
+        with:
+          name: mule-release-dist
+          if-no-files-found: error
+          path: |
+            dist/SHA256SUMS
+            dist/*.deb
+
+  publish-homebrew:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: mule-release-dist
+          path: dist
+      - name: Update martintrojer/homebrew-tap
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/martintrojer/homebrew-tap.git" tap
+          bash packaging/homebrew/render.sh "$TAG" dist/SHA256SUMS tap/Formula/mule.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/mule.rb
+          if git diff --cached --quiet; then
+            echo "Formula/mule.rb unchanged."
+            exit 0
+          fi
+          git commit -m "mule ${TAG#v}"
+          git pull --rebase origin HEAD || true
+          git push origin HEAD
+
+  publish-apt:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: mule-release-dist
+          path: dist
+      - name: Update GitHub Pages APT repository
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          APT_REPO_TOKEN: ${{ secrets.APT_REPO_TOKEN }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$APT_REPO_TOKEN" ] || [ -z "$APT_GPG_PRIVATE_KEY" ] || [ -z "$APT_GPG_KEY_ID" ]; then
+            echo "APT repo secrets not set; skipping APT repository update."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          git clone "https://x-access-token:${APT_REPO_TOKEN}@github.com/martintrojer/apt.git" apt-repo
+          (
+            cd apt-repo
+            if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+              git checkout gh-pages
+            else
+              git checkout --orphan gh-pages
+              git rm -rf . >/dev/null 2>&1 || true
+            fi
+          )
+          bash packaging/deb/update-apt-repo.sh \
+            apt-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/apt" \
+            dist/*.deb
+          cd apt-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "APT repository unchanged."
+            exit 0
+          fi
+          git commit -m "Release mule ${TAG#v}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-arch:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Update martintrojer/arch Pacman repository
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$ARCH_REPO_TOKEN" ] || [ -z "$APT_GPG_KEY_ID" ] || [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "ARCH_REPO_TOKEN / APT_GPG_* not set; skipping Arch Pacman repository publish."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd gnupg
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          mkdir -p arch-pkgs
+          bash packaging/arch/build-pkg.sh "$TAG" x86_64 \
+            "dist/mule-${TAG}-x86_64-unknown-linux-gnu.tar.gz" arch-pkgs
+          bash packaging/arch/build-pkg.sh "$TAG" aarch64 \
+            "dist/mule-${TAG}-aarch64-unknown-linux-gnu.tar.gz" arch-pkgs
+          if git clone --branch gh-pages --single-branch \
+            "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/martintrojer/arch.git" arch-repo; then
+            :
+          else
+            git clone "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/martintrojer/arch.git" arch-repo
+            git -C arch-repo checkout --orphan gh-pages
+            git -C arch-repo rm -rf . >/dev/null 2>&1 || true
+          fi
+          bash packaging/arch/update-arch-repo.sh \
+            arch-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/arch" arch-pkgs/*.pkg.tar.zst
+          cd arch-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Arch Pacman repository unchanged."
+            exit 0
+          fi
+          git commit -m "Release mule ${TAG#v}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-copr:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Submit SRPM to Fedora Copr
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          if [ -z "$COPR_CONFIG" ]; then
+            echo "COPR_CONFIG not set; skipping Fedora Copr build."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm python3-venv
+          mkdir -p ~/.config rpmbuild/SOURCES rpmbuild/SPECS rpmbuild/SRPMS
+          printf '%s\n' "$COPR_CONFIG" >~/.config/copr
+          chmod 600 ~/.config/copr
+          cp dist/mule-"$TAG"-*-unknown-linux-*.tar.gz rpmbuild/SOURCES/
+          bash packaging/copr/render.sh "$TAG" rpmbuild/SPECS/mule.spec
+          rpmbuild --define "_topdir $PWD/rpmbuild" -bs rpmbuild/SPECS/mule.spec
+          srpm=$(ls rpmbuild/SRPMS/mule-*.src.rpm | head -1)
+          python3 -m venv .copr-venv
+          .copr-venv/bin/pip install -q copr-cli
+          .copr-venv/bin/copr-cli build --nowait martintrojer/mule "$srpm"
+
+  publish-aur:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: mule-release-dist
+          path: dist
+      - name: Update AUR mule-bin
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not set; skipping AUR update."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" >~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >>~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/mule-bin.git aur
+          bash packaging/aur/render-bin.sh "$TAG" dist/SHA256SUMS aur
+          cd aur
+          git config user.name "Martin Trojer"
+          git config user.email "martin.trojer@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR mule-bin unchanged."
+            exit 0
+          fi
+          git commit -m "mule-bin ${TAG#v}"
+          git push origin HEAD

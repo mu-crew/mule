@@ -23,12 +23,16 @@ local while its tools work on the remote tree.
 ## Install
 
 ```sh
-npm i -g @mu-crew/mule       # or: nix profile add github:mu-crew/mule (also exposes overlays.default)
+brew install martintrojer/tap/mule
+# or: npm i -g @mu-crew/mule
+# or: nix profile install github:mu-crew/mule
 mule init
 ```
 
-Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or `cargo install mule-cli`
-(Rust 1.88+), or `cargo install --path .` from a clone. The host needs `tmux`.
+Prebuilt for Linux x64, Linux arm64 and macOS arm64. See
+[docs/INSTALL.md](docs/INSTALL.md) for Debian/Ubuntu APT, Fedora/EPEL Copr,
+Arch Linux Pacman, mise, Cargo (`cargo install mule-cli`), and release
+tarballs. The host needs `tmux`.
 
 Run `mule init` after installing or upgrading. It seeds the config if missing,
 prints the master command for each host (it opens none), and registers the

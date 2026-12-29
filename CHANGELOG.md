@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.8.3] — 2026-12-28
+
+### Added
+
+- Multi-channel release packaging and automated publishing for Homebrew, Debian/Ubuntu APT, Arch Linux Pacman, and Fedora/EPEL Copr (plus release `.deb` packages and `docs/INSTALL.md`).
+
 ## [0.8.2] — 2026-12-28
 
 ### Changed
