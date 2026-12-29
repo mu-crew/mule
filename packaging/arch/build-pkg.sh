@@ -52,6 +52,13 @@ mkdir -p "$stage/extract" "$stage/root/usr/bin" \
 tar -xzf "$tarball" -C "$stage/extract" --strip-components=1
 
 install -m 0755 "$stage/extract/${PKG_BIN}" "$stage/root/usr/bin/${PKG_BIN}"
+for extra_bin in ${PKG_EXTRA_BINS:-}; do
+  if [ ! -x "$stage/extract/$extra_bin" ]; then
+    echo "build-pkg.sh: missing extra binary $extra_bin in $tarball" >&2
+    exit 1
+  fi
+  install -m 0755 "$stage/extract/$extra_bin" "$stage/root/usr/bin/$extra_bin"
+done
 if [ -f "$stage/extract/README.md" ]; then
   install -m 0644 "$stage/extract/README.md" "$stage/root/usr/share/doc/${PKG_NAME}/README.md"
 fi

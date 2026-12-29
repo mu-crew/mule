@@ -51,6 +51,13 @@ install -d -m 755 \
   "$pkg_root/usr/share/doc/${PKG_NAME}"
 
 install -m 755 "$src_dir/$PKG_BIN" "$pkg_root/usr/bin/$PKG_BIN"
+for extra_bin in ${PKG_EXTRA_BINS:-}; do
+  if [ ! -x "$src_dir/$extra_bin" ]; then
+    echo "build-deb.sh: missing extra binary $extra_bin in $tarball" >&2
+    exit 1
+  fi
+  install -m 755 "$src_dir/$extra_bin" "$pkg_root/usr/bin/$extra_bin"
+done
 [ -f "$src_dir/README.md" ] && install -m 644 "$src_dir/README.md" "$pkg_root/usr/share/doc/${PKG_NAME}/README.md"
 [ -f "$src_dir/CHANGELOG.md" ] && install -m 644 "$src_dir/CHANGELOG.md" "$pkg_root/usr/share/doc/${PKG_NAME}/CHANGELOG.md"
 [ -f "$src_dir/LICENSE" ] && install -m 644 "$src_dir/LICENSE" "$pkg_root/usr/share/doc/${PKG_NAME}/copyright"

@@ -77,6 +77,11 @@ ${PKG_DESCRIPTION}
 
 %install
 install -Dm755 ${PKG_BIN} %{buildroot}%{_bindir}/${PKG_BIN}
+EOF
+  for extra_bin in ${PKG_EXTRA_BINS:-}; do
+    printf 'install -Dm755 %s %%{buildroot}%%{_bindir}/%s\n' "$extra_bin" "$extra_bin"
+  done
+  cat <<EOF
 
 %check
 %{buildroot}%{_bindir}/${PKG_BIN} ${PKG_VERSION_FLAG}
@@ -85,6 +90,11 @@ install -Dm755 ${PKG_BIN} %{buildroot}%{_bindir}/${PKG_BIN}
 %license ${license_files}
 %doc README.md CHANGELOG.md
 %{_bindir}/${PKG_BIN}
+EOF
+  for extra_bin in ${PKG_EXTRA_BINS:-}; do
+    printf '%%{_bindir}/%s\n' "$extra_bin"
+  done
+  cat <<EOF
 
 %changelog
 * ${date_str} Martin Trojer <martin.trojer@gmail.com> - ${rpm_version}-${rel}

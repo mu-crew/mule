@@ -59,6 +59,11 @@ sha256sums_aarch64=('${sha_aarch64}')
 package() {
   local _dir="\${srcdir}/${PKG_NAME}-\${_tag}-\${CARCH}-unknown-linux-gnu"
   install -Dm755 "\${_dir}/${PKG_BIN}" "\${pkgdir}/usr/bin/${PKG_BIN}"
+EOF
+for extra_bin in ${PKG_EXTRA_BINS:-}; do
+  printf '  install -Dm755 "${_dir}/%s" "${pkgdir}/usr/bin/%s"\n' "$extra_bin" "$extra_bin"
+done >>"$out_dir/PKGBUILD"
+cat >>"$out_dir/PKGBUILD" <<EOF
   [ -f "\${_dir}/README.md" ] && install -Dm644 "\${_dir}/README.md" "\${pkgdir}/usr/share/doc/\${pkgname}/README.md"
   [ -f "\${_dir}/CHANGELOG.md" ] && install -Dm644 "\${_dir}/CHANGELOG.md" "\${pkgdir}/usr/share/doc/\${pkgname}/CHANGELOG.md"
   [ -f "\${_dir}/LICENSE" ] && install -Dm644 "\${_dir}/LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"

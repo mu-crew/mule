@@ -74,6 +74,11 @@ EOF
 
   def install
     bin.install "${PKG_BIN}"
+EOF
+  for extra_bin in ${PKG_EXTRA_BINS:-}; do
+    printf '    bin.install "%s"\n' "$extra_bin"
+  done
+  cat <<EOF
     doc.install "README.md" if File.exist?("README.md")
     doc.install "CHANGELOG.md" if File.exist?("CHANGELOG.md")
     prefix.install "LICENSE" if File.exist?("LICENSE")
