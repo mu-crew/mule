@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use crate::config::Host;
 use crate::errors::MuleError;
 use crate::probe::{Fetch, State, next_interval, probe};
-use crate::transport::Transport;
+use crate::transport::{Output, Transport};
 use crate::wrapper::{JobId, state_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,9 +34,21 @@ pub fn once_mode_aware(
     out: &mut dyn Write,
 ) -> Result<()> {
     crate::errors::require_master(transport, host)?;
-    let dir = state_dir(id);
+    let output = transport.run(host, &mode_aware_script(host, Some(id), selection))?;
+    check_mode_aware_exit(id, &output)?;
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+    }
+    let (bytes, capped) = mode_aware_body(&output.stdout)?;
+    write_log(host, bytes, capped, out)
+}
+
+pub(crate) fn mode_aware_script(host: &Host, id: Option<&JobId>, selection: Selection) -> String {
+    // With no fixed ID, the batch passes a validated ID as $1.
+    let id = id.map_or("$1", JobId::as_str);
+    let dir = format!("{}/{id}", crate::wrapper::JOBS_ROOT);
     let read = selection_command(selection, &dir);
-    let script = format!(
+    format!(
         "if [ ! -d {dir} ]; then exit 44; \
          elif [ \"$(cat {dir}/mode 2>/dev/null)\" = tui ]; then \
            printf '\\036'; \
@@ -45,23 +57,25 @@ pub fn once_mode_aware(
            else echo 'mule: TUI pane is gone and no saved screen is available' >&2; fi; \
          else printf '\\037'; {read}; printf '\\037%s' \"$(cat {dir}/truncated 2>/dev/null)\"; fi",
         socket = host.tmux_socket,
-    );
-    let output = transport.run(host, &script)?;
+    )
+}
+
+pub(crate) fn check_mode_aware_exit(id: &JobId, output: &Output) -> Result<()> {
     if output.code == 44 {
         return Err(MuleError::MissingJob { id: id.to_string() }.into());
     }
     if output.code != 0 {
         bail!("tail failed: {}", output.stderr.trim());
     }
-    if !output.stderr.is_empty() {
-        eprint!("{}", output.stderr);
-    }
-    match output.stdout.first() {
-        Some(0x1e) => out.write_all(&output.stdout[1..])?,
-        Some(0x1f) => write_transcript(host, &output.stdout[1..], out)?,
+    Ok(())
+}
+
+pub(crate) fn mode_aware_body(bytes: &[u8]) -> Result<(&[u8], bool)> {
+    match bytes.split_first() {
+        Some((0x1e, bytes)) => Ok((bytes, false)),
+        Some((0x1f, bytes)) => Ok(split_transcript(bytes)),
         _ => bail!("tail returned an invalid mode marker"),
     }
-    Ok(())
 }
 
 /// How much a one-shot `tail` reads: the help's "last 64KB". Payload size is
@@ -78,10 +92,18 @@ fn selection_command(selection: Selection, dir: &str) -> String {
 }
 
 fn write_transcript(host: &Host, bytes: &[u8], out: &mut dyn Write) -> Result<()> {
-    let (body, truncated) = match bytes.iter().rposition(|&b| b == 0x1f) {
+    let (body, truncated) = split_transcript(bytes);
+    write_log(host, body, truncated, out)
+}
+
+fn split_transcript(bytes: &[u8]) -> (&[u8], bool) {
+    match bytes.iter().rposition(|&b| b == 0x1f) {
         Some(i) => (&bytes[..i], bytes[i + 1..] == *b"1"),
         None => (bytes, false),
-    };
+    }
+}
+
+fn write_log(host: &Host, body: &[u8], truncated: bool, out: &mut dyn Write) -> Result<()> {
     out.write_all(body)?;
     if truncated {
         eprintln!(

@@ -326,6 +326,15 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    #[command(hide = true)]
+    JobBatch {
+        #[command(flatten)]
+        host: HostArg,
+        #[arg(value_enum)]
+        operation: JobRead,
+        #[arg(required = true, num_args = 1..=32)]
+        ids: Vec<crate::wrapper::JobId>,
+    },
     /// Block until done; prints nothing; use mule tail <id>
     ///
     /// What `mule tail` gives you is one log: stdout and stderr are merged into
@@ -412,7 +421,11 @@ pub enum Commands {
     Lookup {
         #[command(flatten)]
         host: HostArg,
-        key: crate::key::JobKey,
+        /// Return one JSON result per requested key, in argument order.
+        #[arg(long)]
+        batch: bool,
+        #[arg(required = true, num_args = 1..=64)]
+        keys: Vec<crate::key::JobKey>,
     },
     /// Kill a running job
     Kill {
@@ -1053,6 +1066,63 @@ fn poll_with_hint(
     Ok(0)
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum JobRead {
+    Poll,
+    Tail,
+}
+
+fn job_batch(
+    t: &dyn Transport,
+    host: &Host,
+    operation: JobRead,
+    ids: &[crate::wrapper::JobId],
+) -> Result<i32> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    crate::errors::require_master(t, host)?;
+    let script = match operation {
+        JobRead::Poll => crate::probe::probe_script(host, None, crate::probe::Fetch::StateOnly),
+        JobRead::Tail => {
+            crate::tail::mode_aware_script(host, None, crate::tail::Selection::LastBytes)
+        }
+    };
+    let outputs = match crate::jobs::read_batch(t, host, ids, &script) {
+        Ok(outputs) => outputs,
+        Err(error) if matches!(operation, JobRead::Poll) => {
+            let unknown = serde_json::json!(unknown_poll_reply(format!("{error:#}")));
+            println!("{}", serde_json::to_string(&vec![unknown; ids.len()])?);
+            return Ok(0);
+        }
+        Err(error) => return Err(error),
+    };
+    let replies: Vec<_> = ids
+        .iter()
+        .zip(outputs)
+        .map(|(id, output)| match operation {
+            JobRead::Poll => serde_json::json!(match crate::probe::parse_probe(id, output) {
+                Ok(probe) => poll_reply(
+                    &probe.state,
+                    probe.runtime_secs,
+                    probe.log_size,
+                    probe.drained
+                ),
+                Err(error) => unknown_poll_reply(format!("{error:#}")),
+            }),
+            JobRead::Tail => match crate::tail::check_mode_aware_exit(id, &output)
+                .and_then(|_| crate::tail::mode_aware_body(&output.stdout))
+            {
+                Ok((bytes, capped)) => serde_json::json!({
+                    "data": STANDARD.encode(bytes),
+                    "cappedAt": capped.then_some(host.max_log_bytes),
+                }),
+                Err(error) => serde_json::json!({ "error": format!("{error:#}") }),
+            },
+        })
+        .collect();
+    println!("{}", serde_json::to_string(&replies)?);
+    Ok(0)
+}
+
 /// `poll --json`'s answer for one probe: one of five states, exit 0.
 ///
 /// Every probe failure is `unknown`, not just the unverifiable checks: a
@@ -1087,34 +1157,42 @@ fn poll_json_verdict(
 }
 
 fn poll_json(state: &State, runtime_secs: Option<u64>, log_size: u64, drained: bool) -> String {
+    to_json(&poll_reply(state, runtime_secs, log_size, drained))
+}
+
+fn poll_reply(state: &State, runtime_secs: Option<u64>, log_size: u64, drained: bool) -> PollJson {
     let (label, rc) = match state {
         State::Running => ("running", None),
         State::Done(code) => ("done", Some(*code)),
         State::Orphan => ("orphan", None),
         // Nothing to measure: no log, no runtime.
         State::Missing => {
-            return to_json(&PollJson {
+            return PollJson {
                 state: "missing",
                 ..PollJson::default()
-            });
+            };
         }
     };
-    to_json(&PollJson {
+    PollJson {
         rc,
         runtime_secs,
         log_size: Some(log_size),
         drained: rc.is_some().then_some(drained),
         state: label,
         ..PollJson::default()
-    })
+    }
 }
 
 fn poll_json_unknown(reason: &str) -> String {
-    to_json(&PollJson {
-        reason: Some(reason.to_string()),
+    to_json(&unknown_poll_reply(reason.to_string()))
+}
+
+fn unknown_poll_reply(reason: String) -> PollJson {
+    PollJson {
+        reason: Some(reason),
         state: "unknown",
         ..PollJson::default()
-    })
+    }
 }
 
 fn to_json(json: &PollJson) -> String {
@@ -1384,6 +1462,11 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Poll { id, host, json } => {
             poll_with_hint(&Ssh, cfg.host(host.host.as_deref())?, &id, json, quiet)
         }
+        Commands::JobBatch {
+            host,
+            operation,
+            ids,
+        } => job_batch(&Ssh, cfg.host(host.host.as_deref())?, operation, &ids),
         Commands::Wait {
             id,
             host,
@@ -1520,12 +1603,28 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             );
             Ok(if failed_count > 0 { 1 } else { 0 })
         }
-        Commands::Lookup { host, key } => {
-            let found = crate::run::lookup(&Ssh, cfg.host(host.host.as_deref())?, &key)?;
-            println!(
-                "{}",
-                serde_json::to_string(&found.as_ref().map(crate::wrapper::JobId::as_str))?
-            );
+        Commands::Lookup { host, batch, keys } => {
+            let host = cfg.host(host.host.as_deref())?;
+            if batch {
+                let found = crate::run::lookup_many(&Ssh, host, &keys)?;
+                let replies: Vec<_> = found
+                    .into_iter()
+                    .map(|result| match result {
+                        Ok(found) => {
+                            serde_json::json!(found.as_ref().map(crate::wrapper::JobId::as_str))
+                        }
+                        Err(error) => serde_json::json!({ "error": format!("{error:#}") }),
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string(&replies)?);
+            } else {
+                anyhow::ensure!(keys.len() == 1, "multiple keys require --batch");
+                let found = crate::run::lookup(&Ssh, host, &keys[0])?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&found.as_ref().map(crate::wrapper::JobId::as_str))?
+                );
+            }
             Ok(0)
         }
         Commands::Kill { id, host, rm } => {

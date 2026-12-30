@@ -10,13 +10,14 @@ import { createInterface } from "node:readline";
 const [quiet, verb, hostFlag, host, ...args] = process.argv.slice(2);
 if (quiet !== "--quiet" || hostFlag !== "--host" || host !== "fixture") process.exit(99);
 const dir = process.env.MULE_TOOL_TEST_DIR;
-appendFileSync(join(dir, "calls"), `${verb}\n`);
+appendFileSync(join(dir, "calls"), `${verb === "job-batch" ? args[0] : verb}\n`);
 const down = join(dir, "down");
 if (existsSync(down)) {
 	const code = Number(readFileSync(down, "utf8"));
 	console.error(code === 3 ? "Open the master: ssh -MNf fixture" : "Fixture startup I/O failure");
 	process.exit(code);
 }
+if (verb === "lookup") while (existsSync(join(dir, "hold-lookup"))) await new Promise((r) => setTimeout(r, 25));
 // A slow first connection: hold every exec until the test lifts the hold.
 if (verb === "exec") while (existsSync(join(dir, "hold"))) await new Promise((r) => setTimeout(r, 25));
 const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
@@ -57,22 +58,38 @@ head -c "$3" >"$2/log"; cat >"$2/.overflow"; if [ -s "$2/.overflow" ]; then echo
 	// Settle a quick command before the first poll, as a real round trip would.
 	for (let i = 0; i < 40 && !existsSync(join(job, "rc")); i++) spawnSync("sleep", ["0.005"]);
 	console.log(id);
-} else if (verb === "poll") {
-	const job = join(dir, "jobs", args[0]);
-	if (!existsSync(job)) process.exit(99);
-	// Drained read before rc, as mule reads `alive` before `rc`.
-	const drained = existsSync(join(job, "drained"));
-	const rc = existsSync(join(job, "rc")) ? Number(readFileSync(join(job, "rc"), "utf8")) : null;
-	const size = existsSync(join(job, "log")) ? statSync(join(job, "log")).size : 0;
-	process.stdout.write(JSON.stringify(rc === null ? { state: "running", rc: null, log_size: size } : { state: "done", rc, log_size: size, drained }));
-} else if (verb === "tail") {
-	const job = join(dir, "jobs", args[0]);
-	if (!existsSync(job)) process.exit(99);
-	// mule's caps: the log stops at max_log_bytes (noted on stderr) and one
-	// tail reads its last 64 KiB.
-	const log = existsSync(join(job, "log")) ? readFileSync(join(job, "log")) : Buffer.alloc(0);
-	process.stdout.write(log.subarray(Math.max(0, log.length - 65536)));
-	if (existsSync(join(job, "truncated"))) console.error(`mule: log was capped at ${readFileSync(join(job, "max"), "utf8")} bytes; the job ran to completion but later output was discarded`);
+} else if (verb === "poll" || verb === "tail" || verb === "job-batch") {
+	const poll = (id) => {
+		const job = join(dir, "jobs", id);
+		if (!existsSync(job)) return { state: "missing" };
+		// Drained read before rc, as mule reads the session before rc.
+		const drained = existsSync(join(job, "drained"));
+		const rc = existsSync(join(job, "rc")) ? Number(readFileSync(join(job, "rc"), "utf8")) : null;
+		const size = existsSync(join(job, "log")) ? statSync(join(job, "log")).size : 0;
+		return rc === null ? { state: "running", rc: null, log_size: size } : { state: "done", rc, log_size: size, drained };
+	};
+	const tail = (id) => {
+		const job = join(dir, "jobs", id);
+		if (!existsSync(job)) return { error: "missing job" };
+		const log = existsSync(join(job, "log")) ? readFileSync(join(job, "log")) : Buffer.alloc(0);
+		const cappedAt = existsSync(join(job, "truncated")) ? Number(readFileSync(join(job, "max"), "utf8")) : null;
+		return { data: log.subarray(Math.max(0, log.length - 65536)), cappedAt };
+	};
+	if (verb === "job-batch") {
+		const reply = args.slice(1).map((id) => {
+			if (args[0] === "poll") return poll(id);
+			const result = tail(id);
+			return result.error ? result : { ...result, data: result.data.toString("base64") };
+		});
+		console.log(JSON.stringify(reply));
+	} else if (verb === "poll") {
+		process.stdout.write(JSON.stringify(poll(args[0])));
+	} else {
+		const result = tail(args[0]);
+		if (result.error) process.exit(99);
+		process.stdout.write(result.data);
+		if (result.cappedAt !== null) console.error(`mule: log was capped at ${result.cappedAt} bytes; the job ran to completion but later output was discarded`);
+	}
 } else if (verb === "kill") {
 	const job = join(dir, "jobs", args[0]);
 	if (!existsSync(job)) process.exit(99);
@@ -108,10 +125,14 @@ head -c "$3" >"$2/log"; cat >"$2/.overflow"; if [ -s "$2/.overflow" ]; then echo
 } else if (verb === "lookup") {
 	// By key, at the start and once answered: a test can wait for one lookup
 	// to finish and name every key asked for, not just count them.
-	appendFileSync(join(dir, "calls"), `lookup-key ${args[0]}\n`);
-	const key = join(dir, "keys", args[0]);
-	console.log(JSON.stringify(existsSync(key) ? readFileSync(key, "utf8") : null));
-	appendFileSync(join(dir, "calls"), `lookup-done ${args[0]}\n`);
+	const lookup = (value) => {
+		appendFileSync(join(dir, "calls"), `lookup-key ${value}\n`);
+		const key = join(dir, "keys", value);
+		const job = existsSync(key) ? readFileSync(key, "utf8") : null;
+		appendFileSync(join(dir, "calls"), `lookup-done ${value}\n`);
+		return job;
+	};
+	console.log(JSON.stringify(args[0] === "--batch" ? args.slice(1).map(lookup) : lookup(args[0])));
 } else if (verb === "serve") {
 	// The reply shapes of mule serve's read, stat and write, run locally.
 	// Real serve is exercised against sshd by the loopback test.

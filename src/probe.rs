@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Host;
 use crate::errors::MuleError;
-use crate::transport::Transport;
-use crate::wrapper::{JobId, state_dir};
+use crate::transport::{Output, Transport};
+use crate::wrapper::JobId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
@@ -64,7 +64,7 @@ impl Fetch {
     }
 
     /// The command that fills the `bytes:` section of the reply.
-    fn bytes_command(self, socket: &str, id: &JobId) -> String {
+    fn bytes_command(self, socket: &str, id: &str) -> String {
         match self {
             // Never the transcript as a fallback: raw redraw bytes are not a
             // readable screen (TUI-jobs spec, `mule tail` contract). A live
@@ -92,8 +92,13 @@ impl Fetch {
 }
 
 pub fn probe(t: &dyn Transport, host: &Host, id: &JobId, from: impl Into<Fetch>) -> Result<Probe> {
-    let dir = state_dir(id);
-    let from = from.into();
+    parse_probe(id, t.run(host, &probe_script(host, Some(id), from.into()))?)
+}
+
+pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> String {
+    // With no fixed ID, the batch passes a validated ID as $1.
+    let id = id.map_or("$1", JobId::as_str);
+    let dir = format!("{}/{id}", crate::wrapper::JOBS_ROOT);
     // `alive` is read BEFORE `rc`, never after. Every path that ends a job
     // writes `rc` before its session goes (the wrapper's last act; `kill`
     // and the watchdog write it before `kill-session`), so "no session, then
@@ -120,7 +125,7 @@ pub fn probe(t: &dyn Transport, host: &Host, id: &JobId, from: impl Into<Fetch>)
     // One `list-sessions`, read before `rc` (see above), answers both
     // session questions; `has-session` exits 1 for a protocol mismatch as
     // for a missing session, so it was never a proof.
-    let script = format!(
+    format!(
         "{prelude}\
          mule_socket={socket}; d={dir}; \
          if mule_absent $d \"state dir\"; then \
@@ -159,8 +164,10 @@ pub fn probe(t: &dyn Transport, host: &Host, id: &JobId, from: impl Into<Fetch>)
         prelude = crate::remote::PRELUDE,
         socket = host.tmux_socket,
         bytes = from.bytes_command(&host.tmux_socket, id)
-    );
-    let mut output = t.run(host, &script)?;
+    )
+}
+
+pub(crate) fn parse_probe(id: &JobId, mut output: Output) -> Result<Probe> {
     if output.code == crate::remote::CANNOT_TELL {
         let why = output
             .stderr

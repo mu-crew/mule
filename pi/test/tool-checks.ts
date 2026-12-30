@@ -490,7 +490,7 @@ const checks = {
 			assert.match(reopened.messages.find((m) => m.details?.unavailable === true)!.content, /toolu_never[\s\S]*expired[\s\S]*was not rerun/);
 			assert.equal(readFileSync(join(dir, "lost-count"), "utf8"), "ran\n", "watched, never run again");
 			assert.equal(readFileSync(join(dir, "runs"), "utf8"), runs, "nothing dispatched: not the lost call, not the one never started");
-			assert.equal(calls().slice(before).match(/^lookup$/gm)?.length, 2, "one lookup per call without a result");
+			assert.equal(calls().slice(before).match(/^lookup$/gm)?.length, 1, "one lookup for the whole interrupted branch");
 			assert.ok(!existsSync(join(root, "never")));
 			await reopened.stop();
 
@@ -553,6 +553,50 @@ const checks = {
 			await flaky.stop();
 		} finally {
 			delete process.env.MULE_PI_JOB_PREFIX;
+		}
+	},
+	async reattachburst() {
+		const ids = Array.from({ length: 12 }, (_, i) => "lost-" + i);
+		const branch = [{ type: "message", message: { role: "assistant", content:
+			ids.map((id) => ({ type: "toolCall", id, name: "bash", arguments: { command: "false" } })),
+		} }];
+		ids.forEach((id, i) => {
+			const job = (0x1a0000 + i).toString(16);
+			put(dir, "keys/" + jobKey("fixture-session", id), job);
+			put(dir, "jobs/" + job + "/rc", String(i % 8));
+			put(dir, "jobs/" + job + "/drained", "");
+			put(dir, "jobs/" + job + "/log", "output " + i + "\n");
+		});
+		// Pi shutdown during the shared read drops the answers and leaves the jobs alone.
+		const hold = join(dir, "hold-lookup");
+		writeFileSync(hold, "");
+		const interrupted = register("fixture:" + root, {}, {}, branch);
+		const attempt = calls().length;
+		await interrupted.start();
+		try {
+			await waitFor("the shared lookup to start", () => calls().slice(attempt).includes("lookup\n"));
+		} finally {
+			await interrupted.stop();
+			rmSync(hold);
+		}
+		await waitFor("the shared lookup to complete", () => calls().slice(attempt).match(/^lookup-done /gm)?.length === ids.length);
+		assert.deepEqual(interrupted.messages, []);
+		assert.doesNotMatch(calls().slice(attempt), /^(poll|tail|kill)$/m);
+		const start = calls().length;
+		const s = register("fixture:" + root, {}, {}, branch);
+		await s.start();
+		try {
+			await waitFor("all reattached results", () => s.messages.filter((m) => m.details?.exitCode !== undefined).length === ids.length);
+			for (const [i, id] of ids.entries()) {
+				const result = s.messages.find((m) => m.details?.toolCallId === id && m.details.exitCode !== undefined);
+				assert.equal(result?.details?.exitCode, i % 8);
+				assert.ok(result?.content.endsWith("output " + i));
+			}
+			for (const verb of ["lookup", "poll", "tail"]) {
+				assert.equal(calls().slice(start).split("\n").filter((line) => line === verb).length, 1, "one " + verb + " for the burst");
+			}
+		} finally {
+			await s.stop();
 		}
 	},
 	async cleanup() {
