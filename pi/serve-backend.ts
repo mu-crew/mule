@@ -6,14 +6,31 @@ import { MasterRequired, MAX_FILE_BYTES, type FileKind, type WorkspaceOps } from
 
 type Reply = {
 	id: number; rc: number; stdout_b64: string; stderr: string;
-	truncated: boolean; cancelled: boolean; error?: string; kind?: string;
+	truncated: boolean; cancelled: boolean; error?: string; kind?: string; eof?: boolean;
 };
-type Waiter = { resolve(reply: Reply): void; reject(error: unknown): void };
+type Request = { op: "stat"; path: string } | { op: "read"; path: string; offset?: number; max_bytes?: number }
+	| { op: "write"; path: string; data_b64: string };
+type Waiter = { ranged: boolean; resolve(reply: Reply): void; reject(error: unknown): void };
 
 // serve's own messages for a path that is not there (GNU and BSD head/stat).
 // Anything else is an error, never "missing": an unreadable AGENTS.md must
 // not read as an absent one. A localized host fails closed the same way.
-const ABSENT = /No such file or directory|Not a directory/;
+// The tools echo the path before the reason, and a path may hold these words
+// (or a newline), so only the very end of stderr counts.
+const ABSENT = /: (?:No such file or directory|Not a directory)\n?$/;
+// Only as head's or stat's own failure, exit 1: a shell that cannot start the
+// tool says the same words about the tool, with 126 or 127.
+const absent = (reply: Reply) => !reply.kind && reply.rc === 1 && ABSENT.test(reply.stderr);
+// GNU stat given BSD's -f takes the format for a file and says it is not
+// there: an older mule on a Mac with GNU coreutils first on PATH. It says
+// nothing of the path asked about, which read as missing on every write.
+// The format must be the operand itself: one inside an echoed path, always
+// absolute, comes after a slash.
+const NOT_BSD_STAT = /^\S*: [^/\n]*'%z %m %Xp': /m;
+// How an older mule refuses a range: serde's words for a field it lacks.
+const NO_RANGES = /unknown field `(?:offset|max_bytes)`/;
+// serve's cap on one read (MAX_OUT).
+const RANGE_BYTES = 1024 * 1024;
 const STDERR_TAIL = 4096;
 
 /**
@@ -22,15 +39,17 @@ const STDERR_TAIL = 4096;
  * arrives while a batch is in flight, so requests go out as they come.
  *
  * Commands stay detached jobs: exec, poll, output and kill are the exec
- * backend's, and so is what serve cannot do whole -- a read past its 1 MB cap
- * or its 1 s op deadline, a write that needs its parent created or a symlink
- * followed. serve keeps a replaced
+ * backend's, and so is what serve cannot do -- a read past its 1 s op
+ * deadline, or past its 1 MB cap on a mule without range reads, a write that
+ * needs its parent created or a symlink followed. serve keeps a replaced
  * file's mode itself, before its rename publishes the new bytes.
  */
 export class MuleServeBackend implements WorkspaceOps {
 	#child?: ChildProcessWithoutNullStreams;
 	#waiters = new Map<number, Waiter>();
 	#next = 1;
+	// Whether the child takes range reads, until it refuses one.
+	#ranges = true;
 	readonly #bin: string;
 	readonly #host: string;
 	readonly #config?: string;
@@ -53,6 +72,7 @@ export class MuleServeBackend implements WorkspaceOps {
 		const child = spawn(this.#bin, ["--quiet", ...(this.#config ? ["--config", this.#config] : []), "serve", "--host", this.#host, "--stdio"],
 			{ stdio: ["pipe", "pipe", "pipe"] });
 		this.#child = child;
+		this.#ranges = true;
 		let stderr = "";
 		let gone: Waiter[] = [];
 		child.stderr.setEncoding("utf8").on("data", (part: string) => { stderr = (stderr + part).slice(-STDERR_TAIL); });
@@ -60,6 +80,19 @@ export class MuleServeBackend implements WorkspaceOps {
 		createInterface({ input: child.stdout }).on("line", (line) => {
 			let reply: Reply;
 			try { reply = JSON.parse(line); } catch { return; }
+			// A line an older mule cannot parse is refused under id 0, for it
+			// never learned the id. One that names a range's field speaks for every
+			// range; left alone, they would wait forever. Any other is no range's.
+			if (reply.id === 0) {
+				if (reply.kind !== "bad_request" || !NO_RANGES.test(reply.error ?? "")) return;
+				for (const [id, waiter] of this.#waiters) {
+					if (!waiter.ranged) continue;
+					this.#ranges = false;
+					this.#waiters.delete(id);
+					waiter.resolve(reply);
+				}
+				return;
+			}
 			const waiter = this.#waiters.get(reply.id);
 			if (!waiter) return;
 			this.#waiters.delete(reply.id);
@@ -84,7 +117,7 @@ export class MuleServeBackend implements WorkspaceOps {
 		return child;
 	}
 
-	#op(request: { op: "read" | "stat"; path: string } | { op: "write"; path: string; data_b64: string }, signal?: AbortSignal): Promise<Reply> {
+	#op(request: Request, signal?: AbortSignal): Promise<Reply> {
 		signal?.throwIfAborted();
 		const child = this.#serve();
 		const id = this.#next++;
@@ -98,6 +131,7 @@ export class MuleServeBackend implements WorkspaceOps {
 			};
 			const done = () => signal?.removeEventListener("abort", abort);
 			this.#waiters.set(id, {
+				ranged: request.op === "read" && request.offset !== undefined,
 				resolve: (reply) => { done(); resolve(reply); },
 				reject: (error) => { done(); reject(error); },
 			});
@@ -109,16 +143,47 @@ export class MuleServeBackend implements WorkspaceOps {
 	async read(path: string, signal?: AbortSignal) {
 		const reply = await this.#op({ op: "read", path }, signal);
 		// serve's caps are its own (1 MB, 1 s); a job reads up to MAX_FILE_BYTES.
-		if (reply.kind === "output_limit" || reply.kind === "timeout") return this.jobs.read(path, signal);
+		if (reply.kind === "output_limit") return await this.#readOn(path, reply, signal) ?? this.jobs.read(path, signal);
+		if (reply.kind === "timeout") return this.jobs.read(path, signal);
 		if (!reply.kind && reply.rc === 0) return Buffer.from(reply.stdout_b64, "base64");
-		if (!reply.kind && ABSENT.test(reply.stderr)) return undefined;
+		if (absent(reply)) return undefined;
 		throw new Error(`Cannot read remote file: ${path}${detail(reply)}`);
 	}
 
+	/**
+	 * The whole of a file whose plain read was cut at serve's cap: the cut
+	 * reply holds the first megabyte, and each further one is a round trip. In
+	 * 64 KiB pages over exec, 4 MiB took 65 jobs. The first read stays plain
+	 * so a small file, nearly every one, is one op on any mule. undefined when
+	 * serve cannot do it, or the file shrank meanwhile, and a job must read it
+	 * afresh.
+	 */
+	async #readOn(path: string, cut: Reply, signal?: AbortSignal) {
+		const parts = [Buffer.from(cut.stdout_b64, "base64")];
+		if (cut.rc !== 0 || parts[0].length !== RANGE_BYTES) return undefined;
+		for (let size = RANGE_BYTES; size < MAX_FILE_BYTES; size += RANGE_BYTES) {
+			if (!this.#ranges) return undefined;
+			const reply = await this.#op({ op: "read", path, offset: size, max_bytes: RANGE_BYTES }, signal);
+			if (reply.kind === "timeout" || reply.kind === "bad_request") return undefined;
+			if (reply.kind || reply.rc !== 0) throw new Error(`Cannot read remote file: ${path}${detail(reply)}`);
+			const data = Buffer.from(reply.stdout_b64, "base64");
+			if (size + data.length > MAX_FILE_BYTES) break;
+			if (typeof reply.eof !== "boolean" || reply.truncated || data.length > RANGE_BYTES || (!reply.eof && data.length !== RANGE_BYTES)) throw new Error(`Incomplete remote read: ${path}`);
+			// The reply before this one saw a byte here: the file was cut since,
+			// and what was read so far is not its content.
+			if (data.length === 0) return undefined;
+			parts.push(data);
+			if (reply.eof) return Buffer.concat(parts);
+		}
+		throw new Error(`Remote file exceeds ${MAX_FILE_BYTES} bytes: ${path}`);
+	}
+
 	// No -L: a symlink is reported as one, so a write can tell it apart.
-	async #lstat(path: string, signal?: AbortSignal): Promise<FileKind | "symlink"> {
+	// "unknown": the host's stat could not be asked, so a job must look.
+	async #lstat(path: string, signal?: AbortSignal): Promise<FileKind | "symlink" | "unknown"> {
 		const reply = await this.#op({ op: "stat", path }, signal);
-		if (!reply.kind && reply.rc !== 0 && ABSENT.test(reply.stderr)) return "missing";
+		if (!reply.kind && reply.rc !== 0 && NOT_BSD_STAT.test(reply.stderr)) return "unknown";
+		if (absent(reply)) return "missing";
 		const mode = /^\d+ -?\d+ ([0-9a-f]+)\n?$/.exec(Buffer.from(reply.stdout_b64, "base64").toString());
 		if (reply.kind || reply.rc !== 0 || !mode) throw new Error(`Cannot stat remote path: ${path}${detail(reply)}`);
 		const type = parseInt(mode[1], 16) & 0o170000;
@@ -127,7 +192,7 @@ export class MuleServeBackend implements WorkspaceOps {
 
 	async stat(path: string, signal?: AbortSignal): Promise<FileKind> {
 		const kind = await this.#lstat(path, signal);
-		return kind === "symlink" ? this.jobs.stat(path, signal) : kind;
+		return kind === "symlink" || kind === "unknown" ? this.jobs.stat(path, signal) : kind;
 	}
 
 	async write(path: string, data: Buffer, signal?: AbortSignal) {
@@ -138,7 +203,7 @@ export class MuleServeBackend implements WorkspaceOps {
 		if (target === "directory") throw new Error(`Cannot write remote path: ${path} is a directory`);
 		// A symlink keeps its usual write-through semantics, and a missing
 		// parent is created: both are the exec backend's write.
-		if (target === "symlink" || target === "other" || parent !== "directory") return this.jobs.write(path, data, signal);
+		if (target === "symlink" || target === "other" || target === "unknown" || parent !== "directory") return this.jobs.write(path, data, signal);
 		const reply = await this.#op({ op: "write", path, data_b64: data.toString("base64") }, signal);
 		// serve sets the old mode on its temp file before the rename. A chmod
 		// here, after it, left a 0600 file's new bytes at 0644 until it ran,

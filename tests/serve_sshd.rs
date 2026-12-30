@@ -343,6 +343,37 @@ fn a_master_that_exits_makes_serve_exit_3() {
     assert_eq!(s.exit_within(Duration::from_secs(5)), Some(3));
 }
 
+/// A connection lost between two ranges of a file is a failure the caller
+/// sees, never an early end of the file.
+#[test]
+fn a_master_that_goes_mid_read_never_reads_as_the_end() {
+    require_sshd!();
+    let (sshd, master, config) = setup();
+    let mut s = serve(&sshd, &config);
+    let path = sshd.dir.join("big.bin");
+    let data: Vec<u8> = (0..(2 << 20) + 9).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let mut got = Vec::new();
+    for call in 0..3 {
+        s.send(json!({"op":"read","id":call,"path":path,"offset":got.len()}));
+        let v = s.reply();
+        got.extend(B64.decode(v["stdout_b64"].as_str().unwrap()).unwrap());
+        assert_eq!(v["eof"], call == 2, "call {call}: {}", v["stderr"]);
+    }
+    assert!(got == data, "{} bytes over ssh", got.len());
+    s.send(json!({"op":"read","id":4,"path":path,"offset":0}));
+    assert_eq!(s.reply()["eof"], false);
+    drop(master); // ssh -O exit
+    s.send(json!({"op":"read","id":5,"path":path,"offset":1 << 20}));
+    let v = s.reply();
+    assert_eq!(
+        (&v["kind"], v.get("eof")),
+        (&json!("master_gone"), None),
+        "{v}"
+    );
+    assert_eq!(s.exit_within(Duration::from_secs(5)), Some(3));
+}
+
 fn master_pid(sshd: &Sshd) -> i32 {
     let out = Command::new(sshd.dir.join("ssh"))
         .arg("-S")

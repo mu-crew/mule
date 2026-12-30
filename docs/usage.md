@@ -335,6 +335,7 @@ Requests (`id` is yours, echoed back; `*_b64` fields are base64):
 
 ```json
 {"op":"read","id":1,"path":"/etc/hostname"}
+{"op":"read","id":4,"path":"/var/log/big","offset":1048576,"max_bytes":1048576}
 {"op":"stat","id":2,"path":"/etc/hostname"}
 {"op":"write","id":3,"path":"/tmp/x","data_b64":"aGkK"}
 {"op":"cancel","id":3}
@@ -362,10 +363,19 @@ Replies, one per op, in completion order:
   `"output_limit"` with `truncated` set: never parse it as whole. Each op
   reserves its caps from an 8MB batch budget, so a batch holds 7 reads, or
   many more stats and writes.
+- **`read` with `offset` or `max_bytes` is a range**: at most `max_bytes`
+  bytes (1MB at most, and by default) from byte `offset` (default 0) of a
+  regular file. Its reply has `eof`: `true` if the file ended within the
+  range, and `false`, with no error, if there is more. Read on from where the
+  bytes ended until `eof`; a file that changes meanwhile can come back mixed.
+  A small `max_bytes` also reserves only that much of the batch budget, so
+  dozens of small reads share one round trip. A mule older than this refuses
+  either field: `bad_request`, under `id` 0, as for any line it cannot parse.
 - **Payloads** (`data_b64`) ride the session's stdin, up to 8MB per batch. An op too big for one batch is refused before any ssh,
   `kind` `"too_large"`: put it in a file and run a job.
 - **`stat`** prints `size mtime mode`, mode in hex (`stat -c '%s %Y %f'` on
-  Linux, `stat -f '%z %m %Xp'` elsewhere).
+  Linux, `stat -f '%z %m %Xp'` elsewhere; on macOS always `/usr/bin/stat`,
+  whatever is on `PATH`).
 - **`write`** needs an absolute path (`bad_request` otherwise) and replaces
   exactly that file: a destination that is a directory or a symlink fails
   the op. It goes through a temp file in the same directory and a rename, so

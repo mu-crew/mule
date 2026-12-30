@@ -55,9 +55,11 @@ sends each file op as it comes; serve batches whatever arrives while a
 round trip is in flight, so a burst of parallel reads costs about one
 round trip. A cancelled op is cancelled alone. A dropped master ends the
 child (exit 3, a handback); the next workspace call starts a new one.
-serve does a read up to 1 MB within 1 s and a write by rename into an
-existing directory. The rest goes through the exec backend: a larger or
-slower read (paged, up to 4 MiB), a write to a symlink (written through)
+serve does a read within 1 s and a write by rename into an existing
+directory. A file past serve's 1 MiB cap is read in 1 MiB ranges, one round
+trip each: 2 for 1 MiB and a byte, 4 for the 4 MiB limit. The rest goes
+through the exec backend: a slower read, or a larger one from a `mule`
+without range reads (paged, up to 4 MiB), a write to a symlink (written through)
 or under a missing directory (created). serve keeps an existing file's
 mode itself, set before the rename, so a 0600 file is never published
 wider. A serve write replaces the inode, so a

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- `mule serve`: `read` takes an optional `offset` and `max_bytes` (at most
+  1 MiB) and answers a range read with `eof`. A small `max_bytes` reserves only
+  that much of the batch budget, so more small reads share a round trip. A
+  `read` with neither field is unchanged.
+
+### Changed
+
+- `pi --mule` reads a file past 1 MiB in 1 MiB `serve` ranges (2 round trips
+  for 1 MiB and a byte, 4 for 4 MiB) instead of 64 KiB `exec` pages (17 and 65
+  jobs). With an older `mule` it still pages over `exec`.
+
+### Fixed
+
+- `mule serve` on macOS runs `/usr/bin/stat`. With GNU coreutils first on
+  `PATH`, `stat` failed for every path and a `write` that replaced a file was
+  refused, so every `pi --mule` write and edit fell back to `exec`.
+- `pi --mule` no longer takes a `stat` or `head` that could not run for a
+  missing file.
+
 ## [0.8.3] — 2026-12-28
 
 ### Added
