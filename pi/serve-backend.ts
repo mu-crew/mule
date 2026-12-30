@@ -17,10 +17,10 @@ type Waiter = { ranged: boolean; resolve(reply: Reply): void; reject(error: unkn
 // not read as an absent one. A localized host fails closed the same way.
 // The tools echo the path before the reason, and a path may hold these words
 // (or a newline), so only the very end of stderr counts.
-const ABSENT = /: (?:No such file or directory|Not a directory)\n?$/;
+const ABSENT = /: (No such file or directory|Not a directory)\n?$/;
 // Only as head's or stat's own failure, exit 1: a shell that cannot start the
 // tool says the same words about the tool, with 126 or 127.
-const absent = (reply: Reply) => !reply.kind && reply.rc === 1 && ABSENT.test(reply.stderr);
+const absence = (reply: Reply) => !reply.kind && reply.rc === 1 ? ABSENT.exec(reply.stderr)?.[1] : undefined;
 // GNU stat given BSD's -f takes the format for a file and says it is not
 // there: an older mule on a Mac with GNU coreutils first on PATH. It says
 // nothing of the path asked about, which read as missing on every write.
@@ -41,7 +41,7 @@ const STDERR_TAIL = 4096;
  * Commands stay detached jobs: exec, poll, output and kill are the exec
  * backend's, and so is what serve cannot do -- a read past its 1 s op
  * deadline, or past its 1 MB cap on a mule without range reads, a write that
- * needs its parent created or a symlink followed. serve keeps a replaced
+ * needs a symlink followed. serve keeps a replaced
  * file's mode itself, before its rename publishes the new bytes.
  */
 export class MuleServeBackend implements WorkspaceOps {
@@ -146,7 +146,7 @@ export class MuleServeBackend implements WorkspaceOps {
 		if (reply.kind === "output_limit") return await this.#readOn(path, reply, signal) ?? this.jobs.read(path, signal);
 		if (reply.kind === "timeout") return this.jobs.read(path, signal);
 		if (!reply.kind && reply.rc === 0) return Buffer.from(reply.stdout_b64, "base64");
-		if (absent(reply)) return undefined;
+		if (absence(reply)) return undefined;
 		throw new Error(`Cannot read remote file: ${path}${detail(reply)}`);
 	}
 
@@ -180,10 +180,11 @@ export class MuleServeBackend implements WorkspaceOps {
 
 	// No -L: a symlink is reported as one, so a write can tell it apart.
 	// "unknown": the host's stat could not be asked, so a job must look.
-	async #lstat(path: string, signal?: AbortSignal): Promise<FileKind | "symlink" | "unknown"> {
+	async #lstat(path: string, signal?: AbortSignal): Promise<FileKind | "symlink" | "unknown" | "not_directory"> {
 		const reply = await this.#op({ op: "stat", path }, signal);
 		if (!reply.kind && reply.rc !== 0 && NOT_BSD_STAT.test(reply.stderr)) return "unknown";
-		if (absent(reply)) return "missing";
+		const missing = absence(reply);
+		if (missing) return missing === "Not a directory" ? "not_directory" : "missing";
 		const mode = /^\d+ -?\d+ ([0-9a-f]+)\n?$/.exec(Buffer.from(reply.stdout_b64, "base64").toString());
 		if (reply.kind || reply.rc !== 0 || !mode) throw new Error(`Cannot stat remote path: ${path}${detail(reply)}`);
 		const type = parseInt(mode[1], 16) & 0o170000;
@@ -192,18 +193,24 @@ export class MuleServeBackend implements WorkspaceOps {
 
 	async stat(path: string, signal?: AbortSignal): Promise<FileKind> {
 		const kind = await this.#lstat(path, signal);
-		return kind === "symlink" || kind === "unknown" ? this.jobs.stat(path, signal) : kind;
+		if (kind === "symlink" || kind === "unknown") return this.jobs.stat(path, signal);
+		return kind === "not_directory" ? "missing" : kind;
 	}
 
 	async write(path: string, data: Buffer, signal?: AbortSignal) {
 		if (data.length > MAX_FILE_BYTES) throw new Error(`Remote writes are limited to ${MAX_FILE_BYTES} bytes`);
 		// serve replaces the file by rename and creates no directories. One
 		// round trip tells which write this is.
-		const [target, parent] = await Promise.all([this.#lstat(path, signal), this.#lstat(posix.dirname(path), signal)]);
+		const dirname = posix.dirname(path);
+		const [target, parent] = await Promise.all([this.#lstat(path, signal), this.#lstat(dirname, signal)]);
 		if (target === "directory") throw new Error(`Cannot write remote path: ${path} is a directory`);
-		// A symlink keeps its usual write-through semantics, and a missing
-		// parent is created: both are the exec backend's write.
-		if (target === "symlink" || target === "other" || target === "unknown" || parent !== "directory") return this.jobs.write(path, data, signal);
+		// Confirmed absence can be fixed in one job, regardless of the payload size.
+		// Leave symlinks and non-directory parents to the exec backend's write.
+		if (parent === "missing" && target === "missing" && path.startsWith("/") && posix.resolve(path) === path) {
+			if (!await this.jobs.prepareWriteParent(path, signal)) return this.jobs.write(path, data, signal);
+		} else if (parent !== "directory" || (target !== "file" && target !== "missing" && target !== "not_directory")) {
+			return this.jobs.write(path, data, signal);
+		}
 		const reply = await this.#op({ op: "write", path, data_b64: data.toString("base64") }, signal);
 		// serve sets the old mode on its temp file before the rename. A chmod
 		// here, after it, left a 0600 file's new bytes at 0644 until it ran,

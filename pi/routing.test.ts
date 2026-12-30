@@ -392,7 +392,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 		const cut = data.length > from + max;
 		send({ id, stdout_b64: data.subarray(from, from + max).toString("base64"),
 			...(ranged ? { eof: !cut } : cut ? { truncated: true, kind: "output_limit", error: "cut" } : {}) });
-	} catch (error) { send({ id, rc: 1, stderr: "head: " + path + ": " + (error.code === "ENOENT" ? "No such file or directory" : error.code) }); }
+	} catch (error) { send({ id, rc: 1, stderr: "head: " + path + ": " + (({ ENOENT: "No such file or directory", ENOTDIR: "Not a directory" }[error.code] ?? error.code)) }); }
 });
 `);
 	chmodSync(bin, 0o700);
@@ -407,6 +407,69 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 
 const MB = 1024 * 1024;
 const binary = (size: number) => Buffer.from(Uint8Array.from({ length: size }, (_, i) => (i % 257) ^ (i >> 16)));
+
+test("a 1 MiB write creates missing parents once and sends the payload through serve", async () => {
+	await withServe("", async (ops, dir, log) => {
+		const path = join(dir, "a ' $literal\n", "nested", "file");
+		const data = binary(MB);
+		await ops.write(path, data);
+		assert.deepEqual(readFileSync(path), data);
+		assert.deepEqual(log(), ["stat", "stat", "exec", "write"]);
+	});
+});
+
+test("a write with an existing parent needs only the preflight and serve write", async () => {
+	await withServe("", async (ops, dir, log) => {
+		const path = join(dir, "file");
+		await ops.write(path, Buffer.from("new"));
+		assert.equal(readFileSync(path, "utf8"), "new");
+		assert.deepEqual(log(), ["stat", "stat", "write"]);
+	});
+});
+
+test("an ENOTDIR parent retains the exec error", async () => {
+	await withServe("", async (ops, dir, log) => {
+		const file = join(dir, "file");
+		writeFileSync(file, "unchanged");
+		const path = join(file, "nested/file");
+		assert.equal(await ops.stat(path), "missing");
+		await assert.rejects(ops.write(path, binary(MB)), /mule exec failed.*Not a directory/s);
+		assert.equal(readFileSync(file, "utf8"), "unchanged");
+		assert.deepEqual(log(), ["stat", "stat", "stat", "exec"]);
+	});
+});
+
+test("write preflight preserves permission errors and serve reports read-only filesystems", async () => {
+	await withServe("", async (ops, dir, log) => {
+		await assert.rejects(ops.write(join(dir, "file"), Buffer.from("x")), /Cannot stat remote path: .*Permission denied/s);
+		assert.deepEqual(log(), ["stat", "stat"]);
+	}, [[null], [{ rc: 1, stderr: "stat: Permission denied\n" }]]);
+	await withServe("", async (ops, dir, log) => {
+		await assert.rejects(ops.write(join(dir, "file"), Buffer.from("x")), /Cannot write remote file: .*Read-only file system/s);
+		assert.deepEqual(log(), ["stat", "stat", "write"]);
+	}, [[null], [null], [{ rc: 1, stderr: "mktemp: Read-only file system\n" }]]);
+});
+
+test("symlink destinations and missing parents behind symlinks keep exec semantics", async () => {
+	await withServe("", async (ops, dir, log) => {
+		const original = join(dir, "target");
+		writeFileSync(original, "old");
+		const link = join(dir, "link");
+		symlinkSync("target", link);
+		await ops.write(link, Buffer.from("new"));
+		assert.equal(readFileSync(original, "utf8"), "new");
+		assert.equal(realpathSync(link), original);
+		assert.deepEqual(log(), ["stat", "stat", "exec"]);
+
+		const referent = join(dir, "referent");
+		mkdirSync(referent);
+		const through = join(dir, "through");
+		symlinkSync(referent, through);
+		await ops.write(join(through, "nested/file"), Buffer.from("legacy"));
+		assert.equal(readFileSync(join(referent, "nested/file"), "utf8"), "legacy");
+		assert.deepEqual(log().slice(3), ["stat", "stat", "exec", "exec"]);
+	});
+});
 
 test("a file past serve's cap is read in 1 MiB ranges, never over exec", async () => {
 	await withServe("", async (ops, dir, log) => {

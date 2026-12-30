@@ -209,6 +209,30 @@ else printf missing; fi`, 9, signal);
 		return kind as FileKind;
 	}
 
+	/** Create parents for a new serve write. Paths through symlinks keep the exec route. */
+	async prepareWriteParent(path: string, signal?: AbortSignal) {
+		signal?.throwIfAborted();
+		// Walk from a physical cwd and create one component at a time. A
+		// symlink cannot redirect mkdir into a different directory. Check the
+		// physical cwd after cd too, in case the component changed meanwhile.
+		const ready = await this.#fixed(`
+rest=${quote(posix.dirname(path))}; rest=\${rest#/}
+cd -P / || exit 1
+expected=
+while [ -n "$rest" ]; do
+    part=\${rest%%/*}
+    [ ! -L "./$part" ] || exit 0
+    [ -d "./$part" ] || mkdir -p "./$part" || exit 1
+    cd -P "./$part" || exit 1
+    expected=$expected/$part
+    [ "$PWD" = "$expected" ] || exit 0
+    case $rest in */*) rest=\${rest#*/};; *) rest=;; esac
+done
+name=${quote(`./${posix.basename(path)}`)}
+if [ ! -e "$name" ] && [ ! -L "$name" ]; then printf ready; fi`);
+		return ready.toString() === "ready";
+	}
+
 	async write(path: string, data: Buffer, signal?: AbortSignal) {
 		if (data.length > MAX_FILE_BYTES) throw new Error(`Remote writes are limited to ${MAX_FILE_BYTES} bytes`);
 		const p = quote(path);
