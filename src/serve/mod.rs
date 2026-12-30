@@ -47,8 +47,8 @@ use crate::config::Host;
 use crate::transport::{Control, Feed, Transport};
 
 mod script;
-use script::write_body;
 pub use script::{BOUND_FN, batch_body, batch_script};
+use script::{range_body, write_body};
 
 /// Hard per-op limit on the host. 1s: the remote workspace wants a single op at <=0.5s, so a
 /// bounded op needing twice that is a job.
@@ -97,10 +97,10 @@ pub const MAX_OUT: u64 = 1 << 20;
 pub const MAX_SMALL: u64 = 8 << 10;
 /// All ops' output in one batch, on the host's disk and on the wire. Each op
 /// reserves its caps out of it when it joins a batch, so the spool can never
-/// pass it however the ops behave: 7 reads a batch, or dozens of stats and
-/// writes. A shared cap the ops drew on as they wrote would let a batch hold
-/// more, but `sh` has no atomic counter, and the per-op caps alone let 64 ops
-/// spool 68MB for an 8MB reply.
+/// pass it however the ops behave: 7 whole reads a batch, or dozens of stats,
+/// writes and reads with a small `max_bytes`. A shared cap the ops drew on as
+/// they wrote would let a batch hold more, but `sh` has no atomic counter, and
+/// the per-op caps alone let 64 ops spool 68MB for an 8MB reply.
 pub const MAX_BATCH_OUTPUT: u64 = 8 << 20;
 /// Payload cap per batch (and so per op), so a batch is a bounded transfer.
 pub const MAX_PAYLOAD: usize = 8 << 20;
@@ -128,9 +128,17 @@ const KILL_GRACE_SECS: u32 = 1;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
+    /// With `offset` or `max_bytes`, a range read: at most `max_bytes` (at
+    /// most and by default [`MAX_OUT`]) from byte `offset` (0 by default).
+    /// More file past it is no failure; the reply's `eof` says whether there
+    /// is. With neither, the whole file or `output_limit`.
     Read {
         id: u64,
         path: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        #[serde(default)]
+        max_bytes: Option<u64>,
     },
     Stat {
         id: u64,
@@ -151,6 +159,13 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Read(String),
+    /// At most `max` bytes (1 to [`MAX_OUT`]) of a regular file, from byte
+    /// `offset`.
+    Range {
+        path: String,
+        offset: u64,
+        max: u64,
+    },
     Stat(String),
     Write(String, Vec<u8>),
 }
@@ -165,7 +180,7 @@ impl Op {
 
     fn path(&self) -> &str {
         match self {
-            Op::Read(p) | Op::Stat(p) | Op::Write(p, _) => p,
+            Op::Read(p) | Op::Range { path: p, .. } | Op::Stat(p) | Op::Write(p, _) => p,
         }
     }
 
@@ -174,6 +189,7 @@ impl Op {
     pub fn caps(&self) -> (u64, u64) {
         match self {
             Op::Read(_) => (MAX_OUT, MAX_SMALL),
+            Op::Range { max, .. } => (*max, MAX_SMALL),
             Op::Stat(_) | Op::Write(..) => (MAX_SMALL, MAX_SMALL),
         }
     }
@@ -199,9 +215,16 @@ impl Op {
         match self {
             // One byte past the cap, so the runner sees and flags a cut.
             Op::Read(_) => format!("{DASH}exec head -c {} -- \"$1\"", MAX_OUT + 1),
-            // uname, not try-and-fall-back (SPEC § Remote snippets fail closed).
+            Op::Range { offset, max, .. } => {
+                format!("{DASH}{}", range_body(*offset, *max))
+            }
+            // uname, not try-and-fall-back (SPEC § Remote snippets fail
+            // closed). By path on Darwin: with GNU coreutils first on `PATH`,
+            // `stat -f` means the file system, took the format for a file and
+            // answered "No such file or directory" for every path there is.
             Op::Stat(_) => format!(
                 "{DASH}case $(uname -s) in Linux) exec stat -c '%s %Y %f' -- \"$1\";; \
+                 Darwin) exec /usr/bin/stat -f '%z %m %Xp' -- \"$1\";; \
                  *) exec stat -f '%z %m %Xp' -- \"$1\";; esac"
             ),
             Op::Write(_, data) => write_body(data.len()),
@@ -326,6 +349,10 @@ pub struct Reply {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
+    /// Only on a range read that succeeded: the file ended within it. A
+    /// caller of an older mule sees its range refused, never this missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eof: Option<bool>,
     pub batch: u64,
     pub batch_size: usize,
 }
@@ -341,6 +368,7 @@ fn error_reply(id: u64, kind: &'static str, error: String) -> Reply {
         cancel_requested: false,
         error: Some(error),
         kind: Some(kind),
+        eof: None,
         batch: 0,
         batch_size: 0,
     }
@@ -499,7 +527,45 @@ fn accept(line: &str, state: &Shared, ctl: &Control, replies: &Sender<Reply>) {
             }
             return;
         }
-        Request::Read { id, path } => Ok((id, Op::Read(path))),
+        Request::Read {
+            id,
+            path,
+            offset: None,
+            max_bytes: None,
+        } => Ok((id, Op::Read(path))),
+        // 0 bytes could never reach the end of a file, so a caller reading to
+        // `eof` would loop; an offset past off_t is one no host's `tail` takes.
+        Request::Read {
+            id,
+            max_bytes: Some(0),
+            ..
+        } => Err(error_reply(
+            id,
+            "bad_request",
+            "max_bytes must be at least 1".into(),
+        )),
+        Request::Read {
+            id,
+            offset: Some(offset),
+            ..
+        } if offset >= i64::MAX as u64 => Err(error_reply(
+            id,
+            "bad_request",
+            format!("offset {offset} is past any file"),
+        )),
+        Request::Read {
+            id,
+            path,
+            offset,
+            max_bytes,
+        } => Ok((
+            id,
+            Op::Range {
+                path,
+                offset: offset.unwrap_or(0),
+                max: max_bytes.unwrap_or(MAX_OUT).min(MAX_OUT),
+            },
+        )),
         Request::Stat { id, path } => Ok((id, Op::Stat(path))),
         Request::Write { id, path, .. } if !path.starts_with('/') => Err(error_reply(
             id,
@@ -637,9 +703,9 @@ fn worker<T: Transport + ?Sized>(
             Err(e) => Err(("batch_failed", format!("{e:#}"))),
         };
         let master_gone = frames.is_err() && !transport.master_alive(host);
-        for (k, (id, _)) in batch.iter().enumerate() {
+        for (k, (id, op)) in batch.iter().enumerate() {
             let reply = match &frames {
-                Ok(f) => op_reply(&f[k], *id, requested.contains(id), seq, batch.len()),
+                Ok(f) => op_reply(&f[k], op, *id, requested.contains(id), seq, batch.len()),
                 Err((kind, e)) => Reply {
                     cancel_requested: requested.contains(id),
                     batch: seq,
@@ -672,7 +738,12 @@ fn worker<T: Transport + ?Sized>(
 
 /// One op's reply from its frame: the host's account of how it ended wins
 /// over what was asked of it.
-fn op_reply(f: &Frame, id: u64, cancel_requested: bool, batch: u64, size: usize) -> Reply {
+fn op_reply(f: &Frame, op: &Op, id: u64, cancel_requested: bool, batch: u64, size: usize) -> Reply {
+    // A range filled to its `max` with file left over is what was asked for,
+    // not a cut. The frame's one flag covers stderr too, hence the length.
+    let ranged = matches!(op, Op::Range { .. }) && f.ended == Ended::Completed && f.rc == 0;
+    let more = ranged && f.truncated && f.stdout.len() as u64 == op.caps().0;
+    let truncated = f.truncated && !more;
     let (kind, error) = match f.ended {
         Ended::Cancelled => (Some("cancelled"), None),
         Ended::TimedOut => (
@@ -687,12 +758,12 @@ fn op_reply(f: &Frame, id: u64, cancel_requested: bool, batch: u64, size: usize)
             Some("lost"),
             Some("the op ended on the host without a result".into()),
         ),
-        Ended::Completed if f.truncated => (
+        Ended::Completed if truncated => (
             Some("output_limit"),
             Some(format!(
                 "output passed the host's cap ({MAX_OUT} bytes of stdout, \
                  {MAX_SMALL} for a stat, a write or a read's stderr) and was \
-                 cut; read it in parts"
+                 cut; read it in parts (offset, max_bytes)"
             )),
         ),
         Ended::Unspooled => (
@@ -723,11 +794,12 @@ fn op_reply(f: &Frame, id: u64, cancel_requested: bool, batch: u64, size: usize)
         rc,
         stdout_b64: B64.encode(&f.stdout),
         stderr: String::from_utf8_lossy(&f.stderr).into_owned(),
-        truncated: f.truncated,
+        truncated,
         cancelled: f.ended == Ended::Cancelled,
         cancel_requested,
         error,
         kind,
+        eof: (ranged && !truncated).then_some(!more),
         batch,
         batch_size: size,
     }

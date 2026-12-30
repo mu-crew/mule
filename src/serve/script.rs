@@ -37,7 +37,8 @@ use crate::cli::shell_quote;
 /// file's new bytes at 0644 until it ran, and for good when it failed or the
 /// caller aborted (on Linux). The temp file is unreadable to others meanwhile:
 /// its directory is `mktemp -d`'s 0700. No `--` for `chmod`: BSD's takes it as
-/// a file; `$t` is absolute.
+/// a file; `$t` is absolute. Darwin's `stat` by path, as in [`Op::body`]: a
+/// GNU one on `PATH` fails `-f %Lp`, and every replacing write with it.
 ///
 /// Both size checks are [`COUNT_FN`]'s: `$(($(wc -c < f)))` dropped `wc`'s
 /// status and read its empty output as 0, so with `wc` failing an empty write
@@ -56,6 +57,7 @@ pub(super) fn write_body(len: usize) -> String {
          N \"$t\" {len} || {{ rm -f -- \"$t\"; rmdir -- \"$d\"; \
          echo \"mule-serve: $f not replaced: the temp file was written short\" >&2; exit 1; }}\n\
          if [ -e \"$f\" ]; then case $(uname -s) in Linux) m=$(stat -c %a -- \"$f\");; \
+         Darwin) m=$(/usr/bin/stat -f %Lp -- \"$f\");; \
          *) m=$(stat -f %Lp -- \"$f\");; esac && case $m in ''|*[!0-7]*) false;; esac && chmod \"$m\" \"$t\" || \
          {{ rm -f -- \"$t\"; rmdir -- \"$d\"; echo \"mule-serve: $f not replaced: its mode could not be kept\" >&2; exit 1; }}; fi\n\
          mv -f -- \"$t\" \"$f\" || {{ rm -f -- \"$t\"; rmdir -- \"$d\"; exit 1; }}\n\
@@ -64,6 +66,33 @@ pub(super) fn write_body(len: usize) -> String {
          echo \"mule-serve: $f was not replaced as written\" >&2; exit 1; fi\n\
          rmdir -- \"$d\" || {{ echo \"mule-serve: $f replaced, but its temp dir $d is left\" >&2; exit 1; }}\n\
          printf '%s\\n' \"$f\""
+    )
+}
+
+/// A range read: at most `max` bytes of `$1` from byte `offset`, and one more
+/// so the runner sees that the file goes on, as for a whole read.
+///
+/// Regular files only: an offset means nothing in a FIFO, and macOS's `tail`
+/// answers a directory with nothing, rc 0, which would read as the end of a
+/// file. A missing path is left to `head` and `tail`, whose message is the
+/// one callers know.
+///
+/// A pipe has only its last status, `head`'s, and `head` is content with
+/// nothing: a missing file would be an empty range, rc 0. So `tail`'s own
+/// failure comes back through the substitution, while the bytes go around it
+/// on fd 4. 141 is `head` closing the pipe once it had its bytes.
+pub(super) fn range_body(offset: u64, max: u64) -> String {
+    const REGULAR: &str = "[ ! -e \"$1\" ] || [ -f \"$1\" ] || \
+         { echo \"mule-serve: $1 is not a regular file\" >&2; exit 2; }\n";
+    let n = max + 1;
+    if offset == 0 {
+        return format!("{REGULAR}exec head -c {n} -- \"$1\"");
+    }
+    format!(
+        "{REGULAR}exec 4>&1\n\
+         t=$({{ {{ tail -c +{} -- \"$1\" || echo $? >&3; }} | head -c {n} >&4; }} 3>&1) || exit 1\n\
+         case $t in ''|141) ;; *) exit \"$t\";; esac",
+        offset + 1
     )
 }
 

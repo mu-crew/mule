@@ -9,6 +9,7 @@ import { MuleExecBackend } from "./exec-backend.ts";
 import { checkedKey, jobKey, loopResources, runJob, watchJob, workspaceRouter } from "./routing.ts";
 import { bashJob, MUZZLE_QUEUE_SECS, readOnlyRefusal } from "./policy.ts";
 import { MasterRequired, type WorkspaceOps } from "./ops.ts";
+import { MuleServeBackend } from "./serve-backend.ts";
 
 test("workspace paths use the provider and loop resources do not", async () => {
 	const files = new Map([["/remote/tree/AGENTS.md", Buffer.from("remote instructions")]]);
@@ -345,4 +346,130 @@ exec sh -c "$1"
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+/**
+ * A mule whose serve reads local files as the real one does and whose exec
+ * runs its script here, logging each op and exec to `log`. `mode`: "" has
+ * ranges, "old" is one from before them, "gone" loses its master at the first
+ * range and "dies" crashes there, "gnu" is an old one on a Mac with GNU stat.
+ */
+async function withServe(mode: "" | "old" | "gone" | "dies" | "gnu", run: (ops: MuleServeBackend, dir: string, log: () => string[]) => Promise<void>) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "mule-serve-test-")));
+	const bin = join(dir, "mule");
+	writeFileSync(join(dir, "log"), "");
+	writeFileSync(bin, `#!/usr/bin/env node
+const { appendFileSync, lstatSync, readFileSync, writeFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const log = (line) => appendFileSync(${JSON.stringify(join(dir, "log"))}, line + "\\n");
+const mode = ${JSON.stringify(mode)}, CAP = 1 << 20, argv = process.argv.slice(2);
+if (argv[1] === "exec") {
+	log("exec");
+	process.exit(spawnSync("sh", ["-c", argv.at(-1)], { stdio: ["ignore", "inherit", "inherit"] }).status);
+}
+const send = (reply) => process.stdout.write(JSON.stringify({ rc: 0, stdout_b64: "", stderr: "", truncated: false, cancelled: false, ...reply }) + "\\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+	const { op, id, path, offset, max_bytes, data_b64 } = JSON.parse(line);
+	const ranged = offset !== undefined || max_bytes !== undefined;
+	log(op + (ranged ? " " + offset + "+" + max_bytes : ""));
+	if (ranged && mode === "old") return send({ id: 0, rc: -1, kind: "bad_request", error: "bad request: unknown field \`offset\`" });
+	if (ranged && mode === "gone") {
+		send({ id, rc: -1, kind: "master_gone", error: "no control master" });
+		process.stderr.write("open it: ssh -MNf h\\n");
+		return void setTimeout(() => process.exit(3), 20);
+	}
+	if (ranged && mode === "dies") process.exit(1);
+	if (op === "stat" && mode === "gnu") return send({ id, rc: 1, stderr: "stat: cannot read file system information for '%z %m %Xp': No such file or directory\\n" });
+	try {
+		if (op === "write") return writeFileSync(path, Buffer.from(data_b64, "base64")), send({ id });
+		if (op === "stat") return send({ id, stdout_b64: Buffer.from("1 1 " + lstatSync(path).mode.toString(16) + "\\n").toString("base64") });
+		const data = readFileSync(path), from = offset ?? 0, max = max_bytes ?? CAP;
+		const cut = data.length > from + max;
+		send({ id, stdout_b64: data.subarray(from, from + max).toString("base64"),
+			...(ranged ? { eof: !cut } : cut ? { truncated: true, kind: "output_limit", error: "cut" } : {}) });
+	} catch (error) { send({ id, rc: 1, stderr: "head: " + path + ": " + (error.code === "ENOENT" ? "No such file or directory" : error.code) }); }
+});
+`);
+	chmodSync(bin, 0o700);
+	const ops = new MuleServeBackend({ bin, host: "h" });
+	try {
+		await run(ops, dir, () => readFileSync(join(dir, "log"), "utf8").split("\n").filter(Boolean));
+	} finally {
+		ops.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const MB = 1024 * 1024;
+const binary = (size: number) => Buffer.from(Uint8Array.from({ length: size }, (_, i) => (i % 257) ^ (i >> 16)));
+
+test("a file past serve's cap is read in 1 MiB ranges, never over exec", async () => {
+	await withServe("", async (ops, dir, log) => {
+		let calls = 0;
+		for (const [size, ranges] of [[0, 0], [5, 0], [MB, 0], [MB + 1, 1], [2 * MB, 1], [4 * MB, 3]]) {
+			const path = join(dir, String(size));
+			const want = binary(size);
+			writeFileSync(path, want);
+			assert.ok((await ops.read(path))?.equals(want), `${size} bytes`);
+			const sent = log().slice(calls);
+			calls += sent.length;
+			assert.deepEqual(sent, ["read", ...Array.from({ length: ranges }, (_, i) => `read ${(i + 1) * MB}+${MB}`)], `${size} bytes`);
+		}
+		assert.equal(await ops.read(join(dir, "none")), undefined);
+		writeFileSync(join(dir, "over"), binary(4 * MB + 1));
+		await assert.rejects(ops.read(join(dir, "over")), /exceeds 4194304 bytes/);
+		assert.ok(!log().includes("exec"));
+	});
+});
+
+test("an older serve that refuses ranges is read over exec, and asked only once", { timeout: 30_000 }, async () => {
+	await withServe("old", async (ops, dir, log) => {
+		const want = binary(MB + 1);
+		writeFileSync(join(dir, "big"), want);
+		writeFileSync(join(dir, "small"), "small");
+		// Its refusal names no id: every range in flight must still end.
+		const [a, b, small] = await Promise.all([ops.read(join(dir, "big")), ops.read(join(dir, "big")), ops.read(join(dir, "small"))]);
+		assert.ok(a?.equals(want) && b?.equals(want));
+		assert.equal(small?.toString(), "small");
+		const refused = log().filter((line) => line.startsWith("read ")).length;
+		assert.ok(refused >= 1 && refused <= 2, `${refused}`);
+		assert.ok((await ops.read(join(dir, "big")))?.equals(want));
+		assert.equal(log().filter((line) => line.startsWith("read ")).length, refused);
+	});
+});
+
+test("a connection lost between ranges fails the read, whole or not at all", async () => {
+	for (const [mode, why] of [["gone", MasterRequired], ["dies", /serve exited \(1\)/]] as const) {
+		await withServe(mode, async (ops, dir, log) => {
+			writeFileSync(join(dir, "big"), binary(2 * MB));
+			await assert.rejects(ops.read(join(dir, "big")), why);
+			assert.deepEqual(log(), ["read", `read ${MB}+${MB}`], "no retry, no exec");
+		});
+	}
+	await withServe("", async (ops, dir) => {
+		writeFileSync(join(dir, "big"), binary(3 * MB));
+		const controller = new AbortController();
+		const read = ops.read(join(dir, "big"), controller.signal);
+		controller.abort();
+		await assert.rejects(read, /aborted/);
+	});
+});
+
+test("a stat that could not run is not a missing file", async () => {
+	await withServe("gnu", async (ops, dir, log) => {
+		const file = join(dir, "file");
+		writeFileSync(file, "old");
+		assert.equal(await ops.stat(file), "file");
+		assert.equal(await ops.stat(join(dir, "none")), "missing");
+		await ops.write(file, Buffer.from("new"));
+		assert.equal(readFileSync(file, "utf8"), "new");
+		assert.ok(!log().includes("write"), "left to exec, which needs no stat");
+	});
+	await withServe("", async (ops, dir, log) => {
+		const file = join(dir, "file");
+		writeFileSync(file, "old");
+		assert.equal(await ops.stat(join(dir, "none")), "missing");
+		await ops.write(file, Buffer.from("new"));
+		assert.deepEqual(log(), ["stat", "stat", "stat", "write"]);
+	});
 });

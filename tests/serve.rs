@@ -433,6 +433,9 @@ fn fifo_has_reader(fifo: &std::path::Path) -> bool {
 /// runs instead of the real tool. Serve's ops are its own, but these tools
 /// are the host's, and are how a test makes a read, stat or write slow,
 /// TERM-proof, or leave children behind.
+///
+/// Serve runs Darwin's `stat` by path, so a `stat` here comes with a `uname`
+/// that says Linux, where the one on `PATH` is used.
 fn tool_dir(tag: &str, tool: &str, body: &str) -> std::path::PathBuf {
     let dir = scratch(tag);
     common::local::write_exec(
@@ -446,7 +449,18 @@ fn tool_dir(tag: &str, tool: &str, body: &str) -> std::path::PathBuf {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if tool == "stat" {
+        path_stat(&dir);
+    }
     dir
+}
+
+/// Makes the host whose tools are in `dir` one that takes `stat` from `PATH`.
+fn path_stat(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let uname = dir.join("uname");
+    common::local::write_exec(&uname, "#!/bin/sh\necho Linux\n").unwrap();
+    std::fs::set_permissions(uname, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// `t` with `dir` first on its `PATH`.
@@ -1528,6 +1542,7 @@ fn stalled_leader_host(t: LocalSh, real: &str, dir: &std::path::Path) -> LocalSh
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(tools.join("stat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    path_stat(&tools);
     with_tools(t, &tools)
 }
 
@@ -1708,6 +1723,7 @@ fn a_partial_session_kill_keeps_sweeping() {
     common::local::write_exec(tools.join("stat"), format!("#!/bin/sh\n{stat}\n")).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(tools.join("stat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    path_stat(&tools);
     let t = with_tools(LocalSh::default(), &tools);
     let out = round_trip(&t, &[Op::Stat("/x".into())]);
     let f = parse_frames(&out.stdout, 1).expect(&out.stderr);
@@ -2473,6 +2489,9 @@ fn sweep_host(tag: &str, sweep: &str, extra: &[(&str, &str)]) -> Option<LocalSh>
     for (tool, body) in extra {
         common::local::write_exec(dir.join(tool), format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(dir.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if *tool == "stat" {
+            path_stat(&dir);
+        }
     }
     if !native {
         common::local::write_exec(
@@ -2690,5 +2709,277 @@ fn a_path_named_dash_is_the_file_named_dash() {
         assert_eq!(v["rc"], 0, "{name}: {v}");
         let out = B64.decode(v["stdout_b64"].as_str().unwrap()).unwrap();
         assert!(out.starts_with(b"16 "), "{name}: {v}");
+    }
+}
+
+// --------------------------------------------------------- range reads
+
+/// Requests through one serve over `t`, one at a time.
+struct Loop {
+    w: std::io::PipeWriter,
+    r: BufReader<std::io::PipeReader>,
+    done: std::thread::JoinHandle<i32>,
+}
+
+impl Loop {
+    fn new(t: LocalSh) -> Self {
+        let (w, r, done) = spawn_serve(Arc::new(t));
+        Loop { w, r, done }
+    }
+
+    fn ask(&mut self, req: Value) -> Value {
+        writeln!(self.w, "{req}").unwrap();
+        reply(&mut self.r)
+    }
+
+    fn end(self) {
+        drop(self.w);
+        assert_eq!(joined(self.done, Duration::from_secs(5)), 0);
+    }
+}
+
+fn bytes_of(v: &Value) -> Vec<u8> {
+    B64.decode(v["stdout_b64"].as_str().unwrap()).unwrap()
+}
+
+/// Every byte value, and no period that divides a chunk: a chunk repeated,
+/// dropped or shifted shows.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i % 257) ^ (i >> 16)) as u8).collect()
+}
+
+#[test]
+fn ranges_walk_a_file_to_its_end_byte_for_byte() {
+    if !have_tools() {
+        return;
+    }
+    const MB: usize = MAX_OUT as usize;
+    for (flavour, t) in local_hosts() {
+        let dir = scratch("range-walk");
+        let mut s = Loop::new(t);
+        for (len, calls) in [(0, 1), (5, 1), (MB, 1), (MB + 1, 2), (4 * MB, 4)] {
+            let (p, want) = (dir.join(len.to_string()), pattern(len));
+            std::fs::write(&p, &want).unwrap();
+            let mut got = Vec::new();
+            for call in 1.. {
+                let v = s.ask(json!({
+                    "op":"read","id":1,"path":p,"offset":got.len(),"max_bytes":MAX_OUT
+                }));
+                assert_eq!(
+                    (&v["rc"], &v["truncated"], v.get("kind")),
+                    (&json!(0), &json!(false), None),
+                    "{flavour}, {len}: {}",
+                    v["stderr"]
+                );
+                got.extend(bytes_of(&v));
+                assert_eq!(v["eof"], call == calls, "{flavour}, {len}, call {call}");
+                if call == calls {
+                    break;
+                }
+            }
+            assert!(got == want, "{flavour}, {len}: {} bytes differ", got.len());
+        }
+        s.end();
+    }
+}
+
+#[test]
+fn a_range_is_exactly_the_bytes_asked_for() {
+    if !have_tools() {
+        return;
+    }
+    let p = scratch("range-exact").join("f");
+    let data = pattern(MAX_OUT as usize + 100);
+    std::fs::write(&p, &data).unwrap();
+    let len = data.len() as u64;
+    let mut s = Loop::new(LocalSh::default());
+    for (offset, max, eof) in [
+        (Some(0), Some(1), false),
+        (Some(7), Some(300), false),
+        (Some(len - 5), Some(5), true),
+        (Some(len - 5), Some(4), false),
+        (Some(len - 5), None, true),
+        // At and past the end: nothing, and the end.
+        (Some(len), Some(10), true),
+        (Some(len * 1000), None, true),
+        (Some(i64::MAX as u64 - 1), None, true),
+        // Either field alone makes a range; more than the cap is the cap.
+        (None, Some(9), false),
+        (Some(0), None, false),
+        (None, Some(u64::MAX), false),
+    ] {
+        let mut req = json!({"op":"read","id":1,"path":p});
+        for (name, n) in [("offset", offset), ("max_bytes", max)] {
+            if let Some(n) = n {
+                req[name] = json!(n);
+            }
+        }
+        let v = s.ask(req.clone());
+        let from = offset.unwrap_or(0).min(len);
+        let to = len.min(from + max.unwrap_or(MAX_OUT).min(MAX_OUT));
+        assert_eq!((&v["rc"], &v["eof"]), (&json!(0), &json!(eof)), "{req}");
+        assert!(
+            bytes_of(&v) == data[from as usize..to as usize],
+            "{req}: {} bytes",
+            bytes_of(&v).len()
+        );
+    }
+    // A plain read knows nothing of ranges: cut and failed as ever.
+    let v = s.ask(json!({"op":"read","id":1,"path":p}));
+    assert_eq!(
+        (&v["kind"], &v["truncated"], v.get("eof")),
+        (&json!("output_limit"), &json!(true), None)
+    );
+    s.end();
+}
+
+/// An empty range is the end of a file only if there was a file: `tail`'s
+/// failure is hidden behind `head`'s 0, and macOS's `tail` says nothing of a
+/// directory.
+#[test]
+fn a_range_of_what_cannot_be_read_is_no_end_of_file() {
+    if !have_tools() {
+        return;
+    }
+    let dir = scratch("range-fail");
+    std::fs::write(dir.join("f"), "x").unwrap();
+    let f = fifo("range-fifo");
+    for (flavour, t) in local_hosts() {
+        let mut s = Loop::new(t);
+        for offset in [0, 1, 1 << 20] {
+            for (path, why) in [
+                (dir.join("none"), "No such file or directory"),
+                (dir.join("f/none"), "Not a directory"),
+                (dir.clone(), "not a regular file"),
+                (f.path().to_path_buf(), "not a regular file"),
+            ] {
+                let v = s.ask(json!({"op":"read","id":1,"path":path,"offset":offset}));
+                assert_ne!(v["rc"], 0, "{flavour}: {v}");
+                assert!(v.get("eof").is_none(), "{flavour}: {v}");
+                assert!(
+                    v["stderr"].as_str().unwrap().contains(why),
+                    "{flavour}: {v}"
+                );
+            }
+        }
+        s.end();
+    }
+    // A `tail` that fails after some bytes: a short range, not the end.
+    let tail = tool_dir(
+        "range-eio",
+        "tail",
+        "printf abc; echo 'tail: Input/output error' >&2; exit 1",
+    );
+    let v = one_reply(
+        with_tools(LocalSh::default(), &tail),
+        json!({"op":"read","id":1,"path":dir.join("f"),"offset":1}),
+    );
+    assert_eq!((&v["rc"], v.get("eof")), (&json!(1), None), "{v}");
+}
+
+#[test]
+fn a_range_no_file_can_answer_is_refused_before_any_ssh() {
+    for (field, n) in [("max_bytes", 0), ("offset", i64::MAX as u64)] {
+        let t = Arc::new(LocalSh::default());
+        let (mut w, mut r, done) = spawn_serve(t.clone());
+        writeln!(w, "{}", json!({"op":"read","id":4,"path":"/x",field:n})).unwrap();
+        let v = reply(&mut r);
+        assert_eq!(
+            (&v["id"], &v["kind"]),
+            (&json!(4), &json!("bad_request")),
+            "{v}"
+        );
+        assert_eq!(t.rounds.load(Ordering::SeqCst), 0);
+        drop(w);
+        assert_eq!(joined(done, Duration::from_secs(5)), 0);
+    }
+}
+
+/// A read reserves what it may return: 20 whole reads take three batches at
+/// the least, 20 of 4 KiB fit one.
+#[test]
+fn small_ranges_share_a_batch() {
+    if !have_tools() {
+        return;
+    }
+    let dir = scratch("range-burst");
+    let (mut w, mut r, done) = spawn_serve(Arc::new(LocalSh::default()));
+    let mut burst = String::new();
+    for i in 0..20 {
+        let p = dir.join(format!("f{i}"));
+        std::fs::write(&p, format!("v{i}")).unwrap();
+        burst += &format!(
+            "{}\n",
+            json!({"op":"read","id":i,"path":p,"max_bytes":4096})
+        );
+    }
+    w.write_all(burst.as_bytes()).unwrap();
+    let mut batches = std::collections::HashSet::new();
+    for _ in 0..20 {
+        let v = reply(&mut r);
+        let want = format!("v{}", v["id"]).into_bytes();
+        assert_eq!((bytes_of(&v), &v["eof"]), (want, &json!(true)), "{v}");
+        batches.insert(v["batch"].as_u64().unwrap());
+    }
+    // One more for a first batch sent before the burst was all read.
+    assert!(batches.len() <= 2, "{} round trips", batches.len());
+    drop(w);
+    assert_eq!(joined(done, Duration::from_secs(5)), 0);
+}
+
+/// GNU coreutils first on a Mac's `PATH` (Homebrew's gnubin, a Nix shell):
+/// `stat -f` there took the format for a file and failed for every path, so
+/// what exists read as missing, and a write could not keep a file's mode.
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_uses_its_own_stat_whatever_is_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_tools() {
+        return;
+    }
+    let mut hosts = vec![tool_dir(
+        "gnu-stat",
+        "stat",
+        "echo \"stat: cannot read file system information for '%z %m %Xp': No such file or directory\" >&2; exit 1",
+    )];
+    std::fs::remove_file(hosts[0].join("uname")).unwrap();
+    // The real one too, where this machine has it.
+    for name in ["gstat", "stat"] {
+        let gnu = Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU"));
+        if gnu {
+            let dir = scratch("real-gnu-stat");
+            std::os::unix::fs::symlink(real(name), dir.join("stat")).unwrap();
+            hosts.push(dir);
+            break;
+        }
+    }
+    for tools in hosts {
+        let dir = scratch("darwin-stat");
+        let f = dir.join("f");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut s = Loop::new(with_tools(LocalSh::default(), &tools));
+        let v = s.ask(json!({"op":"stat","id":1,"path":f}));
+        assert_eq!(v["rc"], 0, "{v}");
+        let out = String::from_utf8(bytes_of(&v)).unwrap();
+        assert!(out.starts_with("3 ") && out.ends_with(" 81a0\n"), "{out}");
+        let v = s.ask(json!({"op":"stat","id":2,"path":dir.join("none")}));
+        assert_eq!(v["rc"], 1, "{v}");
+        assert!(
+            // Of the path asked about, not of the format.
+            v["stderr"].as_str().unwrap().contains("/none: ")
+                && v["stderr"].as_str().unwrap().contains("No such file"),
+            "{v}"
+        );
+        let data = B64.encode(b"new");
+        let v = s.ask(json!({"op":"write","id":3,"path":f,"data_b64":data}));
+        assert_eq!(v["rc"], 0, "{v}");
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        s.end();
     }
 }

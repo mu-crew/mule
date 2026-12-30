@@ -252,6 +252,17 @@ test("serve carries file ops in one child, a burst in shared round trips", { ski
 		assert.ok(elapsed < 5_000, `burst took ${elapsed}ms`);
 		assert.equal(verbs(before), "serve\n", "no exec, no second child");
 
+		// Past serve's 1 MiB cap: ranges over the same child, no exec pages.
+		for (const size of [1024 * 1024, 1024 * 1024 + 1, 4 * 1024 * 1024]) {
+			const big = Buffer.alloc(size);
+			for (let i = 0; i < size; i++) big[i] = (i % 257) ^ (i >> 16);
+			writeFileSync(join(root, "big"), big);
+			assert.ok((await ops.read(join(root, "big")))?.equals(big), `${size} bytes`);
+		}
+		writeFileSync(join(root, "big"), Buffer.alloc(4 * 1024 * 1024 + 1));
+		await assert.rejects(ops.read(join(root, "big")), /exceeds 4194304 bytes/);
+		assert.equal(verbs(before), "serve\n", "large reads ride serve");
+
 		// A private file's new bytes are never visible wider than it was,
 		// even when nothing after serve's write can run: a chmod after the
 		// rename left them at 0644 when it failed.
