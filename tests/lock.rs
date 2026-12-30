@@ -82,6 +82,39 @@ fn concurrent_callers_are_granted_the_lock_in_ticket_order() {
 }
 
 #[test]
+fn a_queue_deeper_than_the_poll_cap_is_still_granted_in_ticket_order() {
+    isolate_state();
+    let _lane = timing_lane();
+    // Deep waiters back off, up to 250ms from 50 tickets ahead. Each must come
+    // back to the 5ms poll as the queue drains, and none may be skipped for
+    // sleeping through its turn.
+    const CALLERS: u64 = 60;
+    let host = format!("locktest-deep-{}", std::process::id());
+    let path = mule::lock::lock_path(&host);
+    let granted = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        mule::lock::with_lock(&host, || {
+            for ticket in 1..=CALLERS {
+                let (host, granted) = (&host, &granted);
+                scope.spawn(move || {
+                    mule::lock::with_lock(host, || granted.lock().unwrap().push(ticket)).unwrap();
+                });
+                while fs::read_to_string(path.join("next")).unwrap().trim()
+                    != (ticket + 1).to_string()
+                {
+                    std::thread::yield_now();
+                }
+            }
+            // Long enough for the deepest waiter to be in a capped sleep.
+            std::thread::sleep(Duration::from_millis(300));
+        })
+        .unwrap();
+    });
+    let granted = granted.into_inner().unwrap();
+    assert_eq!(granted, (1..=CALLERS).collect::<Vec<_>>());
+}
+
+#[test]
 fn mutual_exclusion_holds() {
     isolate_state();
     let host = format!("locktest-exclusive-{}", std::process::id());

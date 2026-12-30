@@ -65,7 +65,7 @@ fn a_down_master_is_reported_not_fatal() {
 
 #[test]
 fn every_configured_host_is_probed() {
-    struct Counting(std::cell::Cell<usize>);
+    struct Counting(std::sync::atomic::AtomicUsize);
     impl Transport for Counting {
         fn run_unlocked(
             &self,
@@ -79,15 +79,105 @@ fn every_configured_host_is_probed() {
             _h: &mule::config::Host,
             _op: mule::transport::MuxOp,
         ) -> anyhow::Result<mule::transport::Output> {
-            self.0.set(self.0.get() + 1);
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(mule::transport::Output::ok(""))
         }
     }
 
     let cfg = Config::parse("[hosts.a]\n[hosts.b]\n[hosts.c]\n").unwrap();
-    let t = Counting(std::cell::Cell::new(0));
+    let t = Counting(Default::default());
     mule::cli::host_list(&cfg, &t, false).unwrap();
-    assert_eq!(t.0.get(), 3);
+    assert_eq!(t.0.into_inner(), 3);
+}
+
+/// Answers a check only once `want` checks are in flight, so a caller that
+/// asks one host at a time never gets the first answer.
+struct AllAtOnce {
+    want: usize,
+    seen: std::sync::Mutex<usize>,
+    arrived: std::sync::Condvar,
+}
+
+impl Transport for AllAtOnce {
+    fn run_unlocked(
+        &self,
+        _h: &mule::config::Host,
+        _s: &str,
+    ) -> anyhow::Result<mule::transport::Output> {
+        panic!("host list must not run scripts");
+    }
+    fn mux_op(
+        &self,
+        host: &mule::config::Host,
+        _op: mule::transport::MuxOp,
+    ) -> anyhow::Result<mule::transport::Output> {
+        let mut seen = self.seen.lock().unwrap();
+        *seen += 1;
+        self.arrived.notify_all();
+        let (_seen, wait) = self
+            .arrived
+            .wait_timeout_while(seen, std::time::Duration::from_secs(20), |seen| {
+                *seen < self.want
+            })
+            .unwrap();
+        assert!(!wait.timed_out(), "{} was checked alone", host.name);
+        Ok(mule::transport::Output::ok(""))
+    }
+}
+
+#[test]
+fn host_list_checks_every_master_at_once() {
+    let config: String = (0..8).map(|i| format!("[hosts.h{i}]\n")).collect();
+    let cfg = Config::parse(&config).unwrap();
+    let t = AllAtOnce {
+        want: 8,
+        seen: Default::default(),
+        arrived: Default::default(),
+    };
+    mule::cli::host_list(&cfg, &t, true).unwrap();
+}
+
+#[test]
+fn host_list_keeps_config_order_with_mixed_masters() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("mule-host-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The earlier a host is in the config, the later its check answers; odd
+    // hosts have no master.
+    let ssh = dir.join("ssh");
+    std::fs::write(
+        &ssh,
+        "#!/bin/sh\ncase \" $* \" in\n*' h0 '*) sleep 0.4;; *' h1 '*) sleep 0.3; exit 255;;\n\
+         *' h2 '*) sleep 0.2;; *' h3 '*) exit 255;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = dir.join("config.toml");
+    let hosts: String = (0..4)
+        .map(|i| format!("[hosts.h{i}]\nsocket = \"{}/h{i}.sock\"\n", dir.display()))
+        .collect();
+    std::fs::write(&config, hosts).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
+        .arg("--config")
+        .arg(&config)
+        .args(["host", "list", "--json"])
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let got: Vec<_> = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["name"].as_str().unwrap(), h["master"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        [("h0", true), ("h1", false), ("h2", true), ("h3", false)]
+    );
 }
 
 #[test]
