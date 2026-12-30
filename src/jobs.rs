@@ -81,12 +81,13 @@ const MAX_PARALLEL_HOSTS: usize = 16;
 /// one master, whose only session a parallel visit would be refused, and the
 /// ticket lock is per host name, so it does not keep them apart.
 pub(crate) fn visit_hosts<T: Send>(hosts: &[&Host], visit: impl Fn(&Host) -> T + Sync) -> Vec<T> {
+    let keys: Vec<_> = hosts
+        .iter()
+        .map(|host| std::fs::canonicalize(&host.socket).unwrap_or_else(|_| host.socket.clone()))
+        .collect();
     let mut masters: Vec<Vec<usize>> = Vec::new();
-    for (index, host) in hosts.iter().enumerate() {
-        match masters
-            .iter_mut()
-            .find(|group| hosts[group[0]].socket == host.socket)
-        {
+    for (index, key) in keys.iter().enumerate() {
+        match masters.iter_mut().find(|group| keys[group[0]] == *key) {
             Some(group) => group.push(index),
             None => masters.push(vec![index]),
         }
