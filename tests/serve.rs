@@ -333,6 +333,8 @@ fn frames_need_the_end_marker() {
         parse_frames(b"@@ 0 0 2 0 0\nhi@@ end\n", 1).is_none(),
         "no end state"
     );
+    let huge = format!("@@ 0 0 {} 1 0 d\n@@ end\n", usize::MAX);
+    assert!(parse_frames(huge.as_bytes(), 1).is_none(), "overflow");
 }
 
 /// Runs the batch script under a local `sh` in its own process group: the
@@ -2875,6 +2877,34 @@ fn a_range_of_what_cannot_be_read_is_no_end_of_file() {
         json!({"op":"read","id":1,"path":dir.join("f"),"offset":1}),
     );
     assert_eq!((&v["rc"], v.get("eof")), (&json!(1), None), "{v}");
+    // SIGPIPE's 141 is the range filled only if it was; and a cut stderr is a
+    // cut, even beside a range that ends exactly at its `max`.
+    let noise = "head -c 9000 /dev/zero >&2; printf abc";
+    for (body, rc, kind) in [
+        ("printf abc; exit 141", 141, None),
+        (noise, 0, Some("output_limit")),
+    ] {
+        let tail = tool_dir("range-141", "tail", body);
+        let v = one_reply(
+            with_tools(LocalSh::default(), &tail),
+            json!({"op":"read","id":1,"path":dir.join("f"),"offset":1,"max_bytes":3}),
+        );
+        assert_eq!(
+            (&v["rc"], v["kind"].as_str(), v.get("eof")),
+            (&json!(rc), kind, None),
+            "{v}"
+        );
+    }
+    let tail = tool_dir("range-filled", "tail", "printf abcd; exit 141");
+    let v = one_reply(
+        with_tools(LocalSh::default(), &tail),
+        json!({"op":"read","id":1,"path":dir.join("f"),"offset":1,"max_bytes":3}),
+    );
+    assert_eq!(
+        (&v["rc"], &v["eof"], bytes_of(&v)),
+        (&json!(0), &json!(false), b"abc".to_vec()),
+        "{v}"
+    );
 }
 
 #[test]

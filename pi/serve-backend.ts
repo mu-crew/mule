@@ -15,14 +15,20 @@ type Waiter = { ranged: boolean; resolve(reply: Reply): void; reject(error: unkn
 // serve's own messages for a path that is not there (GNU and BSD head/stat).
 // Anything else is an error, never "missing": an unreadable AGENTS.md must
 // not read as an absent one. A localized host fails closed the same way.
-const ABSENT = /No such file or directory|Not a directory/;
+// The tools echo the path before the reason, and a path may hold these words
+// (or a newline), so only the very end of stderr counts.
+const ABSENT = /: (?:No such file or directory|Not a directory)\n?$/;
 // Only as head's or stat's own failure, exit 1: a shell that cannot start the
 // tool says the same words about the tool, with 126 or 127.
 const absent = (reply: Reply) => !reply.kind && reply.rc === 1 && ABSENT.test(reply.stderr);
 // GNU stat given BSD's -f takes the format for a file and says it is not
 // there: an older mule on a Mac with GNU coreutils first on PATH. It says
 // nothing of the path asked about, which read as missing on every write.
-const NOT_BSD_STAT = "%z %m %Xp";
+// The format must be the operand itself: one inside an echoed path, always
+// absolute, comes after a slash.
+const NOT_BSD_STAT = /^\S*: [^/\n]*'%z %m %Xp': /m;
+// How an older mule refuses a range: serde's words for a field it lacks.
+const NO_RANGES = /unknown field `(?:offset|max_bytes)`/;
 // serve's cap on one read (MAX_OUT).
 const RANGE_BYTES = 1024 * 1024;
 const STDERR_TAIL = 4096;
@@ -75,9 +81,10 @@ export class MuleServeBackend implements WorkspaceOps {
 			let reply: Reply;
 			try { reply = JSON.parse(line); } catch { return; }
 			// A line an older mule cannot parse is refused under id 0, for it
-			// never learned the id. Only a range has fields it may not know, and
-			// one refusal speaks for them all; left alone, they would wait forever.
-			if (reply.id === 0 && reply.kind === "bad_request") {
+			// never learned the id. One that names a range's field speaks for every
+			// range; left alone, they would wait forever. Any other is no range's.
+			if (reply.id === 0) {
+				if (reply.kind !== "bad_request" || !NO_RANGES.test(reply.error ?? "")) return;
 				for (const [id, waiter] of this.#waiters) {
 					if (!waiter.ranged) continue;
 					this.#ranges = false;
@@ -148,7 +155,8 @@ export class MuleServeBackend implements WorkspaceOps {
 	 * reply holds the first megabyte, and each further one is a round trip. In
 	 * 64 KiB pages over exec, 4 MiB took 65 jobs. The first read stays plain
 	 * so a small file, nearly every one, is one op on any mule. undefined when
-	 * serve cannot do it and a job must.
+	 * serve cannot do it, or the file shrank meanwhile, and a job must read it
+	 * afresh.
 	 */
 	async #readOn(path: string, cut: Reply, signal?: AbortSignal) {
 		const parts = [Buffer.from(cut.stdout_b64, "base64")];
@@ -159,7 +167,11 @@ export class MuleServeBackend implements WorkspaceOps {
 			if (reply.kind === "timeout" || reply.kind === "bad_request") return undefined;
 			if (reply.kind || reply.rc !== 0) throw new Error(`Cannot read remote file: ${path}${detail(reply)}`);
 			const data = Buffer.from(reply.stdout_b64, "base64");
-			if (typeof reply.eof !== "boolean" || (!reply.eof && data.length !== RANGE_BYTES)) throw new Error(`Incomplete remote read: ${path}`);
+			if (size + data.length > MAX_FILE_BYTES) break;
+			if (typeof reply.eof !== "boolean" || reply.truncated || data.length > RANGE_BYTES || (!reply.eof && data.length !== RANGE_BYTES)) throw new Error(`Incomplete remote read: ${path}`);
+			// The reply before this one saw a byte here: the file was cut since,
+			// and what was read so far is not its content.
+			if (data.length === 0) return undefined;
 			parts.push(data);
 			if (reply.eof) return Buffer.concat(parts);
 		}
@@ -170,7 +182,7 @@ export class MuleServeBackend implements WorkspaceOps {
 	// "unknown": the host's stat could not be asked, so a job must look.
 	async #lstat(path: string, signal?: AbortSignal): Promise<FileKind | "symlink" | "unknown"> {
 		const reply = await this.#op({ op: "stat", path }, signal);
-		if (!reply.kind && reply.rc !== 0 && reply.stderr.includes(NOT_BSD_STAT)) return "unknown";
+		if (!reply.kind && reply.rc !== 0 && NOT_BSD_STAT.test(reply.stderr)) return "unknown";
 		if (absent(reply)) return "missing";
 		const mode = /^\d+ -?\d+ ([0-9a-f]+)\n?$/.exec(Buffer.from(reply.stdout_b64, "base64").toString());
 		if (reply.kind || reply.rc !== 0 || !mode) throw new Error(`Cannot stat remote path: ${path}${detail(reply)}`);

@@ -353,8 +353,9 @@ exec sh -c "$1"
  * runs its script here, logging each op and exec to `log`. `mode`: "" has
  * ranges, "old" is one from before them, "gone" loses its master at the first
  * range and "dies" crashes there, "gnu" is an old one on a Mac with GNU stat.
+ * `canned`: per request in order, the replies to send; null is the usual one.
  */
-async function withServe(mode: "" | "old" | "gone" | "dies" | "gnu", run: (ops: MuleServeBackend, dir: string, log: () => string[]) => Promise<void>) {
+async function withServe(mode: "" | "old" | "gone" | "dies" | "gnu", run: (ops: MuleServeBackend, dir: string, log: () => string[]) => Promise<void>, canned: (object | null)[][] = []) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "mule-serve-test-")));
 	const bin = join(dir, "mule");
 	writeFileSync(join(dir, "log"), "");
@@ -362,6 +363,7 @@ async function withServe(mode: "" | "old" | "gone" | "dies" | "gnu", run: (ops: 
 const { appendFileSync, lstatSync, readFileSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const log = (line) => appendFileSync(${JSON.stringify(join(dir, "log"))}, line + "\\n");
+const canned = ${JSON.stringify(canned)};
 const mode = ${JSON.stringify(mode)}, CAP = 1 << 20, argv = process.argv.slice(2);
 if (argv[1] === "exec") {
 	log("exec");
@@ -372,6 +374,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 	const { op, id, path, offset, max_bytes, data_b64 } = JSON.parse(line);
 	const ranged = offset !== undefined || max_bytes !== undefined;
 	log(op + (ranged ? " " + offset + "+" + max_bytes : ""));
+	const replies = canned.shift() ?? [null];
+	for (const reply of replies) if (reply) send({ id, ...reply });
+	if (!replies.includes(null)) return;
 	if (ranged && mode === "old") return send({ id: 0, rc: -1, kind: "bad_request", error: "bad request: unknown field \`offset\`" });
 	if (ranged && mode === "gone") {
 		send({ id, rc: -1, kind: "master_gone", error: "no control master" });
@@ -472,4 +477,66 @@ test("a stat that could not run is not a missing file", async () => {
 		await ops.write(file, Buffer.from("new"));
 		assert.deepEqual(log(), ["stat", "stat", "stat", "write"]);
 	});
+});
+
+test("a path that holds the words for a missing file is not one", async () => {
+	const denied = (tool: string, path: string) => [{ rc: 1, stderr: `${tool}: ${path}: Permission denied\n` }];
+	const paths = ["/r/No such file or directory", "/r/x: No such file or directory", "/r/x: Not a directory\ny", "/r/'%z %m %Xp': No such file or directory"];
+	for (const path of paths) {
+		await withServe("", async (ops, _dir, log) => {
+			await assert.rejects(ops.read(path), /Cannot read remote file.*Permission denied/s);
+			await assert.rejects(ops.stat(path), /Cannot stat remote path.*Permission denied/s);
+			assert.equal(await ops.read(path), undefined);
+			assert.equal(await ops.stat(path), "missing");
+			assert.deepEqual(log(), ["read", "stat", "read", "stat"]);
+		}, [denied("head", path), denied("stat", path),
+			[{ rc: 1, stderr: `head: cannot open '${path}' for reading: No such file or directory\n` }],
+			[{ rc: 1, stderr: `stat: ${path}: stat: Not a directory\n` }]]);
+	}
+});
+
+test("only a refusal that names a range's field turns ranges off", async () => {
+	const refusal = (error: string) => ({ id: 0, rc: -1, kind: "bad_request", error });
+	for (const error of ["bad request: expected value at line 1 column 1", "bad request: unknown field `foo`, expected one of `id`, `path`, `offset`, `max_bytes`"]) {
+		await withServe("", async (ops, dir, log) => {
+			const want = binary(2 * MB + 1);
+			writeFileSync(join(dir, "big"), want);
+			assert.ok((await ops.read(join(dir, "big")))?.equals(want));
+			assert.deepEqual(log(), ["read", `read ${MB}+${MB}`, `read ${2 * MB}+${MB}`]);
+		}, [[null], [refusal(error), null]]);
+	}
+	await withServe("", async (ops, dir, log) => {
+		const want = binary(MB + 1);
+		writeFileSync(join(dir, "big"), want);
+		assert.ok((await ops.read(join(dir, "big")))?.equals(want));
+		assert.ok(log().includes("exec"));
+	}, [[null], [refusal("bad request: unknown field `max_bytes`, expected `id` or `path`")]]);
+});
+
+test("a file cut short between ranges is read afresh", async () => {
+	const full = { stdout_b64: binary(MB).toString("base64") };
+	const cut = { ...full, truncated: true, kind: "output_limit", error: "cut" };
+	const end = { stdout_b64: "", eof: true };
+	for (const canned of [[[cut], [end]], [[cut], [{ ...full, eof: false }], [end]]]) {
+		await withServe("", async (ops, dir, log) => {
+			writeFileSync(join(dir, "big"), "short now");
+			assert.equal((await ops.read(join(dir, "big")))?.toString(), "short now");
+			assert.equal(log().filter((line) => line !== "exec").length, canned.length);
+			assert.ok(log().includes("exec"));
+		}, canned);
+	}
+});
+
+test("a final range is held to the caps and must be whole", async () => {
+	const full = { stdout_b64: binary(MB).toString("base64") };
+	const cut = { ...full, truncated: true, kind: "output_limit", error: "cut" };
+	const more = { ...full, eof: false };
+	const over = { stdout_b64: binary(MB + 1).toString("base64"), eof: true };
+	for (const [canned, why] of [
+		[[[cut], [more], [more], [over]], /exceeds 4194304 bytes/],
+		[[[cut], [over]], /Incomplete remote read/],
+		[[[cut], [{ stdout_b64: "eA==", eof: true, truncated: true }]], /Incomplete remote read/],
+	] as const) {
+		await withServe("", async (ops) => { await assert.rejects(ops.read("/r/big"), why); }, canned.map((replies) => [...replies]));
+	}
 });

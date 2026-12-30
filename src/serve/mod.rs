@@ -297,17 +297,18 @@ pub fn parse_frames(mut buf: &[u8], n: usize) -> Option<Vec<Frame>> {
             _ => return None,
         };
         buf = &buf[nl + 1..];
-        if buf.len() < no + ne {
+        let len = no.checked_add(ne)?;
+        if buf.len() < len {
             return None;
         }
         out.push(Frame {
             rc,
             stdout: buf[..no].to_vec(),
-            stderr: buf[no..no + ne].to_vec(),
+            stderr: buf[no..len].to_vec(),
             truncated,
             ended,
         });
-        buf = &buf[no + ne..];
+        buf = &buf[len..];
     }
     (buf == b"@@ end\n").then_some(out)
 }
@@ -740,9 +741,15 @@ fn worker<T: Transport + ?Sized>(
 /// over what was asked of it.
 fn op_reply(f: &Frame, op: &Op, id: u64, cancel_requested: bool, batch: u64, size: usize) -> Reply {
     // A range filled to its `max` with file left over is what was asked for,
-    // not a cut. The frame's one flag covers stderr too, hence the length.
-    let ranged = matches!(op, Op::Range { .. }) && f.ended == Ended::Completed && f.rc == 0;
-    let more = ranged && f.truncated && f.stdout.len() as u64 == op.caps().0;
+    // not a cut. The frame's one flag covers stderr too, hence the lengths: a
+    // stderr at its cap may be what was cut, so it counts as cut. Only a filled
+    // range explains `tail`'s SIGPIPE (141, see `range_body`).
+    let (out_cap, err_cap) = op.caps();
+    let range = matches!(op, Op::Range { .. }) && f.ended == Ended::Completed;
+    let filled =
+        f.truncated && f.stdout.len() as u64 == out_cap && (f.stderr.len() as u64) < err_cap;
+    let more = range && filled && matches!(f.rc, 0 | 141);
+    let ranged = more || (range && f.rc == 0);
     let truncated = f.truncated && !more;
     let (kind, error) = match f.ended {
         Ended::Cancelled => (Some("cancelled"), None),
@@ -786,6 +793,8 @@ fn op_reply(f: &Frame, op: &Op, id: u64, cancel_requested: bool, batch: u64, siz
     };
     let rc = if matches!(f.ended, Ended::Unspooled | Ended::Uncleaned) {
         -1
+    } else if more {
+        0
     } else {
         f.rc
     };

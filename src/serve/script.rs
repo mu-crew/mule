@@ -80,7 +80,8 @@ pub(super) fn write_body(len: usize) -> String {
 /// A pipe has only its last status, `head`'s, and `head` is content with
 /// nothing: a missing file would be an empty range, rc 0. So `tail`'s own
 /// failure comes back through the substitution, while the bytes go around it
-/// on fd 4. 141 is `head` closing the pipe once it had its bytes.
+/// on fd 4. 141 is `head` closing the pipe once it had its bytes, or a `tail`
+/// killed before that: only `op_reply`, which sees the count, can tell.
 pub(super) fn range_body(offset: u64, max: u64) -> String {
     const REGULAR: &str = "[ ! -e \"$1\" ] || [ -f \"$1\" ] || \
          { echo \"mule-serve: $1 is not a regular file\" >&2; exit 2; }\n";
@@ -91,7 +92,7 @@ pub(super) fn range_body(offset: u64, max: u64) -> String {
     format!(
         "{REGULAR}exec 4>&1\n\
          t=$({{ {{ tail -c +{} -- \"$1\" || echo $? >&3; }} | head -c {n} >&4; }} 3>&1) || exit 1\n\
-         case $t in ''|141) ;; *) exit \"$t\";; esac",
+         [ -z \"$t\" ] || exit \"$t\"",
         offset + 1
     )
 }
