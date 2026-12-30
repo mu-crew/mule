@@ -24,6 +24,12 @@ use std::process::{Command, Stdio};
 /// Where the real `sshd` lives. Not on `PATH` for a non-root user on macOS.
 const SSHD: &str = "/usr/sbin/sshd";
 
+fn sshd_path() -> PathBuf {
+    // macOS can refuse the system sshd's pre-auth sandbox even in tmux.
+    // Allow a portable OpenSSH build to exercise the same loopback fixture.
+    std::env::var_os("MULE_TEST_SSHD").map_or_else(|| PathBuf::from(SSHD), PathBuf::from)
+}
+
 /// A running `sshd`, its key material, and a `PATH` shim so mule's `ssh` calls
 /// reach it.
 pub struct Sshd {
@@ -60,8 +66,9 @@ pub fn unavailable() -> Option<String> {
     if std::env::var_os("MULE_SKIP_SSHD").is_some() {
         return Some("MULE_SKIP_SSHD is set".into());
     }
-    if !Path::new(SSHD).exists() {
-        return Some(format!("{SSHD} is not present"));
+    let sshd = sshd_path();
+    if !sshd.is_file() {
+        return Some(format!("{} is not present", sshd.display()));
     }
     if Command::new("ssh").arg("-V").output().is_err() {
         return Some("ssh is not on PATH".into());
@@ -150,7 +157,7 @@ impl Sshd {
             run(Command::new("chmod").arg("600").arg(dir.join(name)));
         }
 
-        run(Command::new(SSHD)
+        run(Command::new(sshd_path())
             .arg("-f")
             .arg(&config_path)
             .arg("-E")

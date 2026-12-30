@@ -74,7 +74,7 @@ fn no_master_error_prints_the_exact_command_to_open_one() {
     let message = error.to_string();
 
     assert!(message.contains("no control master for dev"));
-    assert!(message.contains("ssh -MNf -S /tmp/mule-dev.sock -o ControlPersist=8h -o StreamLocalBindUnlink=yes build.example"));
+    assert!(message.contains("ssh -MNf -S /tmp/mule-dev.sock -o ControlPersist=8h -o StreamLocalBindUnlink=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 build.example"));
 }
 
 #[test]

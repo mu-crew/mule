@@ -249,6 +249,19 @@ fn old_finished_jobs_need_all_but_running_and_orphan_never_do() {
     assert_eq!(rows.len(), 3, "--all shows the old finished job");
 }
 
+#[test]
+fn listing_accepts_hidden_count_without_confusing_legacy_rows() {
+    let cfg = Config::parse("[hosts.dev]\nsocket = \"/tmp/mule.sock\"\n").unwrap();
+    let fake = Fake::new();
+    fake.push(Output::ok("hidden\t0\t\t\t0\t\nhidden\t20\n"));
+
+    let (rows, unreachable, hidden) = list(&cfg, &fake, None, false).unwrap();
+    assert!(unreachable.is_empty(), "{unreachable:?}");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "hidden");
+    assert_eq!(hidden, 20);
+}
+
 #[derive(Default)]
 struct HostsFake {
     scripts: Mutex<Vec<(String, String)>>,
@@ -488,14 +501,14 @@ fn prune_uses_two_horizons_and_never_touches_running_jobs() {
 
     // Finished jobs: the ordinary horizon, and a done job is one whose `rc`
     // reads as a regular file.
-    assert!(script.contains("-mtime +14"));
+    assert!(script.contains("mule_unkeyed_old 14"));
     assert!(script.contains("mule_regular \"$d/rc\" rc || continue"));
 
     // Orphans: kept four times as long, because an orphan is evidence -- but
     // bounded, since a disk-full incident leaves orphans holding the biggest
     // logs on the host and an outright exemption made that residue permanent.
     assert!(
-        script.contains("-mtime +56"),
+        script.contains("mule_unkeyed_old 56"),
         "orphans need a longer horizon"
     );
     assert!(
@@ -527,8 +540,8 @@ fn prune_uses_two_horizons_and_never_touches_running_jobs() {
         keep_days: 30,
         ..host()
     });
-    assert!(doubled.contains("-mtime +30"), "{doubled}");
-    assert!(doubled.contains("-mtime +120"), "{doubled}");
+    assert!(doubled.contains("mule_unkeyed_old 30"), "{doubled}");
+    assert!(doubled.contains("mule_unkeyed_old 120"), "{doubled}");
 }
 
 fn job_id() -> mule::wrapper::JobId {

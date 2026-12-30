@@ -41,8 +41,9 @@ pub fn strict_code(code: i32) -> i32 {
 pub enum MuleError {
     #[error(
         "no control master for {host}\n  \
-         run: ssh -MNf -S {socket} -o ControlPersist=8h -o StreamLocalBindUnlink=yes {target}\n  \
-         a human may need to tap a hardware key; ask rather than retrying"
+         {}\n  \
+         a human may need to tap a hardware key; ask rather than retrying",
+        master_command_line(socket, target)
     )]
     NoMaster {
         host: String,
@@ -272,10 +273,13 @@ pub fn master_command(host: &crate::config::Host) -> String {
     if let Some(parent) = host.socket.parent() {
         let _ = create_private_dir(parent);
     }
+    master_command_line(host.socket.display(), &host.target)
+}
+
+fn master_command_line(socket: impl std::fmt::Display, target: &str) -> String {
     format!(
-        "run: ssh -MNf -S {} -o ControlPersist=8h -o StreamLocalBindUnlink=yes {}",
-        host.socket.display(),
-        host.target
+        "run: ssh -MNf -S {socket} -o ControlPersist=8h -o StreamLocalBindUnlink=yes \
+         -o ServerAliveInterval=5 -o ServerAliveCountMax=3 {target}"
     )
 }
 

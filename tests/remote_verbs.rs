@@ -125,6 +125,16 @@ impl Fixture {
         format!("$XDG_STATE_HOME/mule/jobs/{id}")
     }
 
+    fn seed_job(&self, id: &str, cmd: &str, rc: Option<&str>) -> PathBuf {
+        let dir = self.sshd.state_root.join("mule/jobs").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmd"), cmd).unwrap();
+        if let Some(rc) = rc {
+            std::fs::write(dir.join("rc"), rc).unwrap();
+        }
+        dir
+    }
+
     /// Read a job artifact, or empty when absent.
     fn artifact(&self, id: &str, name: &str) -> String {
         let out = self
@@ -871,4 +881,184 @@ fn ls_survives_a_command_containing_tabs_and_newlines() {
         1,
         "a tab or newline in a command must not split the row"
     );
+}
+
+#[test]
+fn ls_round_trips_large_commands_and_only_hides_old_definite_completions() {
+    require_sshd!();
+    let _lane = shared();
+    let f = Fixture::new("lslarge");
+    // Exercise byte boundaries, multiline records, and all padding lengths.
+    let mut commands = std::collections::BTreeMap::new();
+    for i in 0..20 {
+        let id = format!("{i:06x}");
+        let cmd = format!(
+            "printf 'résumé\t{}\n{}'",
+            "x".repeat(41 * 1024),
+            "z".repeat(i % 3)
+        );
+        f.seed_job(&id, &cmd, Some("0002147483647\n"));
+        commands.insert(id, cmd);
+    }
+    let orphan = "ff0001";
+    f.seed_job(orphan, "true", None);
+    let overflow = "ff0002";
+    f.seed_job(overflow, "true", Some("2147483648\n"));
+    let bad_key = "ff0003";
+    std::fs::write(f.seed_job(bad_key, "true", Some("0\n")).join("key"), "").unwrap();
+    let live = "ff0004";
+    f.seed_job(live, "true", None);
+    let recent = "ff0005";
+    f.seed_job(recent, "true", Some("0\n"));
+    let stamp = own_stamp(3);
+    let aged = f.sshd.ssh(&[&format!(
+        "set -e; tmux -L {} -f /dev/null new-session -d -s mule-{live} 'sleep 60'; \
+         touch -t {stamp} $XDG_STATE_HOME/mule/jobs/0000* {} {} {} {}",
+        f.tmux,
+        f.job_dir(orphan),
+        f.job_dir(overflow),
+        f.job_dir(bad_key),
+        f.job_dir(live)
+    )]);
+    assert!(
+        aged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aged.stderr)
+    );
+
+    let list = |args: &[&str]| {
+        let out = f.mule(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let mut all = list(&["ls", "--json", "--all"]);
+    assert_eq!(all.len(), 25);
+    for (id, cmd) in commands {
+        let row = all.remove(&id).unwrap();
+        assert_eq!(row["rc"], i32::MAX);
+        assert_eq!(row["cmd"], cmd);
+    }
+    let default = list(&["ls", "--json"]);
+    assert_eq!(
+        default.keys().collect::<Vec<_>>(),
+        all.keys().collect::<Vec<_>>()
+    );
+    for (id, state) in [
+        (orphan, "orphan"),
+        (overflow, "unknown"),
+        (bad_key, "unknown"),
+        (live, "running"),
+        (recent, "done"),
+    ] {
+        assert_eq!(default[id]["state"], state);
+        assert_eq!(default[id]["state"], all[id]["state"]);
+        assert_eq!(default[id]["cmd"], all[id]["cmd"]);
+    }
+    let visible = f.mule(&["ls"]);
+    assert!(visible.status.success());
+    assert!(String::from_utf8_lossy(&visible.stderr).contains("20 older finished jobs hidden"));
+}
+
+#[test]
+fn prune_retains_many_old_keys_and_removes_eligible_unkeyed_jobs() {
+    require_sshd!();
+    let _lane = shared();
+    let f = Fixture::new("keyscale");
+    for i in 0..500 {
+        let id = format!("a{i:05x}");
+        let dir = f.seed_job(&id, "true", Some("0\n"));
+        std::fs::write(dir.join("key"), format!("scale.{id}\n")).unwrap();
+    }
+    let dangling = f.seed_job("b00001", "true", Some("0\n"));
+    std::os::unix::fs::symlink("missing", dangling.join("key")).unwrap();
+    let done = f.seed_job("b00002", "true", Some("0\n"));
+    let orphan = f.seed_job("b00003", "true", None);
+    let stamp = own_stamp(80);
+    let aged = f
+        .sshd
+        .ssh(&[&format!("touch -t {stamp} $XDG_STATE_HOME/mule/jobs/*")]);
+    assert!(
+        aged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aged.stderr)
+    );
+
+    let out = f.mule(&["run", "true"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = String::from_utf8_lossy(&out.stdout);
+    f.await_done(id.trim());
+    assert!(f.dir_exists(id.trim()));
+    assert!(!done.exists());
+    assert!(!orphan.exists());
+    assert!(dangling.join("key").is_symlink());
+    for i in 0..500 {
+        let id = format!("a{i:05x}");
+        let key = f.sshd.state_root.join("mule/jobs").join(&id).join("key");
+        assert_eq!(
+            std::fs::read_to_string(key).unwrap(),
+            format!("scale.{id}\n")
+        );
+    }
+}
+
+#[test]
+fn rm_done_removes_a_large_batch_in_request_order() {
+    require_sshd!();
+    let _lane = shared();
+    let f = Fixture::new("rmscale");
+    let jobs: Vec<_> = (0..200)
+        .rev()
+        .map(|i| {
+            let id = format!("{i:06x}");
+            let dir = f.seed_job(&id, "true", Some("0\n\n"));
+            (id, dir)
+        })
+        .collect();
+    let pending = f.seed_job("ff0001", "true", Some("0\n"));
+    std::os::unix::fs::symlink("missing", pending.join("pending")).unwrap();
+    let corrupt = f.seed_job("ff0002", "true", Some("0\n1\n"));
+    let live = f.seed_job("ff0003", "true", Some("0\n"));
+    let started = f.sshd.ssh(&[&format!(
+        "tmux -L {} -f /dev/null new-session -d -s watch-ff0003 'sleep 60'",
+        f.tmux
+    )]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let expected: Vec<_> = jobs.iter().map(|(id, _)| id.as_str()).collect();
+    let mut args = vec!["rm", "--done", "ff0001", "ff0002"];
+    args.extend(&expected[..100]);
+    args.extend(["ff0003", "ff0004", expected[0]]);
+    args.extend(&expected[100..]);
+    let out = f.mule(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(jobs.iter().all(|(_, dir)| !dir.exists()));
+    assert!(pending.exists() && corrupt.exists() && live.exists());
 }
