@@ -186,6 +186,27 @@ export default function (pi: ExtensionAPI) {
 		let muzzle: string | undefined;
 		let muzzleState: string | undefined;
 		let masterDown = false;
+		const connectedStatus = (root: string) => `mule ${host}:${root}${readOnly ? " [read-only]" : ""}`;
+		const watchingJobs = new Map<string, string>();
+		let renderedBanner: string | undefined;
+		const syncBanner = (context: { ui: typeof ctx.ui } = ctx) => {
+			let next: string | undefined;
+			if (masterDown) {
+				next = `mule: SSH master for ${host} is down — open it, then send a message to continue`;
+			} else if (watchingJobs.size === 1) {
+				const [jobId] = watchingJobs.values();
+				next = `mule: watching reattached job ${jobId} on ${host} — result will arrive when done`;
+			} else if (watchingJobs.size > 1) {
+				next = `mule: watching ${watchingJobs.size} reattached jobs on ${host} (${[...watchingJobs.values()].join(", ")}) — results will arrive when done`;
+			}
+			if (next === renderedBanner) return;
+			renderedBanner = next;
+			try {
+				(context.ui as { setWidget?: (key: string, lines: string[] | undefined) => void }).setWidget?.("mule-state", next ? [next] : undefined);
+			} catch {
+				// no UI or stale ctx after session replacement
+			}
+		};
 		// Memoizes state.json's updated_ms when `muzzle status --json` found 0
 		// live waiters (all waiters in state.json were dead/unpruned), so we do
 		// not loop `mule exec` every poll until state.json actually changes.
@@ -223,6 +244,7 @@ export default function (pi: ExtensionAPI) {
 				if (error instanceof MasterRequired) {
 					masterDown = true;
 					ctx.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
+					syncBanner(ctx);
 				}
 				return null;
 			}
@@ -237,6 +259,7 @@ export default function (pi: ExtensionAPI) {
 			const first = !handedBack;
 			handedBack = masterDown = true;
 			context.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
+			syncBanner(context);
 			if (first) {
 				context.ui.notify(`mule needs its SSH master for ${host}. Open it, then send a message to continue.\n${error.message}`, "error");
 				// Stop the turn: a model that retries a handback only spins.
@@ -244,20 +267,29 @@ export default function (pi: ExtensionAPI) {
 			}
 			return new Error(`HANDBACK: mule's SSH master for ${host} is not open. Stop and ask the user to open it; do not retry workspace tools until they say it is back. The next tool call after that reconnects.\n${error.message}`, { cause: error });
 		};
+		// Incremented whenever a tool enters the remote path via ready(), so
+		// local loop-resource calls (e.g. .pi/ reads) never falsely clear masterDown.
+		let remoteSeq = 0;
+		const markConnected = (context: { ui: typeof ctx.ui }) => {
+			if (masterDown && prompt) {
+				masterDown = false;
+				context.ui.setStatus("mule", connectedStatus(prompt.root));
+				syncBanner(context);
+			}
+			resumeReattach();
+		};
 		// Every workspace tool goes through this, so a handback is handled the
 		// same everywhere and never reaches the model as an ordinary failure.
 		const guarded = <A extends unknown[], R>(run: (...args: A) => Promise<R>, contextOf: (args: A) => Parameters<typeof handBack>[1] | undefined) =>
 			async (...args: A) => {
+				const before = remoteSeq;
 				try {
 					const result = await run(...args);
-					if (masterDown && prompt) {
-						masterDown = false;
-						(contextOf(args) ?? ctx).ui.setStatus("mule", `mule ${host}:${prompt.root}`);
-					}
-					resumeReattach();
+					if (remoteSeq !== before) markConnected(contextOf(args) ?? ctx);
 					return result;
 				} catch (error) {
 					if (error instanceof MasterRequired) throw handBack(error, contextOf(args) ?? ctx);
+					if (remoteSeq !== before) markConnected(contextOf(args) ?? ctx);
 					throw error;
 				}
 			};
@@ -322,6 +354,8 @@ export default function (pi: ExtensionAPI) {
 						}, { deliverAs: "steer" });
 						return;
 					}
+					watchingJobs.set(id, job);
+					syncBanner(ctx);
 					if (!announced.has(id)) {
 						announced.add(id);
 						ctx.ui.notify(`mule: reattached to job ${job} on ${host}, from ${what} before Pi restarted`, "info");
@@ -347,6 +381,7 @@ export default function (pi: ExtensionAPI) {
 						// there is no turn to stop. The job runs on; say so.
 						reattachStalled = masterDown = true;
 						ctx.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
+						syncBanner(ctx);
 						ctx.ui.notify(`mule lost its SSH master for ${host} while watching ${job ? `job ${job}` : `${id}'s job`}. The job keeps running; its result is reported after the master is open again and a workspace tool runs.\n${error.message}`, "error");
 						return;
 					}
@@ -354,40 +389,50 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(`mule: could not reattach ${id}'s job: ${String(error instanceof Error ? error.message : error)}`, "error");
 				} finally {
 					watched.delete(id);
+					if (watchingJobs.delete(id) && !watch.signal.aborted) syncBanner(ctx);
 				}
 			}));
 		};
 		let pending: ReturnType<typeof initialize> | undefined;
 		let retryAt = 0;
 		let backoff = STARTUP_BACKOFF_MS;
-		const ready = () => pending ??= (async () => {
-			const wait = retryAt - performance.now();
-			if (wait > 0) {
-				ctx.ui.setStatus("mule", `mule ${host}: retrying workspace startup`);
-				await delay(wait);
-			}
-			try {
-				const workspace = await initialize();
-				// Once per session, and not awaited: a job from before a restart
-				// may run for hours, and startup must not wait on it.
-				reattaching ??= reattach(workspace.ops);
-				prompt = { host, root: workspace.root, agents: workspace.agents };
-				startupError = undefined;
-				ctx.ui.setStatus("mule", `mule ${host}:${workspace.root}`);
-				return workspace;
-			} catch (error) {
-				// Share the attempt (including its backoff) among concurrent calls,
-				// but don't replay it until a new tool call actually needs it.
-				pending = undefined;
-				startupError = error;
-				retryAt = performance.now() + backoff;
-				backoff = Math.min(backoff * 2, MAX_STARTUP_BACKOFF_MS);
-				const reason = error instanceof MasterRequired ? "SSH master unavailable" : "workspace unavailable";
-				ctx.ui.setStatus("mule", `mule ${host}: ${reason} (retry on next workspace call)`);
-				ctx.ui.notify(String(error), "error");
-				throw error;
-			}
-		})();
+		const ready = async () => {
+			const workspace = await (pending ??= (async () => {
+				const wait = retryAt - performance.now();
+				if (wait > 0) {
+					ctx.ui.setStatus("mule", `mule ${host}: retrying workspace startup`);
+					await delay(wait);
+				}
+				try {
+					const ws = await initialize();
+					// Once per session, and not awaited: a job from before a restart
+					// may run for hours, and startup must not wait on it.
+					reattaching ??= reattach(ws.ops);
+					prompt = { host, root: ws.root, agents: ws.agents };
+					startupError = undefined;
+					masterDown = false;
+					ctx.ui.setStatus("mule", connectedStatus(ws.root));
+					syncBanner(ctx);
+					return ws;
+				} catch (error) {
+					// Share the attempt (including its backoff) among concurrent calls,
+					// but don't replay it until a new tool call actually needs it.
+					pending = undefined;
+					startupError = error;
+					retryAt = performance.now() + backoff;
+					backoff = Math.min(backoff * 2, MAX_STARTUP_BACKOFF_MS);
+					const isMaster = error instanceof MasterRequired;
+					masterDown = isMaster;
+					const reason = isMaster ? "SSH master unavailable" : "workspace unavailable";
+					ctx.ui.setStatus("mule", `mule ${host}: ${reason} (retry on next workspace call)`);
+					syncBanner(ctx);
+					ctx.ui.notify(String(error), "error");
+					throw error;
+				}
+			})());
+			remoteSeq++;
+			return workspace;
+		};
 
 		// Install the overrides even if startup fails; a dropped or missing
 		// master must never make a workspace operation hit the local checkout.
@@ -555,6 +600,11 @@ export default function (pi: ExtensionAPI) {
 			delete g[REMOTE_BASH];
 			if (remoteMuzzleStatus && g[REMOTE_MUZZLE_STATUS] === remoteMuzzleStatus) delete g[REMOTE_MUZZLE_STATUS];
 			remoteMuzzleStatus = undefined;
+			try {
+				(ctx.ui as { setWidget?: (key: string, lines: string[] | undefined) => void }).setWidget?.("mule-state", undefined);
+			} catch {
+				// no UI
+			}
 		}
 	});
 	pi.on("user_bash", (_event, ctx) => {

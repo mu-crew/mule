@@ -20,6 +20,7 @@ function register(flag?: string, settings: Record<string, unknown> = {}, flags: 
 	const tools = new Map<string, ToolDefinition>();
 	const handlers = new Map<string, Function>();
 	const statuses: string[] = [];
+	const widgets: (string[] | undefined)[] = [];
 	const notices: string[] = [];
 	const localMu: unknown[] = [];
 	const messages: { content: string; details?: Record<string, unknown> }[] = [];
@@ -28,7 +29,11 @@ function register(flag?: string, settings: Record<string, unknown> = {}, flags: 
 	const aborts: number[] = [];
 	let idle = true;
 	const ctx = {
-		cwd, ui: { setStatus: (_name: string, status: string) => statuses.push(status), notify: (message: string) => notices.push(message) },
+		cwd, ui: {
+			setStatus: (_name: string, status: string) => statuses.push(status),
+			setWidget: (_name: string, lines: string[] | undefined) => widgets.push(lines),
+			notify: (message: string) => notices.push(message),
+		},
 		sessionManager: { getSessionId: () => "fixture-session", getBranch: () => branch },
 		isIdle: () => idle, abort: () => aborts.push(Date.now()),
 	} as unknown as ExtensionContext;
@@ -45,7 +50,7 @@ function register(flag?: string, settings: Record<string, unknown> = {}, flags: 
 		},
 	} as unknown as ExtensionAPI);
 	return {
-		tools, active: () => active, statuses, notices, localMu, aborts, messages,
+		tools, active: () => active, statuses, widgets, notices, localMu, aborts, messages,
 		/** A turn is running: a handback may stop it. */
 		busy(value = true) { idle = !value; },
 		turnEnd: () => handlers.get("turn_end")!({}, ctx),
@@ -423,9 +428,11 @@ const checks = {
 			const reopened = register(`fixture:${root}`, {}, {}, branch);
 			await reopened.start();
 			await waitFor("the reattach notice", () => reopened.messages.some((m) => m.details?.job === job));
+			assert.match(reopened.widgets.at(-1)?.[0] ?? "", new RegExp(`watching reattached job ${job} on fixture`));
 			assert.match(reopened.messages.find((m) => m.details?.job === job)!.content, new RegExp(`toolu_lost[\\s\\S]*job ${job} kept running[\\s\\S]*Do not run it again`));
 			writeFileSync(gate, "");
 			await waitFor("the reattached result", () => reopened.messages.some((m) => m.details?.exitCode === 4));
+			await waitFor("reattach widget cleared", () => reopened.widgets.at(-1) === undefined);
 			const result = reopened.messages.find((m) => m.details?.exitCode === 4)!;
 			assert.match(result.content, /exited with code 4[\s\S]*lost answer/);
 			assert.deepEqual(result.details, { toolCallId: "toolu_lost", job, exitCode: 4 });
@@ -660,6 +667,13 @@ const checks = {
 		assert.equal(s.aborts.length, 1);
 		assert.match(s.notices.at(-1)!, /SSH master for fixture[\s\S]*ssh -MNf fixture/);
 		assert.match(s.statuses.at(-1)!, /SSH master down/);
+		assert.match(s.widgets.at(-1)?.[0] ?? "", /SSH master for fixture is down/);
+		// A local loop-resource read must not falsely clear the master-down banner.
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi/local-note.txt"), "local note\n");
+		assert.match(await s.run("read", { path: ".pi/local-note.txt" }), /local note/);
+		assert.match(s.statuses.at(-1)!, /SSH master down/);
+		assert.match(s.widgets.at(-1)?.[0] ?? "", /SSH master for fixture is down/);
 		const notices = s.notices.length;
 		await assert.rejects(s.run("ls", { path: "src" }), /HANDBACK/);
 		await assert.rejects(s.run("grep", { pattern: "x" }), /HANDBACK/);
@@ -671,11 +685,13 @@ const checks = {
 		rmSync(down);
 		assert.match(await s.run("bash", { command: "echo back" }), /back/);
 		assert.equal(s.statuses.at(-1), `mule fixture:${root}`);
+		assert.equal(s.widgets.at(-1), undefined);
 		await s.stop();
 	},
 	async readonly() {
 		for (const s of [register(`fixture:${root}`, {}, { "mule-role": "read-only" }), register(`fixture:${root}`, { muleRole: "read-only" }), register(`fixture:${root}`, {}, { "mule-role": "reviewer" })]) {
 			await s.start();
+			assert.equal(s.statuses.at(-1), `mule fixture:${root} [read-only]`);
 			assert.deepEqual(s.active(), ["read", "bash", "grep", "find", "ls", "loop_mu"]);
 			assert.match((await s.prompt()).sections.mule, /Role: read-only/);
 			const before = calls();
