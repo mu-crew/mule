@@ -30,6 +30,10 @@ const REATTACH_TAIL_BYTES = 50 * 1024;
 // skips its local rewrite then: it would name a binary and a report path
 // that exist only on this machine, and bashJob wraps with the host's muzzle.
 const REMOTE_BASH = Symbol.for("@mu-crew/remote-bash");
+// Optional lazy status provider read by muzzle's pi extension when REMOTE_BASH
+// is set. Does nothing unless called, so mule has zero background cost when
+// muzzle's extension is not loaded.
+const REMOTE_MUZZLE_STATUS = Symbol.for("@mu-crew/remote-muzzle-status");
 
 type Entry = {
 	type: string; message?: { role?: string; content?: unknown; toolCallId?: string };
@@ -123,6 +127,7 @@ export default function (pi: ExtensionAPI) {
 	let startupError: unknown;
 	let loop: ReturnType<typeof loopResources> | undefined;
 	let serve: MuleServeBackend | undefined;
+	let remoteMuzzleStatus: (() => Promise<{ held: number; budget: number; waiting: number; slowWaiters: number } | null>) | undefined;
 	// Stops watching reattached jobs (never kills them) when the session goes.
 	let watching: AbortController | undefined;
 	// The in-flight session_start, so a first turn that raced it can wait.
@@ -179,7 +184,51 @@ export default function (pi: ExtensionAPI) {
 		if (readOnly && askedRole !== "read-only") ctx.ui.notify(`Unknown mule role ${String(askedRole)}: running read-only`, "error");
 		const prefix = process.env.MULE_PI_JOB_PREFIX ?? "";
 		let muzzle: string | undefined;
+		let muzzleState: string | undefined;
 		let masterDown = false;
+		// Memoizes state.json's updated_ms when `muzzle status --json` found 0
+		// live waiters (all waiters in state.json were dead/unpruned), so we do
+		// not loop `mule exec` every poll until state.json actually changes.
+		let deadWaiterStateMs: number | undefined;
+		const statusProvider = async () => {
+			if (!enabled || masterDown || !prompt || !serve || !muzzle || !muzzleState) return null;
+			const ops = serve;
+			const bin = muzzle;
+			const statePath = muzzleState;
+			try {
+				const raw = await ops.read(statePath);
+				if (!raw) {
+					deadWaiterStateMs = undefined;
+					return null;
+				}
+				const state = JSON.parse(raw.toString("utf8"));
+				if (!Array.isArray(state?.waiters) || state.waiters.length === 0) {
+					deadWaiterStateMs = undefined;
+					return null;
+				}
+				const updatedMs = typeof state.updated_ms === "number" ? state.updated_ms : undefined;
+				if (updatedMs !== undefined && updatedMs === deadWaiterStateMs) return null;
+				const out = await ops.muzzleStatus(bin);
+				const status = JSON.parse(out);
+				if (!status || typeof status !== "object") return null;
+				const waiting = Array.isArray(status.waiting) ? status.waiting.length : 0;
+				deadWaiterStateMs = waiting === 0 ? updatedMs : undefined;
+				return {
+					held: typeof status.held === "number" ? status.held : 0,
+					budget: typeof status.budget === "number" ? status.budget : 0,
+					waiting,
+					slowWaiters: typeof status.slow_waiters === "number" ? status.slow_waiters : 0,
+				};
+			} catch (error) {
+				if (error instanceof MasterRequired) {
+					masterDown = true;
+					ctx.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
+				}
+				return null;
+			}
+		};
+		remoteMuzzleStatus = statusProvider;
+		(globalThis as Record<symbol, unknown>)[REMOTE_MUZZLE_STATUS] = statusProvider;
 		// Set when a tool met mule's exit 3 in this turn: the turn is stopped,
 		// and the jobs its abort reaches are left running rather than killed
 		// through a master that is not there. A new prompt clears it.
@@ -221,8 +270,9 @@ export default function (pi: ExtensionAPI) {
 			}
 			serve?.close();
 			const ops = serve = new MuleServeBackend({ host, bin: muleBinary(extensionDir, process.env.MULE_PI_BIN) });
-			const { root, muzzle: found } = await ops.probe(requestedRoot, process.env.MULE_PI_MUZZLE);
+			const { root, muzzle: found, muzzleState: foundState } = await ops.probe(requestedRoot, process.env.MULE_PI_MUZZLE);
 			muzzle = found;
+			muzzleState = foundState;
 			const router = workspaceRouter(cwd, root, resources, ops);
 			const agents = await ops.read(join(root, "AGENTS.md"));
 			if (agents && agents.length >= AGENTS_BYTES) throw new Error("Remote AGENTS.md must be under 64 KiB");
@@ -500,7 +550,12 @@ export default function (pi: ExtensionAPI) {
 		serve?.close();
 		serve = undefined;
 		void flushReadyJobs(ops, { detached: true });
-		if (enabled) delete (globalThis as Record<symbol, unknown>)[REMOTE_BASH];
+		if (enabled) {
+			const g = globalThis as Record<symbol, unknown>;
+			delete g[REMOTE_BASH];
+			if (remoteMuzzleStatus && g[REMOTE_MUZZLE_STATUS] === remoteMuzzleStatus) delete g[REMOTE_MUZZLE_STATUS];
+			remoteMuzzleStatus = undefined;
+		}
 	});
 	pi.on("user_bash", (_event, ctx) => {
 		if (!enabled) return;

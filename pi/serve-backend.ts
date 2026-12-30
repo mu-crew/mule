@@ -44,6 +44,7 @@ export class MuleServeBackend implements WorkspaceOps {
 	}
 
 	probe(cwd?: string, muzzle?: string) { return this.jobs.probe(cwd, muzzle); }
+	muzzleStatus(muzzle: string) { return this.jobs.muzzleStatus(muzzle); }
 
 	// The child is per caller and lives only as long as it is needed: a
 	// dropped master ends it (exit 3) and the next op starts a fresh one.

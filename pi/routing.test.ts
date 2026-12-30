@@ -307,3 +307,42 @@ test("removeDone detached swallows async spawn errors without crashing", async (
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("probe returns root, muzzle and muzzleState; muzzleStatus runs status --json", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "mule-probe-test-")));
+	try {
+		const fakeMuzzle = join(dir, "fake-muzzle");
+		writeFileSync(fakeMuzzle, `#!/bin/sh\n[ "$1" = "status" ] && [ "$2" = "--json" ] && echo '{"held":4,"budget":16,"waiting":[{"pid":1}],"slow_waiters":0}'\n`);
+		chmodSync(fakeMuzzle, 0o700);
+		// Minimal fake `mule exec` that executes the script after `--` locally.
+		const fakeMule = join(dir, "mule");
+		writeFileSync(fakeMule, `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+exec sh -c "$1"
+`);
+		chmodSync(fakeMule, 0o700);
+		const backend = new MuleExecBackend({ bin: fakeMule, host: "h" });
+		const prevXdg = process.env.XDG_STATE_HOME;
+		try {
+			process.env.XDG_STATE_HOME = join(dir, "xdg-state");
+			const probed = await backend.probe(dir, fakeMuzzle);
+			assert.equal(probed.muzzle, fakeMuzzle);
+			assert.equal(probed.muzzleState, join(dir, "xdg-state", "muzzle", "state.json"));
+
+			const off = await backend.probe(dir, "off");
+			assert.equal(off.muzzle, undefined);
+			assert.equal(off.muzzleState, join(dir, "xdg-state", "muzzle", "state.json"));
+
+			const raw = await backend.muzzleStatus(fakeMuzzle);
+			assert.deepEqual(JSON.parse(raw), { held: 4, budget: 16, waiting: [{ pid: 1 }], slow_waiters: 0 });
+		} finally {
+			if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+			else process.env.XDG_STATE_HOME = prevXdg;
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

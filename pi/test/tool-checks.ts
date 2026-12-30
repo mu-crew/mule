@@ -775,19 +775,70 @@ esac
 		// muzzle's pi extension stands aside while this marker is set: the
 		// remote host's muzzle wraps instead (muzzle's README, "remote bash").
 		const marker = Symbol.for("@mu-crew/remote-bash");
+		const statusMarker = Symbol.for("@mu-crew/remote-muzzle-status");
 		const g = globalThis as Record<symbol, unknown>;
 		const off = register();
 		await off.start();
 		assert.equal(g[marker], undefined, "no --mule, no marker: muzzle wraps locally");
+		assert.equal(g[statusMarker], undefined, "no --mule, no remote status provider");
 		await off.stop();
 		// Set even when startup fails: bash still never runs locally.
 		writeFileSync(join(dir, "down"), "3");
 		const s = enabled();
 		await s.start();
 		assert.equal(g[marker], "mule");
+		assert.equal(typeof g[statusMarker], "function");
+		assert.equal(await (g[statusMarker] as () => Promise<unknown>)(), null, "unavailable workspace reports no queue");
 		await s.stop();
 		assert.equal(g[marker], undefined, "released with the session");
+		assert.equal(g[statusMarker], undefined, "status provider released with the session");
 		rmSync(join(dir, "down"));
+
+		// Connected workspace: provider reads remote state.json and converts
+		// `muzzle status --json`, memoizing dead-waiter snapshots by updated_ms.
+		const fakeMuzzle = join(dir, "status-muzzle");
+		const statusHits = join(dir, "status-hits");
+		const statusReply = join(dir, "status-reply.json");
+		writeFileSync(fakeMuzzle, `#!/bin/sh
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  echo hit >> ${JSON.stringify(statusHits)}
+  cat ${JSON.stringify(statusReply)}
+  exit 0
+fi
+exit 1
+`);
+		chmodSync(fakeMuzzle, 0o700);
+		const xdg = join(dir, "xdg-state");
+		mkdirSync(join(xdg, "muzzle"), { recursive: true });
+		const stateFile = join(xdg, "muzzle", "state.json");
+		const prevXdg = process.env.XDG_STATE_HOME;
+		process.env.XDG_STATE_HOME = xdg;
+		process.env.MULE_PI_MUZZLE = fakeMuzzle;
+		try {
+			const live = enabled();
+			await live.start();
+			const provider = g[statusMarker] as () => Promise<unknown>;
+			assert.equal(typeof provider, "function");
+			// Missing state.json -> null without calling muzzle status.
+			assert.equal(await provider(), null);
+			assert.ok(!existsSync(statusHits));
+			// Non-empty queue -> converted snapshot.
+			writeFileSync(stateFile, JSON.stringify({ v: 1, waiters: [{ ticket: 1 }], updated_ms: 100 }));
+			writeFileSync(statusReply, JSON.stringify({ held: 12, budget: 16, waiting: [{ pid: 1 }, { pid: 2 }], slow_waiters: 1 }));
+			assert.deepEqual(await provider(), { held: 12, budget: 16, waiting: 2, slowWaiters: 1 });
+			// Dead waiter only (status reports waiting: []) -> memoized by updated_ms.
+			writeFileSync(stateFile, JSON.stringify({ v: 1, waiters: [{ ticket: 2 }], updated_ms: 200 }));
+			writeFileSync(statusReply, JSON.stringify({ held: 0, budget: 16, waiting: [], slow_waiters: 0 }));
+			assert.deepEqual(await provider(), { held: 0, budget: 16, waiting: 0, slowWaiters: 0 });
+			const hitsBefore = readFileSync(statusHits, "utf8").trim().split("\n").length;
+			assert.equal(await provider(), null, "same dead-waiter updated_ms skips repeat muzzle exec");
+			assert.equal(readFileSync(statusHits, "utf8").trim().split("\n").length, hitsBefore);
+			await live.stop();
+		} finally {
+			if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+			else process.env.XDG_STATE_HOME = prevXdg;
+			delete process.env.MULE_PI_MUZZLE;
+		}
 	},
 	async caps() {
 		const s = enabled();

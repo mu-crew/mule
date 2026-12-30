@@ -98,19 +98,32 @@ export class MuleExecBackend implements WorkspaceOps {
 	async command(script: string) { await this.#fixed(script); }
 
 	/**
-	 * The workspace root and, in the same round trip, the host's muzzle: an
-	 * absolute path the jobs will run, or undefined. `muzzle` is "off", an
-	 * absolute path to check, or undefined to look it up on the jobs' PATH.
+	 * The workspace root and, in the same round trip, the host's muzzle and
+	 * its default state.json path: absolute paths on the host, or undefined.
+	 * `muzzle` is "off", an absolute path to check, or undefined to look it up
+	 * on the jobs' PATH.
 	 */
 	async probe(cwd?: string, muzzle?: string) {
 		if (muzzle !== undefined && muzzle !== "off" && !muzzle.startsWith("/")) throw new Error("MULE_PI_MUZZLE must be off or an absolute path");
-		const find = muzzle === "off" ? "" : muzzle === undefined
-			? `\nm=$(command -v muzzle 2>/dev/null) && [ -x "$m" ] && printf '%s\\n' "$m"; :`
-			: `\n[ -x ${quote(muzzle)} ] && printf '%s\\n' ${quote(muzzle)}; :`;
-		const [root, found] = (await this.#fixed(`pwd -P${find}`, cwd ?? null)).toString().replace(/\n$/, "").split("\n");
+		const find = muzzle === "off"
+			? "\nprintf '\\n'"
+			: muzzle === undefined
+				? `\nm=$(command -v muzzle 2>/dev/null) && [ -x "$m" ] && printf '%s\\n' "$m" || printf '\\n'`
+				: `\n[ -x ${quote(muzzle)} ] && printf '%s\\n' ${quote(muzzle)} || printf '\\n'`;
+		const state = `\ncase "\${XDG_STATE_HOME:-}" in /*) s="$XDG_STATE_HOME" ;; *) s="$HOME/.local/state" ;; esac\nprintf '%s/muzzle/state.json\\n' "$s"`;
+		const [root, found, statePath] = (await this.#fixed(`pwd -P${find}${state}`, cwd ?? null)).toString().replace(/\n$/, "").split("\n");
 		const valid = (path?: string) => path !== undefined && path.startsWith("/") && !/[\x00-\x1f\x7f]/.test(path);
 		if (!valid(root)) throw new Error("Invalid remote workspace root");
-		return { root, muzzle: valid(found) ? found : undefined };
+		return {
+			root,
+			muzzle: valid(found) ? found : undefined,
+			muzzleState: valid(statePath) ? statePath : undefined,
+		};
+	}
+
+	/** Read-only `muzzle status --json` on the workspace host. */
+	async muzzleStatus(muzzle: string) {
+		return (await this.#fixed(`${quote(muzzle)} status --json`)).toString("utf8");
 	}
 
 	#submit(script: string, bytes: number, signal?: AbortSignal): Promise<Reply> {
