@@ -828,8 +828,10 @@ exit 1
 		mkdirSync(join(xdg, "muzzle"), { recursive: true });
 		const stateFile = join(xdg, "muzzle", "state.json");
 		const prevXdg = process.env.XDG_STATE_HOME;
+		const prevIdle = process.env.MULE_PI_IDLE_STATUS_MS;
 		process.env.XDG_STATE_HOME = xdg;
 		process.env.MULE_PI_MUZZLE = fakeMuzzle;
+		process.env.MULE_PI_IDLE_STATUS_MS = "0";
 		try {
 			const live = enabled();
 			await live.start();
@@ -850,9 +852,26 @@ exit 1
 			assert.equal(await provider(), null, "same dead-waiter updated_ms skips repeat muzzle exec");
 			assert.equal(readFileSync(statusHits, "utf8").trim().split("\n").length, hitsBefore);
 			await live.stop();
+
+			// Idle throttle: with no active remote bash calls, repeat polls within
+			// the idle window reuse the last snapshot without hitting the host again.
+			process.env.MULE_PI_IDLE_STATUS_MS = "60000";
+			const throttled = enabled();
+			await throttled.start();
+			const tProvider = g[statusMarker] as () => Promise<unknown>;
+			writeFileSync(stateFile, JSON.stringify({ v: 1, waiters: [{ ticket: 3 }], updated_ms: 300 }));
+			writeFileSync(statusReply, JSON.stringify({ held: 8, budget: 16, waiting: [{ pid: 3 }], slow_waiters: 0 }));
+			assert.deepEqual(await tProvider(), { held: 8, budget: 16, waiting: 1, slowWaiters: 0 });
+			const hitsAfterFirst = readFileSync(statusHits, "utf8").trim().split("\n").length;
+			writeFileSync(stateFile, JSON.stringify({ v: 1, waiters: [{ ticket: 4 }], updated_ms: 400 }));
+			assert.deepEqual(await tProvider(), { held: 8, budget: 16, waiting: 1, slowWaiters: 0 }, "idle poll within window reuses cached snapshot");
+			assert.equal(readFileSync(statusHits, "utf8").trim().split("\n").length, hitsAfterFirst, "no extra remote muzzle status call while idle");
+			await throttled.stop();
 		} finally {
 			if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
 			else process.env.XDG_STATE_HOME = prevXdg;
+			if (prevIdle === undefined) delete process.env.MULE_PI_IDLE_STATUS_MS;
+			else process.env.MULE_PI_IDLE_STATUS_MS = prevIdle;
 			delete process.env.MULE_PI_MUZZLE;
 		}
 	},

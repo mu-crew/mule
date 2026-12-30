@@ -211,8 +211,20 @@ export default function (pi: ExtensionAPI) {
 		// live waiters (all waiters in state.json were dead/unpruned), so we do
 		// not loop `mule exec` every poll until state.json actually changes.
 		let deadWaiterStateMs: number | undefined;
+		// Throttle remote state.json reads when this session has no active
+		// remote bash call so idle `pi --mule` tabs do not hammer the host's
+		// mule lock every 2 s. Active bash calls poll at full speed.
+		const idlePollMs = Number(process.env.MULE_PI_IDLE_STATUS_MS ?? 30_000);
+		let activeBashCalls = 0;
+		let lastIdlePollMs = -Infinity;
+		let lastStatus: { held: number; budget: number; waiting: number; slowWaiters: number } | null = null;
 		const statusProvider = async () => {
 			if (!enabled || masterDown || !prompt || !serve || !muzzle || !muzzleState) return null;
+			if (activeBashCalls === 0) {
+				const now = Date.now();
+				if (now - lastIdlePollMs < idlePollMs) return lastStatus;
+				lastIdlePollMs = now;
+			}
 			const ops = serve;
 			const bin = muzzle;
 			const statePath = muzzleState;
@@ -220,21 +232,21 @@ export default function (pi: ExtensionAPI) {
 				const raw = await ops.read(statePath);
 				if (!raw) {
 					deadWaiterStateMs = undefined;
-					return null;
+					return lastStatus = null;
 				}
 				const state = JSON.parse(raw.toString("utf8"));
 				if (!Array.isArray(state?.waiters) || state.waiters.length === 0) {
 					deadWaiterStateMs = undefined;
-					return null;
+					return lastStatus = null;
 				}
 				const updatedMs = typeof state.updated_ms === "number" ? state.updated_ms : undefined;
-				if (updatedMs !== undefined && updatedMs === deadWaiterStateMs) return null;
+				if (updatedMs !== undefined && updatedMs === deadWaiterStateMs) return lastStatus = null;
 				const out = await ops.muzzleStatus(bin);
 				const status = JSON.parse(out);
-				if (!status || typeof status !== "object") return null;
+				if (!status || typeof status !== "object") return lastStatus = null;
 				const waiting = Array.isArray(status.waiting) ? status.waiting.length : 0;
 				deadWaiterStateMs = waiting === 0 ? updatedMs : undefined;
-				return {
+				return lastStatus = {
 					held: typeof status.held === "number" ? status.held : 0,
 					budget: typeof status.budget === "number" ? status.budget : 0,
 					waiting,
@@ -246,7 +258,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
 					syncBanner(ctx);
 				}
-				return null;
+				return lastStatus = null;
 			}
 		};
 		remoteMuzzleStatus = statusProvider;
@@ -503,17 +515,24 @@ export default function (pi: ExtensionAPI) {
 			if (refusal) throw new Error(`Read-only role: refused a bash command that may modify the workspace (${refusal}). Use read, grep, find, ls, or plain readers such as cat, rg, git diff and git log.`);
 			const { ops, root } = await ready();
 			const job = bashJob(command, { muzzle, timeout });
-			return runJob(ops, { command: job.command, cwd: root, key, timeout: job.timeout }, { signal, onData, handedBack: isHandedBack, onFinished: (finished) => {
-				if (agent && toolCallId) {
-					// Even when Esc killed it: gated on Pi persisting the call's answer.
-					pendingBranchJobs.set(toolCallId, finished);
-				} else {
-					// `!`: no call to recover, and flushes only readyToRemove, so it
-					// can never take an unpersisted agent bash job with it.
-					readyToRemove.add(finished);
-					void flushReadyJobs(ops);
-				}
-			} });
+			activeBashCalls += 1;
+			lastIdlePollMs = -Infinity;
+			try {
+				return await runJob(ops, { command: job.command, cwd: root, key, timeout: job.timeout }, { signal, onData, handedBack: isHandedBack, onFinished: (finished) => {
+					if (agent && toolCallId) {
+						// Even when Esc killed it: gated on Pi persisting the call's answer.
+						pendingBranchJobs.set(toolCallId, finished);
+					} else {
+						// `!`: no call to recover, and flushes only readyToRemove, so it
+						// can never take an unpersisted agent bash job with it.
+						readyToRemove.add(finished);
+						void flushReadyJobs(ops);
+					}
+				} });
+			} finally {
+				activeBashCalls = Math.max(0, activeBashCalls - 1);
+				lastIdlePollMs = -Infinity;
+			}
 		} });
 		userBash = (context) => {
 			const operations = bash!(checkedKey(prefix, `pi-user-${randomUUID()}`), false);
