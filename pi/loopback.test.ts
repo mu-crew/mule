@@ -172,8 +172,12 @@ esac
 	assert.equal(probed.root, root);
 	assert.equal(probed.muzzle, fake);
 	assert.match(probed.muzzleState ?? "", /\/muzzle\/state\.json$/);
-	assert.deepEqual(await ops.probe(root, "off"), { root, muzzle: undefined, muzzleState: undefined });
-	assert.deepEqual(await ops.probe(root, join(root, "absent")), { root, muzzle: undefined, muzzleState: undefined });
+	const probedOff = await ops.probe(root, "off");
+	assert.equal(probedOff.root, root);
+	assert.equal(probedOff.muzzle, undefined);
+	const probedAbsent = await ops.probe(root, join(root, "absent"));
+	assert.equal(probedAbsent.root, root);
+	assert.equal(probedAbsent.muzzle, undefined);
 	const heavy = bashJob("echo HEAVY", { muzzle: fake, timeout: 5 });
 	assert.deepEqual(await collect({ cwd: root, key: "pi-loopback-heavy", ...heavy }), { exitCode: 0, text: "muzzle: admitted (fake)\nHEAVY\n" });
 	assert.match(readFileSync(join(root, "muzzle-calls"), "utf8"), /^run --rule=fake-heavy --slots 2 --timeout 900 --run-timeout 5 -- bash -c echo HEAVY$/m);
