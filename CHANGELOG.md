@@ -1,34 +1,48 @@
 # Changelog
 
-## Unreleased
+## [0.8.4] — 2026-12-30
 
 ### Added
 
+- `pi --mule`: expose a lazy remote `muzzle` queue status provider (`@mu-crew/remote-muzzle-status`,
+  throttled to 30 s while idle and full speed during active remote `bash` calls) and show live
+  SSH master-down, reattached-job, and `[read-only]` banners.
 - `mule serve`: `read` takes an optional `offset` and `max_bytes` (at most
   1 MiB) and answers a range read with `eof`. A small `max_bytes` reserves only
   that much of the batch budget, so more small reads share a round trip. A
-  `read` with neither field is unchanged.
+  `read` with neither field is unchanged (#22).
+- Batched exact-key lookup (`--batch`) and `job-batch` status/log reads for fast burst reattach
+  recovery in `pi --mule` (32× fewer SSH channels, 8.5× faster recovery), with automatic per-job
+  fallback on batch errors or older `mule` binaries (#27).
 
 ### Changed
 
 - `pi --mule` reads a file past 1 MiB in 1 MiB `serve` ranges (2 round trips
   for 1 MiB and a byte, 4 for 4 MiB) instead of 64 KiB `exec` pages (17 and 65
-  jobs). With an older `mule` it still pages over `exec`.
-- `ls` and `host list` ask all configured hosts in parallel. Output order and
-  exit codes are unchanged.
+  jobs). With an older `mule` it still pages over `exec` (#22).
+- `mule ls`, `mule run` keyed-job pruning, and `mule rm --done` filter and batch on the remote host
+  with block base64 encoding (up to 30× faster `ls`, 9.3× faster `run` with 2,000 keyed jobs,
+  3.2× faster `rm --done`), and printed SSH master commands include `ServerAliveInterval=5` /
+  `ServerAliveCountMax=3` keepalives (#23).
+- `pi --mule` capped `grep` stops `rg` as soon as the match limit and trailing context are emitted
+  (18× faster on dense 20k-file trees) (#24).
+- `pi --mule` writes into missing nested parent directories via a single guarded `mkdir` followed
+  by a normal `serve` write instead of 40 KiB `exec` chunks (16–20× faster) (#25).
+- `ls` and `host list` ask all configured hosts in parallel (serializing hosts sharing a
+  canonicalized control socket). Output order and exit codes are unchanged (#26).
 - Callers queued on a host's lock poll less often the further back they are,
   which cuts the CPU a deep queue uses. The next caller in line still polls
-  every 5ms.
+  every 5ms (#26).
 
 ### Fixed
 
 - `mule serve` on macOS runs `/usr/bin/stat`. With GNU coreutils first on
   `PATH`, `stat` failed for every path and a `write` that replaced a file was
-  refused, so every `pi --mule` write and edit fell back to `exec`.
+  refused, so every `pi --mule` write and edit fell back to `exec` (#22).
 - `pi --mule` no longer takes a `stat` or `head` that could not run for a
-  missing file.
+  missing file (#22).
 - `max_log_bytes` now bounds the disk a job's output uses, not only its log.
-  Output past the cap was written to a hidden file until the job ended.
+  Output past the cap was written to a hidden file until the job ended (#26).
 
 ## [0.8.3] — 2026-12-28
 
