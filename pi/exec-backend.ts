@@ -17,7 +17,7 @@ export const REMOVE_CHUNK = 12;
 
 // Requests waiting in this batch share only a round trip. A later call
 // gets a new remote read, even if it asks for exactly the same value.
-function batchJobs<T>(limit: number, submit: (values: string[]) => Promise<(() => T)[]>, signal: AbortSignal) {
+function batchJobs<T>(limit: number, single: (value: string) => Promise<T>, submit: (values: string[]) => Promise<(() => T)[]>, signal: AbortSignal) {
 	type Member = { value: string; resolve(result: T): void; reject(error: unknown): void };
 	let pending: Member[] = [];
 	return (value: string) => new Promise<T>((resolve, reject) => {
@@ -33,12 +33,28 @@ function batchJobs<T>(limit: number, submit: (values: string[]) => Promise<(() =
 			}
 			for (let i = 0; i < requests.length; i += limit) {
 				const chunk = requests.slice(i, i + limit);
+				const runSingles = () => {
+					for (const member of chunk) void single(member.value).then(member.resolve, member.reject);
+				};
+				if (chunk.length === 1) {
+					runSingles();
+					continue;
+				}
 				void submit(chunk.map(({ value }) => value)).then((replies) => {
 					chunk.forEach((member, j) => {
 						try { member.resolve(replies[j]()); }
 						catch (error) { member.reject(error); }
 					});
-				}, (error) => chunk.forEach((member) => member.reject(error)));
+				}, (error) => {
+					if (error instanceof MasterRequired || signal.aborted) {
+						const reason = error instanceof MasterRequired ? error : signal.reason;
+						for (const member of chunk) member.reject(reason);
+						return;
+					}
+					// Older binaries and failed batch reads still have the single-read path.
+					// Settle each job on its own so a broken one cannot hide the rest.
+					runSingles();
+				});
 			}
 		}, 5); // Poll timers for jobs in the same burst may fire on neighboring ticks.
 	});
@@ -317,27 +333,15 @@ else printf missing; fi`, 9, signal);
 
 	reattachJobs(signal: AbortSignal): Pick<WorkspaceOps, "lookup" | "poll" | "output"> {
 		return {
-			lookup: batchJobs(64, async (keys) => {
-				if (keys.length === 1) {
-					const job = await this.lookup(keys[0]);
-					return [() => job];
-				}
+			lookup: batchJobs(64, (key) => this.lookup(key), async (keys) => {
 				const reply = await this.#jobBatch("lookup", ["--batch", ...keys], keys.length);
 				return reply.map((value) => () => lookupJobId(checkJobReply(value)));
 			}, signal),
-			poll: batchJobs(32, async (jobs) => {
-				if (jobs.length === 1) {
-					const status = await this.poll(jobs[0]);
-					return [() => status];
-				}
+			poll: batchJobs(32, (job) => this.poll(job), async (jobs) => {
 				const reply = await this.#jobBatch("job-batch", ["poll", ...jobs], jobs.length);
 				return reply.map((value, i) => () => parseJobState(jobs[i], value));
 			}, signal),
-			output: batchJobs(32, async (jobs) => {
-				if (jobs.length === 1) {
-					const output = await this.output(jobs[0]);
-					return [() => output];
-				}
+			output: batchJobs(32, (job) => this.output(job), async (jobs) => {
 				const reply = await this.#jobBatch("job-batch", ["tail", ...jobs], jobs.length, jobs.length * 180_000);
 				return reply.map((value) => () => {
 					const output = checkJobReply(value) as { data?: unknown; cappedAt?: unknown } | null;

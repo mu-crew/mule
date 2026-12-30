@@ -1086,15 +1086,11 @@ fn job_batch(
             crate::tail::mode_aware_script(host, None, crate::tail::Selection::LastBytes)
         }
     };
-    let outputs = match crate::jobs::read_batch(t, host, ids, &script) {
-        Ok(outputs) => outputs,
-        Err(error) if matches!(operation, JobRead::Poll) => {
-            let unknown = serde_json::json!(unknown_poll_reply(format!("{error:#}")));
-            println!("{}", serde_json::to_string(&vec![unknown; ids.len()])?);
-            return Ok(0);
-        }
-        Err(error) => return Err(error),
-    };
+    let outputs = crate::jobs::read_batch(t, host, ids, &script).or_else(|error| {
+        // A lost master needs handback even if the initial check passed.
+        crate::errors::require_master(t, host)?;
+        Err(error)
+    })?;
     let replies: Vec<_> = ids
         .iter()
         .zip(outputs)
