@@ -280,7 +280,7 @@ test("serve carries file ops in one child, a burst in shared round trips", { ski
 		assert.equal(readFileSync(join(root, "secret"), "utf8"), "new\n");
 		assert.equal(statSync(join(root, "secret")).mode & 0o777, 0o600);
 
-		// Edge writes: a kept mode, a followed symlink, a created parent.
+		// Edge writes: a kept mode and a followed symlink.
 		writeFileSync(join(root, "tool.sh"), "old\n");
 		chmodSync(join(root, "tool.sh"), 0o755);
 		writeFileSync(join(root, "target"), "target\n");
@@ -288,13 +288,25 @@ test("serve carries file ops in one child, a burst in shared round trips", { ski
 		await Promise.all([
 			ops.write(join(root, "tool.sh"), Buffer.from("new\n")),
 			ops.write(join(root, "link"), Buffer.from("linked\n")),
-			ops.write(join(root, "deep/er/file"), Buffer.from("deep\n")),
 		]);
 		assert.equal(statSync(join(root, "tool.sh")).mode & 0o777, 0o755);
 		assert.equal(readFileSync(join(root, "tool.sh"), "utf8"), "new\n");
 		assert.equal(readFileSync(join(root, "target"), "utf8"), "linked\n");
-		assert.equal(readFileSync(join(root, "deep/er/file"), "utf8"), "deep\n");
 		await assert.rejects(ops.write(root, Buffer.from("x")), /directory/);
+	} finally {
+		ops.close();
+	}
+});
+
+test("a large write with missing parents needs one job on a capped master", { skip: noFixture, timeout: 45_000 }, async () => {
+	const ops = new MuleServeBackend(options());
+	try {
+		const path = join(fixture!, "deep/er/file");
+		const payload = Buffer.alloc(1024 * 1024, 0xc3);
+		const before = mark();
+		await ops.write(path, payload);
+		assert.deepEqual(readFileSync(path), payload);
+		assert.equal(verbs(before), "serve\nexec\n");
 	} finally {
 		ops.close();
 	}
@@ -316,7 +328,9 @@ test("Pi's tools in parallel over one capped master", { skip: noFixture || noPi,
 test("serve without a master is a handback for every queued op", { skip: !process.env.MULE_PI_TEST_NO_MASTER }, async () => {
 	const before = mark();
 	const ops = new MuleServeBackend(options());
-	const results = await Promise.allSettled([ops.stat(fixture!), ops.read(join(fixture!, "file0"))]);
+	const results = await Promise.allSettled([
+		ops.stat(fixture!), ops.read(join(fixture!, "file0")), ops.write(join(fixture!, "absent/child"), Buffer.from("x")),
+	]);
 	for (const member of results) {
 		assert.equal(member.status, "rejected");
 		assert.ok(member.reason instanceof MasterRequired, String(member.reason));
