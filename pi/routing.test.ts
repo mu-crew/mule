@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, mkdtempSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { muleBinary } from "./binary.ts";
 import { MuleExecBackend } from "./exec-backend.ts";
 import { checkedKey, jobKey, loopResources, runJob, watchJob, workspaceRouter } from "./routing.ts";
@@ -279,6 +280,105 @@ test("onFinished fires once for a collected job and for a killed one, never for 
 		async output() { assert.fail("no output"); }, async kill() { assert.fail("no kill"); } };
 	await assert.rejects(runJob(dropped, { command: "c", cwd: "/r", key: "k" }, { signal: gone.signal, onData: () => {}, onFinished: (job) => finished.push(job) }), MasterRequired);
 	assert.deepEqual(finished, ["123abc", "def456"]);
+});
+
+function reattachFixture(t: { after(fn: () => void): void }, mode: string) {
+	const dir = mkdtempSync(join(tmpdir(), "mule-reattach-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const bin = join(dir, "mule");
+	const calls = join(dir, "calls");
+	const release = join(dir, "release");
+	writeFileSync(calls, "");
+	writeFileSync(bin, `#!${process.execPath}\n` + String.raw`
+const { appendFileSync, existsSync } = require("node:fs");
+const [verb, , , ...args] = process.argv.slice(3);
+const batch = verb === "job-batch" || args[0] === "--batch";
+const kind = verb === "job-batch" ? args[0] : verb;
+const values = batch ? args.slice(1) : args.slice(0, 1);
+appendFileSync(${JSON.stringify(calls)}, [kind, batch ? "batch" : "single", ...values].join(" ") + "\n");
+function answer() {
+	if (batch) {
+		switch (${JSON.stringify(mode)}) {
+			case "old":
+				console.error(verb === "lookup" ? "unexpected argument '--batch'" : "unrecognized subcommand 'job-batch'");
+				process.exit(2);
+			case "master": console.error("Open the master"); process.exit(3);
+			case "failure": case "abort": console.error("cannot create batch directory"); process.exit(1);
+			case "overflow": process.stdout.write("x".repeat(200_000)); return;
+		}
+	}
+	const reply = values.map((value) => {
+		if (kind === "lookup") return value === "missing" ? null : value;
+		if (kind === "poll") return value === "000002" ? { state: "unknown", reason: "invalid rc" }
+			: { state: "done", rc: 7, log_size: 4, drained: true };
+		return { data: "dGFpbA==", cappedAt: null };
+	});
+	if (kind === "tail" && !batch) process.stdout.write("tail");
+	else console.log(JSON.stringify(batch ? reply : reply[0]));
+}
+if (batch && ${JSON.stringify(mode)} === "abort") {
+	const timer = setInterval(() => {
+		if (!existsSync(${JSON.stringify(release)})) return;
+		clearInterval(timer);
+		answer();
+	}, 10);
+} else answer();
+`, { mode: 0o700 });
+	return { ops: new MuleExecBackend({ bin, host: "fixture" }), calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean), release: () => writeFileSync(release, "") };
+}
+
+for (const mode of ["old", "failure", "overflow"] as const) {
+	test(`reattach isolates job reads when a batch fails (${mode})`, async (t) => {
+		const { ops, calls } = reattachFixture(t, mode);
+		const recovery = ops.reattachJobs(new AbortController().signal);
+		assert.deepEqual(await Promise.all([recovery.lookup("000001"), recovery.lookup("missing")]), ["000001", undefined]);
+		const [good, corrupt] = await Promise.allSettled([recovery.poll("000001"), recovery.poll("000002")]);
+		assert.deepEqual(good, { status: "fulfilled", value: { state: "done", exitCode: 7, logBytes: 4, drained: true } });
+		assert.equal(corrupt.status, "rejected");
+		assert.match(String(corrupt.reason), /000002 \(unknown\)/);
+		if (mode !== "overflow") {
+			const tails = await Promise.all([recovery.output("000001"), recovery.output("000002")]);
+			assert.deepEqual(tails.map(({ data }) => data.toString()), ["tail", "tail"]);
+		}
+		for (const kind of mode === "overflow" ? ["lookup", "poll"] : ["lookup", "poll", "tail"]) {
+			const reads = calls().filter((call) => call.startsWith(`${kind} `));
+			const second = kind === "lookup" ? "missing" : "000002";
+			assert.equal(reads[0], `${kind} batch 000001 ${second}`);
+			assert.deepEqual(reads.slice(1).sort(), [`${kind} single 000001`, `${kind} single ${second}`].sort());
+		}
+	});
+}
+
+test("reattach splits bursts at the CLI limits and preserves request order", async (t) => {
+	const { ops, calls } = reattachFixture(t, "ok");
+	const recovery = ops.reattachJobs(new AbortController().signal);
+	const ids = Array.from({ length: 66 }, (_, i) => (i + 16).toString(16).padStart(6, "0"));
+	assert.deepEqual(await Promise.all(ids.map(recovery.lookup)), ids);
+	assert.equal((await Promise.all(ids.slice(0, 34).map(recovery.poll))).length, 34);
+	assert.equal((await Promise.all(ids.slice(0, 34).map(recovery.output))).length, 34);
+	for (const [kind, limit, count] of [["lookup", 64, 66], ["poll", 32, 34], ["tail", 32, 34]] as const) {
+		const reads = calls().filter((call) => call.startsWith(`${kind} `)).sort((a, b) => b.length - a.length);
+		assert.deepEqual(reads, [`${kind} batch ${ids.slice(0, limit).join(" ")}`, `${kind} batch ${ids.slice(limit, count).join(" ")}`]);
+	}
+});
+
+test("reattach hands back a missing master without single reads", async (t) => {
+	const { ops, calls } = reattachFixture(t, "master");
+	const recovery = ops.reattachJobs(new AbortController().signal);
+	await Promise.all(["000001", "000002"].map((id) => assert.rejects(recovery.poll(id), MasterRequired)));
+	assert.deepEqual(calls(), ["poll batch 000001 000002"]);
+});
+
+test("reattach suppresses single reads when cancelled during a failed batch", { timeout: 10_000 }, async (t) => {
+	const { ops, calls, release } = reattachFixture(t, "abort");
+	const controller = new AbortController();
+	const recovery = ops.reattachJobs(controller.signal);
+	const settled = Promise.allSettled([recovery.poll("000001"), recovery.poll("000002")]);
+	while (!calls().length) await delay(10, undefined, { signal: t.signal });
+	controller.abort();
+	release();
+	for (const result of await settled) assert.deepEqual(result, { status: "rejected", reason: controller.signal.reason });
+	assert.deepEqual(calls(), ["poll batch 000001 000002"]);
 });
 
 test("removeDone runs `mule rm --done` in chunks of 12 and ignores malformed ids", async () => {

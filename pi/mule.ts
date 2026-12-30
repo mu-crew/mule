@@ -367,13 +367,15 @@ export default function (pi: ExtensionAPI) {
 		const reattach = async (ops: MuleServeBackend) => {
 			const lost = interruptedBashCalls((ctx.sessionManager.getBranch?.() ?? []) as Entry[])
 				.filter(({ id }) => interruptedAtStart.has(id) && !watched.has(id) && !reported.has(id));
+			if (!lost.length || watch.signal.aborted) return;
+			const recovery = ops.reattachJobs(watch.signal);
 			await Promise.all(lost.map(async ({ id, command }) => {
 				watched.add(id);
 				let job: string | undefined;
 				try {
 					// Look up, never `run --key`: that would start a job the
 					// lost call may never have dispatched.
-					job = await ops.lookup(sessionKey(id));
+					job = await recovery.lookup(sessionKey(id));
 					if (watch.signal.aborted) return;
 					const what = `bash call ${id}${command ? ` (\`${command.length > 200 ? `${command.slice(0, 200)}...` : command}\`)` : ""}`;
 					if (!job) {
@@ -395,7 +397,7 @@ export default function (pi: ExtensionAPI) {
 						});
 					}
 					const parts: Buffer[] = [];
-					const { exitCode } = await watchJob(ops, job, { signal: watch.signal, onData: (data) => parts.push(data) });
+					const { exitCode } = await watchJob(recovery, job, { signal: watch.signal, onData: (data) => parts.push(data) });
 					const output = Buffer.concat(parts);
 					const tail = output.length > REATTACH_TAIL_BYTES ? `[mule: showing the last ${REATTACH_TAIL_BYTES} bytes]\n${output.subarray(-REATTACH_TAIL_BYTES).toString()}` : output.toString();
 					reported.add(id);

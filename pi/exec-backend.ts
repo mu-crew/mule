@@ -15,6 +15,51 @@ const JOB_ID = /^[0-9a-f]{6}$/;
 // 0.85 s, inside the ~1 s channel-hold budget.
 export const REMOVE_CHUNK = 12;
 
+// Requests waiting in this batch share only a round trip. A later call
+// gets a new remote read, even if it asks for exactly the same value.
+function batchJobs<T>(limit: number, single: (value: string) => Promise<T>, submit: (values: string[]) => Promise<(() => T)[]>, signal: AbortSignal) {
+	type Member = { value: string; resolve(result: T): void; reject(error: unknown): void };
+	let pending: Member[] = [];
+	return (value: string) => new Promise<T>((resolve, reject) => {
+		signal.throwIfAborted();
+		pending.push({ value, resolve, reject });
+		if (pending.length !== 1) return;
+		setTimeout(() => {
+			const requests = pending;
+			pending = [];
+			if (signal.aborted) {
+				for (const request of requests) request.reject(signal.reason);
+				return;
+			}
+			for (let i = 0; i < requests.length; i += limit) {
+				const chunk = requests.slice(i, i + limit);
+				const runSingles = () => {
+					for (const member of chunk) void single(member.value).then(member.resolve, member.reject);
+				};
+				if (chunk.length === 1) {
+					runSingles();
+					continue;
+				}
+				void submit(chunk.map(({ value }) => value)).then((replies) => {
+					chunk.forEach((member, j) => {
+						try { member.resolve(replies[j]()); }
+						catch (error) { member.reject(error); }
+					});
+				}, (error) => {
+					if (error instanceof MasterRequired || signal.aborted) {
+						const reason = error instanceof MasterRequired ? error : signal.reason;
+						for (const member of chunk) member.reject(reason);
+						return;
+					}
+					// Older binaries and failed batch reads still have the single-read path.
+					// Settle each job on its own so a broken one cannot hide the rest.
+					runSingles();
+				});
+			}
+		}, 5); // Poll timers for jobs in the same burst may fire on neighboring ticks.
+	});
+}
+
 type Reply = { code: number; data: Buffer };
 type Member = {
 	script: string; bytes: number; signal?: AbortSignal;
@@ -281,12 +326,7 @@ if [ ! -e "$name" ] && [ ! -L "$name" ]; then printf ready; fi`);
 	}
 
 	async poll(job: string): Promise<JobState> {
-		const status = JSON.parse((await this.#call("poll", [job, "--json"])).toString());
-		if (status.state === "running") return { state: "running" };
-		if (status.state === "done" && Number.isInteger(status.rc) && Number.isSafeInteger(status.log_size) && status.log_size >= 0 && typeof status.drained === "boolean") {
-			return { state: "done", exitCode: status.rc, logBytes: status.log_size, drained: status.drained };
-		}
-		throw new Error(`Mule cannot collect job ${job} (${String(status.state)})`);
+		return parseJobState(job, JSON.parse((await this.#call("poll", [job, "--json"])).toString()));
 	}
 
 	async output(job: string): Promise<JobOutput> {
@@ -315,12 +355,64 @@ if [ ! -e "$name" ] && [ ! -L "$name" ]; then printf ready; fi`);
 		}
 	}
 
+	reattachJobs(signal: AbortSignal): Pick<WorkspaceOps, "lookup" | "poll" | "output"> {
+		return {
+			lookup: batchJobs(64, (key) => this.lookup(key), async (keys) => {
+				const reply = await this.#jobBatch("lookup", ["--batch", ...keys], keys.length);
+				return reply.map((value) => () => lookupJobId(checkJobReply(value)));
+			}, signal),
+			poll: batchJobs(32, (job) => this.poll(job), async (jobs) => {
+				const reply = await this.#jobBatch("job-batch", ["poll", ...jobs], jobs.length);
+				return reply.map((value, i) => () => parseJobState(jobs[i], value));
+			}, signal),
+			output: batchJobs(32, (job) => this.output(job), async (jobs) => {
+				const reply = await this.#jobBatch("job-batch", ["tail", ...jobs], jobs.length, jobs.length * 180_000);
+				return reply.map((value) => () => {
+					const output = checkJobReply(value) as { data?: unknown; cappedAt?: unknown } | null;
+					if (!output || typeof output.data !== "string"
+						|| (output.cappedAt !== null && (typeof output.cappedAt !== "number" || output.cappedAt < 0))) {
+						throw new Error("Invalid Mule batch tail reply");
+					}
+					return { data: Buffer.from(output.data, "base64"), ...(output.cappedAt === null ? {} : { cappedAt: output.cappedAt }) };
+				});
+			}, signal),
+		};
+	}
+
+	async #jobBatch(verb: string, args: string[], count: number, budget?: number): Promise<unknown[]> {
+		const reply: unknown = JSON.parse((await this.#call(verb, args, budget)).toString());
+		if (!Array.isArray(reply) || reply.length !== count) throw new Error(`Invalid Mule batch ${verb} reply`);
+		return reply;
+	}
+
 	async lookup(key: string) {
 		// mule's exact key lookup: the id as JSON, or null. It ignores ls's
 		// 24-hour window, so an old finished job is still found.
 		const id: unknown = JSON.parse((await this.#call("lookup", [key])).toString());
-		if (id === null) return undefined;
-		if (typeof id !== "string" || !JOB_ID.test(id)) throw new Error("Mule did not return a job id");
-		return id;
+		return lookupJobId(id);
 	}
+}
+
+function lookupJobId(id: unknown) {
+	if (id === null) return undefined;
+	if (typeof id !== "string" || !JOB_ID.test(id)) throw new Error("Mule did not return a job id");
+	return id;
+}
+
+function parseJobState(job: string, value: unknown): JobState {
+	const status = (value ?? {}) as { state?: unknown; rc?: unknown; log_size?: unknown; drained?: unknown };
+	if (status.state === "running") return { state: "running" };
+	if (status.state === "done" && typeof status.rc === "number" && Number.isInteger(status.rc)
+		&& typeof status.log_size === "number" && Number.isSafeInteger(status.log_size)
+		&& status.log_size >= 0 && typeof status.drained === "boolean") {
+		return { state: "done", exitCode: status.rc, logBytes: status.log_size, drained: status.drained };
+	}
+	throw new Error(`Mule cannot collect job ${job} (${String(status.state)})`);
+}
+
+function checkJobReply(value: unknown) {
+	if (value && typeof value === "object" && "error" in value && typeof value.error === "string") {
+		throw new Error(value.error);
+	}
+	return value;
 }

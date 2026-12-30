@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 
 use anyhow::{Context, Result, bail};
@@ -335,16 +336,61 @@ pub fn lookup(transport: &dyn Transport, host: &Host, key: &JobKey) -> Result<Op
     parse_hits(key, &reply)
 }
 
+/// Exact key lookups share a scan and a ticket. An unreadable key leaves the
+/// whole scan unproven, while duplicate hits are errors only for their key.
+/// The colon on AWK array subscripts preserves numeric-looking keys like 01.
+pub fn lookup_many(
+    transport: &dyn Transport,
+    host: &Host,
+    keys: &[JobKey],
+) -> Result<Vec<Result<Option<JobId>>>> {
+    crate::errors::require_master(transport, host)?;
+    let query = keys
+        .iter()
+        .map(JobKey::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = key_scan_script(
+        &format!("keys={query}"),
+        r#"BEGIN { n = split(keys, K, ","); for (i = 1; i <= n; i++) want[":" K[i]] = 1 } "#,
+        r#"(":" l) in want"#,
+        r#"print l "\t" id"#,
+    );
+    let output = transport.run(host, &script)?;
+    if output.code != 0 {
+        bail!(
+            "looking up keys on {} failed: {}",
+            host.name,
+            output.stderr.trim()
+        );
+    }
+    let mut hits = keys
+        .iter()
+        .map(|key| (key.as_str(), Vec::new()))
+        .collect::<HashMap<_, _>>();
+    let reply = output.text();
+    for line in reply.lines() {
+        let (key, id) = line
+            .split_once('\t')
+            .context("invalid batch key lookup reply")?;
+        hits.get_mut(key)
+            .context("unexpected key in batch lookup reply")?
+            .push(id);
+    }
+    Ok(keys
+        .iter()
+        .map(|key| parse_key_hits(key, hits[key.as_str()].iter().copied()))
+        .collect())
+}
+
 /// Sets `$hit` to one `existing=<id>` line per job holding `key`, and
 /// prints them.
 ///
 /// One `find` and one `awk` over every job's `key` file, however many jobs
 /// there are: a per-job loop forking `cat` is the shape that took `ls` to 14.1s
 /// at 300 jobs (SPEC § Listing). awk compares each file's first line with the
-/// key exactly and as a string: `l == k` alone compares two numeric-looking
-/// values as numbers, so `01` and `1` (or `1e0` and `1`) were one key and the
-/// second caller's command never ran. Concatenating `""` forces string
-/// comparison in every POSIX awk. The key's alphabet ([`JobKey`]) leaves
+/// key exactly and as a string: AWK would otherwise treat numeric-looking
+/// keys like 01 and 1 as the same key. The key's alphabet ([JobKey]) leaves
 /// nothing to quote or escape.
 ///
 /// No glob: the remote shell is the user's login shell, and zsh aborts a
@@ -358,6 +404,15 @@ pub fn lookup(transport: &dyn Transport, host: &Host, key: &JobKey) -> Result<Op
 /// job for an effect that may already exist. Only a jobs root seen not to
 /// exist (`No such file or directory`) is no hit.
 fn key_lookup_script(key: &JobKey) -> String {
+    key_scan_script(
+        &format!("k={key}"),
+        "",
+        r#"(l "") == (k "")"#,
+        r#"print "existing=" id"#,
+    )
+}
+
+fn key_scan_script(vars: &str, init: &str, matches: &str, emit: &str) -> String {
     format!(
         "{prelude}hit=; root={JOBS_ROOT}; \
          if mule_absent \"$root\" \"jobs root\"; then :; else \
@@ -368,11 +423,11 @@ fn key_lookup_script(key: &JobKey) -> String {
            keys=$(find \"$root\" -mindepth 2 -maxdepth 2 -name key -type f) \
              || mule_u \"cannot search the job keys under $root\"; \
            if [ -n \"$keys\" ]; then \
-             hit=$(printf '%s\\n' \"$keys\" | awk -v k={key} '\
-                 $0 == \"\" {{ next }} \
+             hit=$(printf '%s\\n' \"$keys\" | awk -v {vars} '\
+                 {init}$0 == \"\" {{ next }} \
                  {{ f = $0; l = \"\"; if ((getline l < f) <= 0 || l == \"\") {{ bad = 1; next }} close(f); \
-                   if ((l \"\") == (k \"\")) {{ id = f; sub(/\\/key$/, \"\", id); sub(/.*\\//, \"\", id); \
-                                  print \"existing=\" id }} }} \
+                   if ({matches}) {{ id = f; sub(/\\/key$/, \"\", id); sub(/.*\\//, \"\", id); \
+                                  {emit} }} }} \
                  END {{ exit bad ? 2 : 0 }}') \
                || mule_u \"cannot read the job keys under $root\"; \
            fi; \
@@ -386,9 +441,16 @@ fn key_lookup_script(key: &JobKey) -> String {
 /// clients raced past each other's ticket locks; picking one would hide that,
 /// so it is an error naming both.
 fn parse_hits(key: &JobKey, reply: &str) -> Result<Option<JobId>> {
-    let hits = reply
-        .lines()
-        .filter_map(|line| line.strip_prefix("existing="))
+    parse_key_hits(
+        key,
+        reply
+            .lines()
+            .filter_map(|line| line.strip_prefix("existing=")),
+    )
+}
+
+fn parse_key_hits<'a>(key: &JobKey, hits: impl Iterator<Item = &'a str>) -> Result<Option<JobId>> {
+    let hits = hits
         .map(|id| {
             id.trim()
                 .parse::<JobId>()

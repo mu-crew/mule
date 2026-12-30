@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -200,6 +200,72 @@ esac
 	assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), "the timed child is gone");
 });
 
+test("reattach batches preserve exact keys, job states and binary tails", { skip: noFixture, timeout: 45_000 }, async () => {
+	const ops = backend();
+	const recovery = ops.reattachJobs(new AbortController().signal);
+	const jobs = join(process.env.XDG_STATE_HOME!, "mule", "jobs");
+	const artifacts = (id: string, files: Record<string, string | Buffer>) => {
+		const dir = join(jobs, id);
+		mkdirSync(dir);
+		for (const [name, value] of Object.entries(files)) writeFileSync(join(dir, name), value);
+	};
+	const binaryTail = Buffer.from([0, 255, 0x1f, 10, 0]);
+	const running = await ops.exec({ cwd: fixture!, key: "reattach-running", command: "sleep 60" });
+	try {
+		artifacts("198000", { key: "01\n", cmd: "true", rc: "3\n", drained: "", log: binaryTail, truncated: "1\n" });
+		artifacts("198001", { key: "1\n", cmd: "true", log: "" });
+		artifacts("198002", { key: "claimed\n" });
+		artifacts("198003", { key: "duplicate\n" });
+		artifacts("198004", { key: "duplicate\n" });
+		artifacts("198005", { key: "reattach-other.running\n" });
+
+		const before = mark();
+		const looked = await Promise.allSettled(["1", "01", "claimed", "duplicate", "reattach-running", "reattach-other"].map((key) => recovery.lookup(key)));
+		assert.deepEqual(looked.slice(0, 3), [
+			{ status: "fulfilled", value: "198001" },
+			{ status: "fulfilled", value: "198000" },
+			{ status: "fulfilled", value: "198002" },
+		]);
+		assert.equal(looked[3].status, "rejected");
+		assert.match(String(looked[3].reason), /names 2 jobs/);
+		assert.deepEqual(looked.slice(4), [
+			{ status: "fulfilled", value: running },
+			{ status: "fulfilled", value: undefined },
+		]);
+		assert.equal(verbs(before), "lookup\n");
+
+		const probed = await Promise.allSettled([running, "198000", "198001", "198002", "198006"].map((job) => recovery.poll(job)));
+		assert.deepEqual(probed.slice(0, 2), [
+			{ status: "fulfilled", value: { state: "running" } },
+			{ status: "fulfilled", value: { state: "done", exitCode: 3, logBytes: 5, drained: true } },
+		]);
+		for (const [i, state] of ["orphan", "unknown", "missing"].entries()) {
+			const member = probed[i + 2];
+			assert.equal(member.status, "rejected");
+			assert.ok(String(member.reason).endsWith("(" + state + ")"));
+		}
+		const outputs = await Promise.allSettled(["198000", "198001", "198006"].map((job) => recovery.output(job)));
+		assert.equal(outputs[0].status, "fulfilled");
+		assert.deepEqual(outputs[0].value, await ops.output("198000"));
+		assert.deepEqual(outputs[0].value.data, binaryTail);
+		assert.ok(outputs[0].value.cappedAt! > 0);
+		assert.deepEqual(outputs[1], { status: "fulfilled", value: { data: Buffer.alloc(0) } });
+		assert.equal(outputs[2].status, "rejected");
+		assert.equal(verbs(before), "lookup\njob-batch\njob-batch\ntail\n");
+
+		// A later scan observes changed keys and never serves old presence or absence.
+		writeFileSync(join(jobs, "198005", "key"), "reattach-other\n");
+		rmSync(join(jobs, "198001", "key"));
+		assert.deepEqual(await Promise.all([recovery.lookup("reattach-other"), recovery.lookup("1")]), ["198005", undefined]);
+		writeFileSync(join(jobs, "198005", "key"), "");
+		const unreadable = await Promise.allSettled([recovery.lookup("01"), recovery.lookup("missing")]);
+		assert.ok(unreadable.every((member) => member.status === "rejected" && /cannot read.*job keys/.test(String(member.reason))));
+	} finally {
+		await ops.kill(running);
+		for (let i = 0; i < 6; i++) rmSync(join(jobs, "19800" + i), { recursive: true, force: true });
+	}
+});
+
 test("no-master is a handback, not an empty successful batch or a retry", { skip: !process.env.MULE_PI_TEST_NO_MASTER }, async () => {
 	const log = process.env.MULE_PI_TEST_CALLS!;
 	const before = readFileSync(log, "utf8").length;
@@ -211,6 +277,9 @@ test("no-master is a handback, not an empty successful batch or a retry", { skip
 		assert.match(member.reason.message, /ssh .*-(?:MNf|fNM)/);
 	}
 	assert.equal(readFileSync(log, "utf8").slice(before), "exec\n");
+	const recovery = ops.reattachJobs(new AbortController().signal);
+	const batch = await Promise.allSettled([recovery.lookup("one"), recovery.lookup("two"), recovery.poll("198000"), recovery.poll("198001")]);
+	assert.ok(batch.every((member) => member.status === "rejected" && member.reason instanceof MasterRequired));
 });
 
 test("serve carries file ops in one child, a burst in shared round trips", { skip: noFixture, timeout: 45_000 }, async () => {

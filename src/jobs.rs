@@ -7,7 +7,7 @@ use base64::Engine;
 
 use crate::config::{Config, Host};
 use crate::probe::State;
-use crate::transport::Transport;
+use crate::transport::{Output, Transport};
 use crate::wrapper::{JOBS_ROOT, JobId, state_dir};
 
 /// How far back `ls` reaches for finished jobs, absent `--all`.
@@ -450,6 +450,74 @@ fn parse_rows(host: &Host, reply: &str, all: bool, rows: &mut Vec<Row>) -> Resul
         }
     }
     Ok(hidden)
+}
+
+/// Run a fixed read-only job script for each validated ID on one channel. Its
+/// own status, stdout and stderr are framed separately, so a failed probe
+/// cannot turn a sibling's answer into an error or leak bytes into its log.
+pub(crate) fn read_batch(
+    transport: &dyn Transport,
+    host: &Host,
+    ids: &[JobId],
+    body: &str,
+) -> Result<Vec<Output>> {
+    let count = ids.len();
+    let ids = ids.iter().map(JobId::as_str).collect::<Vec<_>>().join(" ");
+    let script = format!(
+        r#"
+mule_batch_dir=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$mule_batch_dir"' EXIT
+mule_read_job() (
+    {body}
+)
+i=0
+set --
+for id in {ids}; do
+    item="$mule_batch_dir/$i"
+    set -- "$@" "$item.frame"
+    (
+        mule_read_job "$id" >"$item.out" 2>"$item.err"
+        rc=$?
+        no=$(wc -c <"$item.out") || exit 1
+        ne=0
+        if [ -s "$item.err" ]; then ne=$(wc -c <"$item.err") || exit 1; fi
+        # Match the single-job Pi buffer bound even for a TUI's saved screen.
+        if [ "$no" -gt 131072 ] || [ "$ne" -gt 131072 ]; then
+            printf '@@ %s 1 0 0 1 d\n' "$i" || exit 1
+        else
+            printf '@@ %s %s %d %d 0 d\n' "$i" "$rc" "$no" "$ne" &&
+                cat "$item.out" "$item.err" || exit 1
+        fi
+        : >"$item.frame.ready"
+    ) >"$item.frame" &
+    i=$((i + 1))
+done
+wait
+for frame in "$@"; do [ -f "$frame.ready" ] || exit 1; done
+cat "$@" || exit 1
+printf '@@ end\n'
+"#
+    );
+    let output = transport.run(host, &script)?;
+    anyhow::ensure!(
+        output.code == 0,
+        "reading job batch failed: {}",
+        output.stderr.trim()
+    );
+    let frames =
+        crate::serve::parse_frames(&output.stdout, count).context("invalid job batch reply")?;
+    Ok(frames
+        .into_iter()
+        .map(|frame| Output {
+            code: frame.rc,
+            stdout: frame.stdout,
+            stderr: if frame.truncated {
+                "Mule job output exceeded its read limit".into()
+            } else {
+                String::from_utf8_lossy(&frame.stderr).into_owned()
+            },
+        })
+        .collect())
 }
 
 pub fn kill(transport: &dyn Transport, host: &Host, id: &JobId) -> Result<i32> {
