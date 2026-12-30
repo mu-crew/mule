@@ -170,6 +170,26 @@ fn a_failed_session_list_exits_1_and_deletes_nothing() {
 }
 
 #[test]
+fn a_failed_inventory_cannot_certify_pending_absence() {
+    let state = scratch("badfind");
+    let bin = state.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let find = bin.join("find");
+    let d = job(&state, "aaaaa1", Some("0"));
+    std::fs::write(d.join("pending"), "").unwrap();
+    std::fs::write(&find, "#!/bin/sh\nprintf '%s/rc\\n' \"$2\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let script = remove_done_script(&host("mule-rmdone-none"), &[id("aaaaa1")]);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let out = run_script(&state, Some(&path), &script);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(d.exists());
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
 fn done_validates_every_emitted_line_as_a_job_id() {
     let h = host("mule");
     let fake = Fake::new();

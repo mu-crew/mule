@@ -211,7 +211,7 @@ fn no_master_names_the_exact_recovery_command() {
     assert_eq!(
         text,
         "no control master for dev\n  \
-         run: ssh -MNf -S /tmp/mule-dev.sock -o ControlPersist=8h -o StreamLocalBindUnlink=yes build.example\n  \
+         run: ssh -MNf -S /tmp/mule-dev.sock -o ControlPersist=8h -o StreamLocalBindUnlink=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 build.example\n  \
          a human may need to tap a hardware key; ask rather than retrying"
     );
     // The last line is for automated callers, which are the primary users: this
@@ -406,6 +406,15 @@ fn the_master_command_is_rendered_in_one_place() {
     assert!(rendered.contains("/tmp/mule-render/dev.sock"), "{rendered}");
     assert!(rendered.contains("build.example"), "{rendered}");
     assert!(rendered.contains("ControlPersist=8h"), "{rendered}");
+    assert!(rendered.contains("-o ServerAliveInterval=5"), "{rendered}");
+    assert!(rendered.contains("-o ServerAliveCountMax=3"), "{rendered}");
+    let error = mule::errors::no_master(cfg.host(None).unwrap());
+    assert!(
+        error
+            .to_string()
+            .lines()
+            .any(|line| line.trim() == rendered)
+    );
     std::fs::remove_dir_all("/tmp/mule-render").ok();
 }
 

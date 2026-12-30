@@ -128,7 +128,7 @@ pub fn list(
 }
 
 fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<Row>, usize)> {
-    let output = transport.run(host, &list_script(host))?;
+    let output = transport.run(host, &list_script(host, all))?;
     if output.code != 0 {
         bail!(
             "listing jobs on {} failed: {}",
@@ -168,12 +168,15 @@ fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<R
 /// listing take 14.1s. The encoder needs byte offsets even in a UTF-8
 /// login locale (gawk otherwise counts characters). The same batched stat
 /// includes `cmd` and `rc`: one stat per artifact would undo the improvement.
+/// Skip old, definite completions before opening their commands. Encode
+/// visible commands in blocks divisible by three to bound concatenation
+/// inside awk and emit padding only at the end of the field.
 ///
 /// The live session names reach awk through its environment, not `-v`:
 /// BSD awk (macOS) refuses a `-v` value holding a newline (`awk: newline in
 /// string`), so with two live jobs on a macOS host every `ls` failed.
 /// `ENVIRON` is POSIX and takes the value as it is.
-fn list_script(host: &Host) -> String {
+fn list_script(host: &Host, all: bool) -> String {
     format!(
         "{prelude}mule_socket={socket}; root={JOBS_ROOT}; \
          if mule_absent \"$root\" \"jobs root\"; then exit 0; fi; \
@@ -184,7 +187,7 @@ fn list_script(host: &Host) -> String {
            || mule_u \"cannot list the jobs under $root\"; \
          odd=$(find \"$root\" -mindepth 2 -maxdepth 2 \\( -name rc -o -name key \\) ! -type f) \
            || mule_u \"cannot list the jobs under $root\"; \
-         printf '%s\\n' \"$listing\" | LC_ALL=C live=\"$SESSIONS\" odd=\"$odd\" awk -v now=\"$now\" '\
+         printf '%s\\n' \"$listing\" | LC_ALL=C live=\"$SESSIONS\" odd=\"$odd\" awk -v now=\"$now\" -v window={window} '\
              BEGIN {{ \
                n = split(ENVIRON[\"live\"], L, \"\\n\"); \
                for (i = 1; i <= n; i++) if (sub(/^mule-/, \"\", L[i])) alive[L[i]] = 1; \
@@ -197,7 +200,11 @@ fn list_script(host: &Host) -> String {
                alphabet = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\"; \
                for (i = 0; i < 256; i++) ord[sprintf(\"%c\", i)] = i; \
              }} \
-             function b64(s,   out, i, n, a, b, c) {{ \
+             function b64(s,   p, n) {{ \
+               n = length(s); \
+               for (p = 1; p <= n; p += 768) printf \"%s\", b64_block(substr(s, p, 768)); \
+             }} \
+             function b64_block(s,   out, i, n, a, b, c) {{ \
                for (i = 1; i <= length(s); i += 3) {{ \
                  n = length(s) - i + 1; \
                  a = ord[substr(s, i, 1)]; \
@@ -237,9 +244,6 @@ fn list_script(host: &Host) -> String {
                    else bad = \"cannot read \" dir \"/rc\"; \
                    close(dir \"/rc\"); \
                  }} \
-                 cmd = \"\"; \
-                 while ((getline l < (dir \"/cmd\")) > 0) cmd = (cmd == \"\") ? l : cmd \"\\n\" l; \
-                 close(dir \"/cmd\"); \
                  key = \"\"; keyok = (id in odd_key) ? 0 : 1; \
                  if (id in key_mtime) {{ \
                    l = \"\"; if ((getline l < (dir \"/key\")) > 0 && l != \"\") key = l; \
@@ -250,25 +254,43 @@ fn list_script(host: &Host) -> String {
                    bad = \"no cmd: claimed by its key but not started\"; \
                  if (bad == \"\" && rc == \"\" && (id in pending)) \
                    bad = \"pending: the dispatch did not complete\"; \
+                 age = now - dir_mtime[id]; \
+                 if (window && age >= window && rc != \"\" && rc + 0 <= {max_exit_code} && bad == \"\") {{ \
+                   hidden++; continue; \
+                 }} \
+                 cmd = \"\"; \
+                 while ((getline l < (dir \"/cmd\")) > 0) cmd = (cmd == \"\") ? l : cmd \"\\n\" l; \
+                 close(dir \"/cmd\"); \
                  runtime = \"\"; \
                  if (rc != \"\" && (id in cmd_mtime) && (id in rc_mtime)) \
                    runtime = rc_mtime[id] - cmd_mtime[id]; \
                  else if (rc == \"\" && (id in alive) && (id in cmd_mtime)) \
                    runtime = now - cmd_mtime[id]; \
                  if (runtime != \"\" && runtime < 0) runtime = 0; \
-                 printf \"%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", \
-                   id, now - dir_mtime[id], runtime, rc, (id in alive) ? 1 : 0, b64(cmd), \
-                   keyok ? b64(key) : \"?\", b64(bad); \
+                 printf \"%s\\t%s\\t%s\\t%s\\t%s\\t\", id, age, runtime, rc, (id in alive) ? 1 : 0; \
+                 b64(cmd); printf \"\\t\"; \
+                 if (keyok) b64(key); else printf \"?\"; \
+                 printf \"\\t\"; b64(bad); printf \"\\n\"; \
                }} \
+               if (hidden) printf \"hidden\\t%d\\n\", hidden; \
              }}' || mule_u \"cannot list the jobs under $root\"",
         prelude = crate::remote::PRELUDE,
         socket = host.tmux_socket,
+        window = if all { 0 } else { DEFAULT_LS_WINDOW_SECS },
+        max_exit_code = i32::MAX,
     )
 }
 
 fn parse_rows(host: &Host, reply: &str, all: bool, rows: &mut Vec<Row>) -> Result<usize> {
-    let mut hidden = 0;
+    let mut hidden = 0usize;
     for line in reply.lines() {
+        if let Some(count) = line.strip_prefix("hidden\t").filter(|s| !s.contains('\t')) {
+            let count = count.parse().context("invalid hidden count in ls reply")?;
+            hidden = hidden
+                .checked_add(count)
+                .context("hidden job count overflow")?;
+            continue;
+        }
         let mut fields = line.splitn(8, '\t');
         let id = fields.next().context("invalid ls reply: missing id")?;
         let age_secs = fields
@@ -422,25 +444,81 @@ pub enum Target {
 
 /// The remote script behind `rm --done <id>...`.
 ///
-/// Fail-closed ([`crate::remote`]) with stop status 1. Each id is probed in a
-/// subshell so one unreadable or non-regular `rc` skips only that id; the
-/// session list is taken lazily, once, before the first delete, so a failed
-/// list deletes nothing. Never `kill-session`. `rm`'s own output is silenced:
-/// a faulted `rm` must not leak text into the removed-id list.
+/// List completion records and pending markers in one checked inventory.
+/// Awk reads each regular rc to EOF so a numeric first line cannot certify a
+/// corrupt record. The session list is still taken lazily, before any delete.
+/// Keep one rm status per id: a failed removal can delete part of a directory
+/// or even remove it before failing, and a shared status cannot say which.
 pub fn remove_done_script(host: &Host, ids: &[JobId]) -> String {
     let socket = &host.tmux_socket;
     let ids: Vec<&str> = ids.iter().map(JobId::as_str).collect();
     format!(
-        "{prelude}mule_u_code=1; mule_socket={socket}; root={JOBS_ROOT}; \
-         if mule_absent \"$root\" \"jobs root\"; then exit 0; fi; \
-         checked_sessions=; \
-         for id in {ids}; do \
-           d=\"$root/$id\"; \
-           ( mule_read \"$d/rc\" rc && mule_digits rc && mule_absent \"$d/pending\" pending ) >/dev/null 2>&1 || continue; \
-           if [ -z \"$checked_sessions\" ]; then mule_sessions; checked_sessions=1; fi; \
-           if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
-           rm -rf \"$d\" >/dev/null 2>&1 && echo \"$id\" || :; \
-         done; exit 0",
+        r#"{prelude}mule_u_code=1; mule_socket={socket}; root={JOBS_ROOT}
+if mule_absent "$root" "jobs root"; then exit 0; fi
+set --
+unlisted=
+for id in {ids}; do
+  d="$root/$id"
+  [ -d "$d" ] && [ -x "$d" ] || continue
+  if [ -r "$d" ]; then
+    set -- "$@" "$d"
+  else
+    # A searchable directory may allow probing named files without listing it.
+    unlisted="$unlisted $id"
+  fi
+done
+inventory=
+if [ "$#" -gt 0 ]; then
+  inventory=$(find -H "$@" -mindepth 1 -maxdepth 1 \
+    \( \( -name rc -type f \) -o -name pending \) -print) || mule_u "cannot list completion records"
+fi
+candidates=$(printf '%s\n' '{ids}' "$unlisted" "$inventory" | LC_ALL=C jobs_root="$root" awk '
+  BEGIN {{ prefix = ENVIRON["jobs_root"] "/" }}
+  function complete(file,   line, rc) {{
+    rc = (getline line < file)
+    if (rc != 1 || line !~ /^[0-9]+$/) {{
+      close(file)
+      return 0
+    }}
+    # Command substitution used to strip all trailing newlines.
+    while ((rc = (getline line < file)) == 1 && line == "") {{}}
+    close(file)
+    return rc == 0
+  }}
+  NR == 1 {{ n = split($0, ids, " "); next }}
+  NR == 2 {{
+    count = split($0, unlisted, " ")
+    for (i = 1; i <= count; i++) probe[unlisted[i]] = 1
+    next
+  }}
+  NF {{
+    if (index($0, prefix) != 1) exit 1
+    nfields = split(substr($0, length(prefix) + 1), path, "/")
+    if (nfields != 2) exit 1
+    if (path[2] == "pending") pending[path[1]] = 1
+    else if (path[2] == "rc" && complete($0)) done[path[1]] = 1
+  }}
+  END {{
+    for (i = 1; i <= n; i++) {{
+      id = ids[i]
+      if (id in probe) print id, "check"
+      else if ((id in done) && !(id in pending)) {{
+        if (seen[id]++) print id, "check"
+        else print id
+      }}
+    }}
+  }}') || mule_u "cannot select finished jobs"
+[ -n "$candidates" ] || exit 0
+checked_sessions=
+printf '%s\n' "$candidates" | while read -r id check; do
+  d="$root/$id"
+  if [ "$check" = check ]; then
+    ( mule_read "$d/rc" rc && mule_digits rc && mule_absent "$d/pending" pending ) >/dev/null 2>&1 || continue
+  fi
+  if [ -z "$checked_sessions" ]; then mule_sessions; checked_sessions=1; fi
+  if mule_has "mule-$id" || mule_has "watch-$id"; then continue; fi
+  rm -rf "$d" >/dev/null 2>&1 && printf '%s\n' "$id" || :
+done"#,
         prelude = crate::remote::PRELUDE,
         ids = ids.join(" "),
     )
@@ -599,6 +677,9 @@ pub fn prune(host: &Host) -> String {
     // its count, and an `rm` that printed `1` before failing turned that count
     // into `1\n0`, failing the dispatch of a job that had started (fault
     // injection).
+    //
+    // Exclude all known keys in the same inventory as the old directories.
+    // Only the remaining candidates need an individual absence check.
     format!(
         "( {prelude}mule_socket={socket}; root={JOBS_ROOT}; \
            if mule_absent \"$root\" \"jobs root\"; then exit 0; fi; \
@@ -626,16 +707,30 @@ pub fn prune(host: &Host) -> String {
              ) || continue; \
              rm -rf \"$d\" || mule_u \"cannot remove $d\"; \
            done ) || :; \
-           old=$(find \"$root\" -mindepth 1 -maxdepth 1 -type d -mtime +{keep}) \
-             || mule_u \"cannot list old jobs\"; \
+           mule_unkeyed_old() {{ \
+             [ -L \"$root\" ] && return 0; \
+             paths=$(CDPATH= cd -P \"$root\" && find . -mindepth 1 -maxdepth 2 \
+               \\( \\( -type d ! -path \"./*/*\" -mtime \"+$1\" \\) \
+                  -o -path \"./*/key\" \\) -print) || mule_u \"cannot list old jobs and keys\"; \
+             printf '%s\\n' \"$paths\" | LC_ALL=C jobs_root=\"$root\" awk '\
+               BEGIN {{ prefix = ENVIRON[\"jobs_root\"] \"/\" }} \
+               NF {{ \
+                 if (substr($0, 1, 2) != \"./\") exit 1; \
+                 path = substr($0, 3); \
+                 if (sub(/\\/key$/, \"\", path)) keyed[path] = 1; \
+                 else if (index(path, \"/\") == 0) old[++n] = path; \
+               }} \
+               END {{ for (i = 1; i <= n; i++) if (!(old[i] in keyed)) print prefix old[i] }}'; \
+           }}; \
+           old=$(mule_unkeyed_old {keep}) || mule_u \"cannot select old jobs\"; \
+           [ -n \"$old\" ] || exit 0; \
            printf '%s\\n' \"$old\" | while IFS= read -r d; do \
              [ -n \"$d\" ] || continue; \
              mule_absent \"$d/key\" key || continue; \
              mule_regular \"$d/rc\" rc || continue; \
              rm -rf \"$d\" || mule_u \"cannot remove $d\"; \
            done || exit 0; \
-           old=$(find \"$root\" -mindepth 1 -maxdepth 1 -type d -mtime +{orphan_days}) \
-             || mule_u \"cannot list old jobs\"; \
+           old=$(mule_unkeyed_old {orphan_days}) || mule_u \"cannot select old jobs\"; \
            [ -n \"$old\" ] || exit 0; \
            mule_sessions; \
            printf '%s\\n' \"$old\" | while IFS= read -r d; do \
