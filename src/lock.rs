@@ -22,7 +22,24 @@ use anyhow::{Context, Result};
 ///
 /// 5ms costs a few more syscalls on a critical section that is sub-second by
 /// construction, and buys back most of the granularity overhead.
+///
+/// Only the next caller in line needs it: see [`poll_delay`].
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// The longest a waiter sleeps between checks, however deep in the queue.
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long a waiter with `ahead` tickets before its own sleeps.
+///
+/// [`POLL_INTERVAL`] per ticket ahead, so the next in line still polls every
+/// 5ms and a handoff costs what it did. Deeper waiters cannot be served yet,
+/// and 50 of them polling every 5ms kept a core busy. A waiter oversleeps its
+/// turn only if the calls ahead average under 5ms each, less than one ssh
+/// takes, or were abandoned; the cap bounds that case.
+fn poll_delay(ahead: u64) -> Duration {
+    let steps = u32::try_from(ahead.max(1)).unwrap_or(u32::MAX);
+    POLL_INTERVAL.saturating_mul(steps).min(MAX_POLL_INTERVAL)
+}
 
 /// How long to wait before telling the user the queue is not dead.
 ///
@@ -109,7 +126,8 @@ fn wait_for_turn(path: &Path, ticket: u64) -> Result<()> {
     let mut warned = false;
 
     loop {
-        let acquired = with_counter_lock(path, || {
+        // `None` once the ticket is ours, else how many tickets are ahead.
+        let ahead = with_counter_lock(path, || {
             let read = read_counters(path)?.serving;
             // Step over every consecutive dead ticket in this one pass, not
             // one per poll: after a SIGKILL storm `serving` can trail by
@@ -127,14 +145,14 @@ fn wait_for_turn(path: &Path, ticket: u64) -> Result<()> {
                 publish(path, "holder", std::process::id()).context("cannot record lock holder")?;
                 // Our turn: we are the holder now, not a waiter.
                 fs::remove_file(waiter_file(path, ticket)).ok();
-                return Ok(true);
+                return Ok(None);
             }
-            Ok(false)
+            Ok(Some(ticket.saturating_sub(serving)))
         })?;
 
-        if acquired {
+        let Some(ahead) = ahead else {
             return Ok(());
-        }
+        };
 
         if !warned
             && started.elapsed() >= WARN_AFTER
@@ -154,7 +172,7 @@ fn wait_for_turn(path: &Path, ticket: u64) -> Result<()> {
             );
             warned = true;
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll_delay(ahead));
     }
 }
 
@@ -411,4 +429,23 @@ fn pid_is_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_delay_grows_with_the_queue_between_its_bounds() {
+        let ms = |ahead| poll_delay(ahead).as_millis();
+        // Never 0: a waiter that sees nobody ahead must not spin.
+        assert_eq!(ms(0), 5);
+        // Next in line: the handoff latency the 5ms poll was measured for.
+        assert_eq!(ms(1), 5);
+        assert_eq!(ms(2), 10);
+        assert_eq!(ms(49), 245);
+        assert_eq!(ms(50), 250);
+        assert_eq!(ms(51), 250);
+        assert_eq!(ms(u64::MAX), 250);
+    }
 }

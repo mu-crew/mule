@@ -167,10 +167,14 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
         )
     };
 
+    // Past the cap, one byte in `.overflow` is all `truncated` needs; the rest
+    // goes to /dev/null. A `cat > .overflow` wrote it all to disk until the
+    // job ended, so the cap bounded the log but not the disk. The `cat` stays:
+    // without a reader the job dies of SIGPIPE.
     let start = format!(
         "tmux -L {} -f /dev/null new-session -d -s mule-{} \
          '{{ {run}; }} \
-          | {{ head -c {} > {dir}/log; cat > {dir}/.overflow; \
+          | {{ head -c {} > {dir}/log; head -c 1 > {dir}/.overflow; cat > /dev/null; \
                if [ -s {dir}/.overflow ]; then echo 1 > {dir}/truncated; fi; \
                rm -f {dir}/.overflow; : > {dir}/drained; }}'",
         host.tmux_socket, job.id, host.max_log_bytes
@@ -230,7 +234,7 @@ fn tui_dispatch_script(host: &Host, job: &Job) -> String {
         id = job.id,
     );
     let consumer = format!(
-        "rm -f ./pipe; head -c {max} > ./log; cat > ./.overflow; \
+        "rm -f ./pipe; head -c {max} > ./log; head -c 1 > ./.overflow; cat > /dev/null; \
          if [ -s ./.overflow ]; then echo 1 > ./truncated; fi; \
          rm -f ./.overflow; : > ./drained; echo 1 > ./.pipe-done",
         max = host.max_log_bytes

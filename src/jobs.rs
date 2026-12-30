@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -70,9 +71,58 @@ pub struct Unreachable {
     pub remedy: Option<String>,
 }
 
+/// Most hosts asked at once: each costs a thread, an ssh and a few fds, and
+/// macOS gives a process 256 of those by default.
+const MAX_PARALLEL_HOSTS: usize = 16;
+
+/// `visit` every host, in parallel, and return the answers in `hosts` order.
+///
+/// Hosts that share a control socket are visited one after another: they share
+/// one master, whose only session a parallel visit would be refused, and the
+/// ticket lock is per host name, so it does not keep them apart.
+pub(crate) fn visit_hosts<T: Send>(hosts: &[&Host], visit: impl Fn(&Host) -> T + Sync) -> Vec<T> {
+    let mut masters: Vec<Vec<usize>> = Vec::new();
+    for (index, host) in hosts.iter().enumerate() {
+        match masters
+            .iter_mut()
+            .find(|group| hosts[group[0]].socket == host.socket)
+        {
+            Some(group) => group.push(index),
+            None => masters.push(vec![index]),
+        }
+    }
+    if masters.len() <= 1 {
+        return hosts.iter().map(|host| visit(host)).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut answers = Vec::new();
+        while let Some(group) = masters.get(next.fetch_add(1, Ordering::Relaxed)) {
+            answers.extend(group.iter().map(|&index| (index, visit(hosts[index]))));
+        }
+        answers
+    };
+    let mut answers: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..masters.len().min(MAX_PARALLEL_HOSTS))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    answers.sort_unstable_by_key(|&(index, _)| index);
+    answers.into_iter().map(|(_, answer)| answer).collect()
+}
+
 pub fn list(
     cfg: &Config,
-    transport: &dyn Transport,
+    transport: &(dyn Transport + Sync),
     host_filter: Option<&str>,
     all: bool,
 ) -> Result<(Vec<Row>, Vec<Unreachable>, usize)> {
@@ -85,46 +135,49 @@ pub fn list(
     let mut unreachable = Vec::new();
     let mut hidden = 0;
 
-    // Hosts are visited in config order for predictable output; each host has
-    // its own per-host ticket lock (`{host}.lock`). Every host is visited so a
-    // failing host never hides working ones; the CLI decides the exit code from
+    // Asked in parallel, reported in config order. Each host has its own
+    // per-host ticket lock (`{host}.lock`). Every host is visited so a failing
+    // host never hides working ones; the CLI decides the exit code from
     // `UnreachableKind::Failed` (exit 1 on any post-check failure).
-    for host in hosts {
-        if !transport.master_alive(host) {
-            unreachable.push(Unreachable {
-                host: host.name.clone(),
-                kind: UnreachableKind::NoMaster,
-                why: "no control master".into(),
-                remedy: Some(crate::errors::master_command(host)),
-            });
-            continue;
-        }
-        match list_host(transport, host, all) {
+    for answer in visit_hosts(&hosts, |host| visit_host(transport, host, all)) {
+        match answer {
             Ok((host_rows, host_hidden)) => {
                 rows.extend(host_rows);
                 hidden += host_hidden;
             }
-            Err(err) => {
-                if !transport.master_alive(host) {
-                    unreachable.push(Unreachable {
-                        host: host.name.clone(),
-                        kind: UnreachableKind::NoMaster,
-                        why: "no control master".into(),
-                        remedy: Some(crate::errors::master_command(host)),
-                    });
-                } else {
-                    let (why, remedy) = crate::errors::split_error(&err);
-                    unreachable.push(Unreachable {
-                        host: host.name.clone(),
-                        kind: UnreachableKind::Failed,
-                        why,
-                        remedy,
-                    });
-                }
-            }
+            Err(why) => unreachable.push(why),
         }
     }
     Ok((rows, unreachable, hidden))
+}
+
+/// One host's part of [`list`]: its rows and hidden count, or why it has none.
+fn visit_host(
+    transport: &dyn Transport,
+    host: &Host,
+    all: bool,
+) -> std::result::Result<(Vec<Row>, usize), Unreachable> {
+    let no_master = || Unreachable {
+        host: host.name.clone(),
+        kind: UnreachableKind::NoMaster,
+        why: "no control master".into(),
+        remedy: Some(crate::errors::master_command(host)),
+    };
+    if !transport.master_alive(host) {
+        return Err(no_master());
+    }
+    list_host(transport, host, all).map_err(|err| {
+        if !transport.master_alive(host) {
+            return no_master();
+        }
+        let (why, remedy) = crate::errors::split_error(&err);
+        Unreachable {
+            host: host.name.clone(),
+            kind: UnreachableKind::Failed,
+            why,
+            remedy,
+        }
+    })
 }
 
 fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<Row>, usize)> {

@@ -618,15 +618,17 @@ const EMPTY_ITEMS_JSON: &str = r#"{"count":0,"items":[]}"#;
 /// A down master is *information* for this verb, not an error: "which of my
 /// hosts can I use right now" is the question being asked, so it prints the
 /// state and exits 0. Every other verb treats a down master as exit 3.
-pub fn host_list(cfg: &Config, t: &dyn Transport, json: bool) -> Result<()> {
+pub fn host_list(cfg: &Config, t: &(dyn Transport + Sync), json: bool) -> Result<()> {
     if cfg.hosts().is_empty() {
         if json {
             writeln!(std::io::stdout().lock(), "{EMPTY_ITEMS_JSON}")?;
         }
         return Ok(());
     }
-    let rows: Vec<(&crate::config::Host, bool)> =
-        cfg.hosts().iter().map(|h| (h, t.master_alive(h))).collect();
+    // In parallel: a wedged master holds its check for the full 2s timeout.
+    let hosts: Vec<&Host> = cfg.hosts().iter().collect();
+    let up = crate::jobs::visit_hosts(&hosts, |host| t.master_alive(host));
+    let rows: Vec<(&Host, bool)> = hosts.into_iter().zip(up).collect();
 
     if json {
         // JSON is an agent-facing contract. Typed serialization makes escaping

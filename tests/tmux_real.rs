@@ -427,6 +427,95 @@ fn a_capped_log_truncates_without_killing_the_job() {
     );
 }
 
+/// Wait for `path`, which a job on the private server creates.
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "no {}", path.display());
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn output_past_the_cap_never_reaches_the_disk() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        return;
+    }
+    let server = TmuxServer::start();
+    // Look while the job still runs: `.overflow` is deleted when it ends, so
+    // only a live job shows what a runaway one costs. Once `wrote` exists, all
+    // but a pipe buffer of the 8MB has been read by the wrapper.
+    let job = |tag: &str| {
+        let gate = server.root.join(tag);
+        let cmd = format!(
+            "yes 0123456789 | head -c 8388608; : > '{0}.wrote'; \
+             while [ ! -f '{0}.go' ]; do sleep 0.02; done; exit 4",
+            gate.display()
+        );
+        (cmd, gate.with_extension("wrote"), gate.with_extension("go"))
+    };
+    let check = |dir: &Path| {
+        wait_for(&dir.join(".overflow"));
+        let len = |name: &str| fs::metadata(dir.join(name)).unwrap().len();
+        assert_eq!(len("log"), 1024);
+        assert!(len(".overflow") <= 1, "{} bytes spilled", len(".overflow"));
+    };
+    let ended = |dir: &Path| {
+        assert_eq!(read(dir.join("rc")).trim(), "4", "rc must be the job's own");
+        assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 1024);
+        assert!(dir.join("truncated").exists());
+        assert!(!dir.join(".overflow").exists());
+    };
+
+    let (cmd, wrote, go) = job("pipe");
+    thread::scope(|scope| {
+        let run = scope.spawn(|| server.run_capped("000013", &cmd, 1024));
+        wait_for(&wrote);
+        check(&server.root.join("000013"));
+        fs::write(&go, "").unwrap();
+        ended(&run.join().unwrap());
+    });
+
+    let (cmd, wrote, go) = job("tui");
+    let dir = server.start_tui("000014", &cmd, 1024);
+    wait_for(&wrote);
+    check(&dir);
+    fs::write(&go, "").unwrap();
+    server.wait_done("000014");
+    ended(&dir);
+}
+
+#[test]
+fn only_output_past_the_cap_is_flagged() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        return;
+    }
+    let server = TmuxServer::start();
+    let run = |id: &str, bytes: u32| {
+        let cmd = format!("head -c {bytes} /dev/zero; exit 3");
+        let dir = server.run_capped(id, &cmd, 1024);
+        assert_eq!(read(dir.join("rc")).trim(), "3");
+        assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 1024);
+        assert!(!dir.join(".overflow").exists());
+        dir.join("truncated").exists()
+    };
+    assert!(!run("000015", 1024), "output of exactly the cap is whole");
+    assert!(run("000017", 1024 + 1024 * 1024));
+
+    // One byte over is seen only if the first `head` leaves it in the pipe.
+    // GNU head does; BSD (macOS) and busybox head read ahead through stdio, so
+    // there an overrun smaller than that read is not flagged (SPEC § Log size).
+    let left = Command::new("sh")
+        .args([
+            "-c",
+            "head -c 1025 /dev/zero | { head -c 1024 >/dev/null; wc -c; }",
+        ])
+        .output()
+        .unwrap();
+    let head_is_exact = String::from_utf8_lossy(&left.stdout).trim() == "1";
+    assert_eq!(run("000016", 1025), head_is_exact);
+}
+
 #[test]
 fn home_relative_cwds_actually_land_in_the_home_directory() {
     if Command::new("tmux").arg("-V").output().is_err() {

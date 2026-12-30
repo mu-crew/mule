@@ -14,6 +14,11 @@
 - `pi --mule` reads a file past 1 MiB in 1 MiB `serve` ranges (2 round trips
   for 1 MiB and a byte, 4 for 4 MiB) instead of 64 KiB `exec` pages (17 and 65
   jobs). With an older `mule` it still pages over `exec`.
+- `ls` and `host list` ask all configured hosts in parallel. Output order and
+  exit codes are unchanged.
+- Callers queued on a host's lock poll less often the further back they are,
+  which cuts the CPU a deep queue uses. The next caller in line still polls
+  every 5ms.
 
 ### Fixed
 
@@ -22,6 +27,8 @@
   refused, so every `pi --mule` write and edit fell back to `exec`.
 - `pi --mule` no longer takes a `stat` or `head` that could not run for a
   missing file.
+- `max_log_bytes` now bounds the disk a job's output uses, not only its log.
+  Output past the cap was written to a hidden file until the job ended.
 
 ## [0.8.3] — 2026-12-28
 

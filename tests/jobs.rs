@@ -289,7 +289,7 @@ impl Transport for HostsFake {
 }
 
 #[test]
-fn list_reports_unreachable_hosts_and_visits_live_hosts_sequentially() {
+fn list_reports_unreachable_hosts_and_visits_each_live_host_once() {
     isolate_state();
     let cfg = Config::parse(
         "[hosts.alpha]\nsocket = \"/tmp/a\"\n\
@@ -305,10 +305,121 @@ fn list_reports_unreachable_hosts_and_visits_live_hosts_sequentially() {
     assert_eq!(unreachable.len(), 1);
     assert_eq!(unreachable[0].host, "down");
     assert_eq!(unreachable[0].why, "no control master");
-    let calls = fake.scripts.lock().unwrap();
-    assert_eq!(calls.len(), 2, "one round trip for each reachable host");
-    assert_eq!(calls[0].0, "alpha");
-    assert_eq!(calls[1].0, "zulu");
+    // Hosts are asked in parallel, so only the set of calls is fixed; the
+    // answer is in config order whichever host replied first.
+    assert_eq!([&*rows[0].host, &*rows[1].host], ["alpha", "zulu"]);
+    let mut calls: Vec<_> = fake
+        .scripts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(host, _)| host.clone())
+        .collect();
+    calls.sort();
+    assert_eq!(calls, ["alpha", "zulu"], "one round trip per live host");
+}
+
+/// Replies to a listing only once `want` listings are in flight, then lets the
+/// last host in the config answer first. `h2` has no master, `h5` fails.
+struct AllAtOnce {
+    want: usize,
+    seen: Mutex<usize>,
+    arrived: std::sync::Condvar,
+}
+
+impl Transport for AllAtOnce {
+    fn run_unlocked(&self, host: &Host, _script: &str) -> anyhow::Result<Output> {
+        let mut seen = self.seen.lock().unwrap();
+        *seen += 1;
+        self.arrived.notify_all();
+        let (seen, wait) = self
+            .arrived
+            .wait_timeout_while(seen, std::time::Duration::from_secs(20), |seen| {
+                *seen < self.want
+            })
+            .unwrap();
+        drop(seen);
+        assert!(!wait.timed_out(), "{} was listed alone", host.name);
+        let place: u64 = host.name[1..].parse()?;
+        std::thread::sleep(std::time::Duration::from_millis((8 - place) * 15));
+        Ok(if host.name == "h5" {
+            Output::fail(1, "cannot list the jobs")
+        } else {
+            Output::ok(format!(
+                "{0}0001\t1\t1\t\t1\tdHJ1ZQ==\nhidden\t1\n",
+                host.name
+            ))
+        })
+    }
+
+    fn mux_op(&self, host: &Host, _op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        Ok(if host.name == "h2" {
+            Output::fail(255, "no master")
+        } else {
+            Output::ok("")
+        })
+    }
+}
+
+#[test]
+fn list_asks_every_host_at_once_and_answers_in_config_order() {
+    use mule::jobs::UnreachableKind::{Failed, NoMaster};
+    isolate_state();
+    let config: String = (0..8)
+        .map(|i| format!("[hosts.h{i}]\nsocket = \"/tmp/mule-par-{i}\"\n"))
+        .collect();
+    let cfg = Config::parse(&config).unwrap();
+    let fake = AllAtOnce {
+        want: 7,
+        seen: Mutex::default(),
+        arrived: std::sync::Condvar::new(),
+    };
+
+    let (rows, unreachable, hidden) = list(&cfg, &fake, None, false).unwrap();
+
+    let hosts: Vec<_> = rows.iter().map(|row| row.host.as_str()).collect();
+    assert_eq!(hosts, ["h0", "h1", "h3", "h4", "h6", "h7"]);
+    let down: Vec<_> = unreachable
+        .iter()
+        .map(|u| (u.host.as_str(), u.kind))
+        .collect();
+    assert_eq!(down, [("h2", NoMaster), ("h5", Failed)]);
+    assert_eq!(hidden, 6, "every host's hidden count is added up");
+}
+
+/// Fails if two listings are ever in flight on one control socket.
+struct OneSession(std::sync::atomic::AtomicBool);
+
+impl Transport for OneSession {
+    fn run_unlocked(&self, host: &Host, _script: &str) -> anyhow::Result<Output> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if host.name == "other" {
+            return Ok(Output::ok(""));
+        }
+        assert!(!self.0.swap(true, SeqCst), "two sessions on one master");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.0.store(false, SeqCst);
+        Ok(Output::ok(""))
+    }
+
+    fn mux_op(&self, _host: &Host, _op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        Ok(Output::ok(""))
+    }
+}
+
+#[test]
+fn hosts_that_share_a_master_are_not_listed_at_once() {
+    isolate_state();
+    // Two entries for one machine (say, two default_cwds) over one master:
+    // the ticket lock is per name, so only `list` can keep them apart.
+    let cfg = Config::parse(
+        "[hosts.one]\nsocket = \"/tmp/shared\"\n\
+         [hosts.other]\nsocket = \"/tmp/other\"\n\
+         [hosts.two]\nsocket = \"/tmp/shared\"\n",
+    )
+    .unwrap();
+    let (_, unreachable, _) = list(&cfg, &OneSession(Default::default()), None, false).unwrap();
+    assert!(unreachable.is_empty(), "{unreachable:?}");
 }
 
 struct FailingHostFake {
