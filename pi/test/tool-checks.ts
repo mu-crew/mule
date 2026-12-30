@@ -104,6 +104,45 @@ async function checkFindGitNewline(s: ReturnType<typeof register>) {
 	assert.match(await s.run("find", params), /(?:^|\/)a\.ts$/m, "remote find must also find the tracked file");
 }
 
+// The cap counts matches, never context, and rg is stopped once it is met.
+async function checkGrepCap(s: { run(name: string, params: Record<string, unknown>): Promise<string> }) {
+	const lines = async (params: Record<string, unknown>) => (await s.run("grep", { path: "dense", ...params })).split("\n");
+	const matches = (out: string[]) => out.filter((line) => /:\d+:/.test(line)).length;
+	for (let i = 0; i < 60; i++) put(root, `dense/f${i}.txt`, "before\nhit\nafter\nlast\nhit\n");
+	put(root, "dense/sparse.txt", "one\nrare\nthree\nrare\n");
+	assert.equal((await lines({ pattern: "hit", limit: 7 })).length, 7);
+	assert.equal((await lines({ pattern: "hit" })).length, 100, "the default cap");
+	assert.equal((await lines({ pattern: "hit", limit: 1000 })).length, 120, "under the cap, everything");
+	for (const limit of [1, 2, 7]) assert.equal(matches(await lines({ pattern: "hit", limit, context: 1 })), limit);
+	const file = join(root, "dense/sparse.txt");
+	const [one, two, three, four] = [`${file}-1-one`, `${file}:2:rare`, `${file}-3-three`, `${file}:4:rare`];
+	assert.deepEqual(await lines({ pattern: "rare", limit: 1 }), [two]);
+	assert.deepEqual(await lines({ pattern: "rare", limit: 2 }), [two, four], "exactly the cap");
+	assert.deepEqual(await lines({ pattern: "rare", limit: 3, context: 1 }), [one, two, three, four]);
+	assert.deepEqual(await lines({ pattern: "rare", limit: 1, context: 1 }), [one, two, three], "trailing context survives the cap");
+	await assert.rejects(s.run("grep", { pattern: "(" }), /regex parse error/);
+
+	// An rg with no further match never writes again, so a closed pipe alone
+	// would not end it: this one stalls after its records, then fails.
+	const shim = join(dir, "rg");
+	const pid = join(dir, "rg.pid");
+	const stall = "printf 'a\\0001-x\\na\\0002:hit\\na\\0003-y\\n'";
+	try {
+		for (const [context, want] of [[0, ["a-1-x", "a:2:hit"]], [1, ["a-1-x", "a:2:hit", "a-3-y"]]] as const) {
+			writeFileSync(shim, `#!/bin/sh\necho $$ >${quote(pid)}\n${stall}\nexec sleep 25\n`, { mode: 0o700 });
+			const started = performance.now();
+			assert.deepEqual(await lines({ pattern: "hit", limit: 1, context }), want);
+			assert.ok(performance.now() - started < 15_000, "the cap ends the search");
+			assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), "rg is stopped");
+		}
+		// Below the cap nothing is stopped, so rg's own failure still counts.
+		writeFileSync(shim, `#!/bin/sh\n${stall}\necho 'rg: gone: unreadable' >&2\nexit 2\n`, { mode: 0o700 });
+		await assert.rejects(s.run("grep", { pattern: "hit", limit: 2 }), /unreadable/);
+	} finally {
+		rmSync(shim, { force: true });
+	}
+}
+
 const jobOf = (key: string) => readFileSync(join(dir, "jobids"), "utf8").trim().split("\n").map((line) => line.split(" ")).find(([k]) => k === key)![1];
 const lastJob = () => readFileSync(join(dir, "jobids"), "utf8").trim().split("\n").at(-1)!.split(" ")[1];
 const exists = (job: string) => existsSync(join(dir, "jobs", job));
@@ -255,6 +294,7 @@ const checks = {
 		assert.doesNotMatch(grep, /:3:axb|excluded|\.git\//);
 		assert.equal(await s.run("grep", { pattern: "absent token" }), "No results");
 		assert.equal((await s.run("grep", { pattern: "A.B", literal: true, glob: "*.ts", limit: 1 })).split("\n").length, 1);
+		await checkGrepCap(s);
 		assert.deepEqual((await s.run("ls", { path: "src" })).split("\n").sort(), ["a.ts", "deep/", "excluded.txt"]);
 		assert.equal((await s.run("ls", { path: "src", limit: 1 })).split("\n").length, 1);
 		await assert.rejects(s.run("ls", { path: "missing" }));
@@ -275,7 +315,7 @@ const checks = {
 		const before = calls();
 		// One burst, as a model's parallel tool calls arrive: every call shares
 		// the one capped master, and the reads share serve's round trips.
-		const [reads, nested, added, edited, secret, linked, bash, ls, bang] = await Promise.all([
+		const [reads, nested, added, edited, secret, linked, bash, ls, bang, grep] = await Promise.all([
 			Promise.all(Array.from({ length: 12 }, (_, i) => s.run("read", { path: i % 2 ? "shared.txt" : "src/deep/b.ts" }))),
 			s.run("write", { path: "burst/dir/new.txt", content: "nested" }),
 			s.run("write", { path: "added.txt", content: "added" }),
@@ -285,7 +325,9 @@ const checks = {
 			s.run("bash", { command: "printf 'bash %s' ok" }),
 			s.run("ls", { path: "src" }),
 			s.bang("pwd -P"),
+			s.run("grep", { pattern: "A.B", literal: true, limit: 1 }),
 		]);
+		assert.match(grep, /^[^\n]+:\d+:A\.B[^\n]*$/, "a capped grep is a success over ssh");
 		reads.forEach((text, i) => assert.match(text, i % 2 ? /remote text/ : /A\.B/));
 		for (const result of [nested, added, edited, secret, linked]) assert.doesNotMatch(result, /error/i);
 		assert.equal(readFileSync(join(root, "burst/dir/new.txt"), "utf8"), "nested");
@@ -304,7 +346,7 @@ const checks = {
 		// exec only for what serve cannot do: mkdir -p and a symlink. serve
 		// keeps a mode itself.
 		assert.equal(burst.match(/^exec$/gm)?.length, 2, burst);
-		assert.equal(burst.match(/^run$/gm)?.length, 3, burst);
+		assert.equal(burst.match(/^run$/gm)?.length, 4, burst);
 		await checkFindGitNewline(s);
 
 		// Esc on a running bash: the real `mule kill` stops the remote job.
