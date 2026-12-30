@@ -87,24 +87,42 @@ function fdPattern(raw: string, path: string) {
 
 // rg -m counts per file. Count matches separately from context, recognizing
 // the numbered records after NUL-delimited paths (which can contain colons).
-// Drain rg so pipefail reports search errors, not a broken pipe.
-function capGrep(limit: number, context: number) {
-	return ` | {
+//
+// Once the cap and the last match's trailing context are out, stop rg: letting
+// it finish walked all of a 20,000-file tree for the first few files' matches.
+// Closing the pipe is not enough, since rg only notices at its next match, so
+// the left side prints its pid before it becomes rg, and the filter signals
+// that pid. macOS's bash 3.2 has no BASHPID; there an extra `sh` knows its own,
+// which costs a start (~30 ms on a busy Mac) that newer bash is spared. rg's
+// status then says nothing (143, or 0 for a broken pipe) and the answer is
+// whole, so that is success; when rg ran to its end its own status stands.
+// fd 3 keeps rg's stderr while bash's own "Terminated" notice is dropped.
+function cappedGrep(rg: string, limit: number, context: number) {
+	return `{ {
+set -- ${rg}
+[[ \${BASHPID-} ]] && echo "$BASHPID" && exec "$@"
+exec sh -c 'echo $$; exec "$@"' sh "$@"
+} 2>&3 | {
+IFS= read -r pid
+stop() { kill "$pid" 2>/dev/null; exit 3; }
 count=0 last_file= last_line=0
 while IFS= read -r -d '' file && IFS= read -r line; do
-  sep=-
-  if [[ $line =~ ^([0-9]+): ]]; then
-    (( count >= ${limit} )) && continue
-    (( count += 1 ))
-    last_file=$file last_line=\${BASH_REMATCH[1]}
-    sep=:
-  elif (( count >= ${limit} )); then
-    [[ $file == "$last_file" && $line =~ ^([0-9]+)- ]] || continue
-    (( BASH_REMATCH[1] <= last_line + ${context} )) || continue
+  n=0 sep=-
+  [[ $line =~ ^([0-9]+)([:-]) ]] && n=\${BASH_REMATCH[1]} sep=\${BASH_REMATCH[2]}
+  if (( count < ${limit} )); then
+    [[ $sep == : ]] && (( count += 1 )) && last_file=$file last_line=$n
+    printf '%s%s%s\\n' "$file" "$sep" "$line"
+  else
+    [[ $file == "$last_file" ]] && (( n <= last_line + ${context} )) || stop
+    [[ $sep != : ]] && printf '%s%s%s\\n' "$file" "$sep" "$line"
   fi
-  printf '%s%s%s\\n' "$file" "$sep" "$line"
+  (( count >= ${limit} && n >= last_line + ${context} )) && stop
 done
-}`;
+exit 0
+}
+status=("\${PIPESTATUS[@]}"); } 3>&2 2>/dev/null
+(( status[1] == 3 && (status[0] == 0 || status[0] == 141 || status[0] == 143) )) && exit 0
+exit "$(( status[1] && status[1] != 3 ? status[1] : status[0] ))"`;
 }
 
 function imageMime(data: Buffer) {
@@ -549,7 +567,8 @@ export default function (pi: ExtensionAPI) {
 			const target = (await ready()).router.remotePath(path);
 			const limit = number(params.limit, 100);
 			const lines = params.context ? number(params.context, 1) : 0;
-			return remoteSearch(id, `set -o pipefail; rg --no-config --color=never --line-number --with-filename --null --no-context-separator --hidden --no-ignore -m ${limit}${params.literal ? " -F" : ""}${params.ignoreCase ? " -i" : ""}${lines ? ` -C ${lines}` : ""}${params.glob ? ` --glob=${quote(params.glob)}` : ""} --glob '!.git' -- ${quote(params.pattern)} ${quote(target)}${capGrep(limit, lines)}`, signal, true);
+			const rg = `rg --no-config --color=never --line-number --with-filename --null --no-context-separator --hidden --no-ignore -m ${limit}${params.literal ? " -F" : ""}${params.ignoreCase ? " -i" : ""}${lines ? ` -C ${lines}` : ""}${params.glob ? ` --glob=${quote(params.glob)}` : ""} --glob '!.git' -- ${quote(params.pattern)} ${quote(target)}`;
+			return remoteSearch(id, cappedGrep(rg, limit, lines), signal, true);
 		} }));
 		pi.registerTool(tool({ ...local.find, async execute(id, params, signal, update, context) {
 			const path = params.path ?? ".";
