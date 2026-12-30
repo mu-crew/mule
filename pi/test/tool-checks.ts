@@ -135,9 +135,17 @@ async function checkGrepCap(s: { run(name: string, params: Record<string, unknow
 			assert.ok(performance.now() - started < 15_000, "the cap ends the search");
 			assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), "rg is stopped");
 		}
-		// Below the cap nothing is stopped, so rg's own failure still counts.
+		// A skipped match landing on the trailing-context boundary must still stop rg.
+		const boundary = "printf 'a\\0001:hit\\nb\\0001:hit\\nb\\0002:hit\\n'";
+		writeFileSync(shim, `#!/bin/sh\necho $$ >${quote(pid)}\n${boundary}\nexec sleep 25\n`, { mode: 0o700 });
+		const startedBoundary = performance.now();
+		assert.deepEqual(await lines({ pattern: "hit", limit: 2, context: 1 }), ["a:1:hit", "b:1:hit"]);
+		assert.ok(performance.now() - startedBoundary < 15_000, "boundary skipped match ends the search");
+		assert.throws(() => process.kill(Number(readFileSync(pid, "utf8")), 0), "rg is stopped on boundary");
+		// Below or at the cap, an actual rg exit 2 still counts as a failure.
 		writeFileSync(shim, `#!/bin/sh\n${stall}\necho 'rg: gone: unreadable' >&2\nexit 2\n`, { mode: 0o700 });
 		await assert.rejects(s.run("grep", { pattern: "hit", limit: 2 }), /unreadable/);
+		await assert.rejects(s.run("grep", { pattern: "hit", limit: 1 }), /unreadable/);
 	} finally {
 		rmSync(shim, { force: true });
 	}

@@ -100,29 +100,29 @@ function fdPattern(raw: string, path: string) {
 function cappedGrep(rg: string, limit: number, context: number) {
 	return `{ {
 set -- ${rg}
-[[ $BASHPID ]] && echo "$BASHPID" && exec "$@"
+[[ \${BASHPID-} ]] && echo "$BASHPID" && exec "$@"
 exec sh -c 'echo $$; exec "$@"' sh "$@"
 } 2>&3 | {
 IFS= read -r pid
-stop() { kill "$pid"; exit 3; }
+stop() { kill "$pid" 2>/dev/null; exit 3; }
 count=0 last_file= last_line=0
 while IFS= read -r -d '' file && IFS= read -r line; do
   n=0 sep=-
   [[ $line =~ ^([0-9]+)([:-]) ]] && n=\${BASH_REMATCH[1]} sep=\${BASH_REMATCH[2]}
   if (( count < ${limit} )); then
     [[ $sep == : ]] && (( count += 1 )) && last_file=$file last_line=$n
+    printf '%s%s%s\\n' "$file" "$sep" "$line"
   else
     [[ $file == "$last_file" ]] && (( n <= last_line + ${context} )) || stop
-    [[ $sep == : ]] && continue
+    [[ $sep != : ]] && printf '%s%s%s\\n' "$file" "$sep" "$line"
   fi
-  printf '%s%s%s\\n' "$file" "$sep" "$line"
   (( count >= ${limit} && n >= last_line + ${context} )) && stop
 done
 exit 0
 }
 status=("\${PIPESTATUS[@]}"); } 3>&2 2>/dev/null
-(( status[1] == 3 )) && exit 0
-exit "$(( status[1] ? status[1] : status[0] ))"`;
+(( status[1] == 3 && (status[0] == 0 || status[0] == 141 || status[0] == 143) )) && exit 0
+exit "$(( status[1] && status[1] != 3 ? status[1] : status[0] ))"`;
 }
 
 function imageMime(data: Buffer) {
