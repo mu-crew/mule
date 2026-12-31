@@ -330,15 +330,29 @@ test("a light command keeps Pi's timeout on a host without timeout(1)", async ()
 		assert.deepEqual([fast.status, fast.stdout, fast.stderr], [7, "out\n", "err\n"]);
 
 		// A command that ignores the signals timeout(1) would send must still
-		// be gone, and nothing of it may run on after the exit.
-		const late = join(dir, "late");
-		const started = Date.now();
-		const slow = run(`trap '' HUP TERM INT; sleep 3; touch ${late}`, 1);
-		assert.equal(slow.status, 124, slow.stderr);
-		assert.ok(Date.now() - started < 2_500, "the timeout, not the command, ended it");
-		await new Promise((resolve) => setTimeout(resolve, 3_500));
-		assert.ok(!existsSync(late), "the timed-out command ran on");
+		// be gone, and its child with it. Neither ends by itself: both wait for
+		// a release that comes only once they are seen dead, so a timer that
+		// does not fire, or misses one of them, cannot pass.
+		const at = (name: string) => join(dir, name);
+		const child = `trap '' HUP TERM INT; echo $$ > ${at("child")}; touch ${at("ready")}; until [ -e ${at("release")} ]; do sleep 0.05; done; touch ${at("late")}`;
+		const slow = () => run(`trap '' HUP TERM INT; echo $$ > ${at("leader")}; bash -c '${child.replaceAll("'", `'\\''`)}' & wait; touch ${at("late")}`, 1);
+		let ended = slow();
+		// On a machine too loaded to start two shells within the deadline, that
+		// run timed nothing out.
+		for (let i = 0; i < 4 && ended.status === 124 && !existsSync(at("ready")); i++) ended = slow();
+		assert.equal(ended.status, 124, ended.stderr);
+		assert.ok(existsSync(at("ready")), "the command started");
+		for (const who of ["leader", "child"]) {
+			const pid = readFileSync(at(who), "utf8").trim();
+			// A zombie has exited and only waits to be reaped: it runs nothing.
+			const runs = () => /^[^Z\s]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid], { encoding: "utf8" }).stdout.trim());
+			for (let i = 0; i < 100 && runs(); i++) await delay(50);
+			assert.ok(!runs(), `the timed-out command's ${who} (${pid}) runs on`);
+		}
+		writeFileSync(at("release"), "");
+		assert.ok(!existsSync(at("late")), "the timed-out command ran on");
 	} finally {
+		writeFileSync(join(dir, "release"), ""); // whatever a failed run left
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 	}
 });

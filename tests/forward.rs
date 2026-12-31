@@ -611,6 +611,32 @@ fn two_spellings_of_one_local_are_one_forward() {
         let error = Spec::parse_all(&both).unwrap_err();
         assert!(error.to_string().contains("forwarded twice"), "{error}");
     }
+
+    // `Path` calls each of these equal to `plain`. The master does not, so a
+    // same-REMOTE forward must still cancel the old spelling, and a plain
+    // unforward must undo it.
+    for alias in [
+        format!("{}/./s", dir.display()),
+        format!("{}//s", dir.display()),
+    ] {
+        assert_eq!(Path::new(&alias), plain, "or this proves nothing");
+        for undo in [false, true] {
+            let fake = Fake::new();
+            let held = master(&fake);
+            let aliased = Spec::parse(&format!("{alias}:/r")).unwrap();
+            forward(&fake, &host(), &[aliased]).unwrap();
+
+            if undo {
+                unforward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
+                assert!(held.lock().unwrap().is_empty(), "{alias}");
+            } else {
+                forward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
+                let table: Vec<_> = held.lock().unwrap().keys().cloned().collect();
+                assert_eq!(table, [wire(&plain, "/r")], "{alias}");
+                unforward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -743,36 +769,6 @@ fn a_rollback_leaves_a_forward_made_since_under_another_name_of_the_host() {
         "the other caller was told this forward is up"
     );
     assert!(read_record(&one, &first).is_some());
-}
-
-#[test]
-fn a_spelling_only_a_path_comparison_forgives_is_still_cancelled() {
-    isolate_state();
-    let dir = scratch();
-    let plain = dir.join("s");
-    // `Path` calls each of these equal to `plain`. The master does not.
-    for alias in [
-        format!("{}/./s", dir.display()),
-        format!("{}//s", dir.display()),
-    ] {
-        assert_eq!(Path::new(&alias), plain, "or this proves nothing");
-        for undo in [false, true] {
-            let fake = Fake::new();
-            let held = master(&fake);
-            let aliased = Spec::parse(&format!("{alias}:/r")).unwrap();
-            forward(&fake, &host(), &[aliased]).unwrap();
-
-            if undo {
-                unforward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
-                assert!(held.lock().unwrap().is_empty(), "{alias}");
-            } else {
-                forward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
-                let table: Vec<_> = held.lock().unwrap().keys().cloned().collect();
-                assert_eq!(table, [wire(&plain, "/r")], "{alias}");
-                unforward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
-            }
-        }
-    }
 }
 
 /// Leave a record as an older mule did, under `host`'s name by `spelling`.

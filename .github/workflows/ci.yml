@@ -20,23 +20,46 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The commit gate from AGENTS.md, on both platforms mule ships for.
+  # The commit gate from AGENTS.md, on both platforms mule ships for. Linux runs
+  # it in the Nix devShell and builds the package. macOS runs the same checks on
+  # native toolchains: Nix took about 50s of setup there before the devShell
+  # itself was fetched.
   gate:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.runner }}
+    # Counts from the runner's start, not from the queue. The slowest completed
+    # gate took 24 minutes; one that hung ran for 6 hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+
+      # -- Linux: Nix
       - uses: cachix/install-nix-action@v31
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      # Layer 3 tests invoke /usr/sbin/sshd directly, so install openssh-server
-      # on Linux. Everything else (rustc, tmux, zsh, rg, fd, procps, node 24)
-      # comes from the Nix devShell.
-      - name: Install openssh-server (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y openssh-server
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+        if: runner.os == 'Linux'
+      # Layer 3 tests invoke /usr/sbin/sshd directly, so install openssh-server
+      # on Linux. Everything else (rustc, tmux, zsh, rg, fd, procps, node)
+      # comes from the Nix devShell. tests/ls_locale.rs needs a gawk that counts
+      # characters, so a real UTF-8 locale; Nix's glibc finds the runner's only
+      # through LOCALE_ARCHIVE, and otherwise falls back to C without a word.
+      - name: Install openssh-server, gawk and a UTF-8 locale (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server gawk locales
+          sudo locale-gen en_US.UTF-8
+          echo "LOCALE_ARCHIVE=/usr/lib/locale/locale-archive" >> "$GITHUB_ENV"
+      - name: Check gawk and its locale (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          nix develop -c bash -euc '
+            gawk --version | head -n 1
+            test "$(printf "\303\251" | LC_ALL=en_US.UTF-8 gawk "{ print length(\$0) }")" = 1
+          '
       - name: Install standalone Pi (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -46,24 +69,83 @@ jobs:
       - name: Test Pi routing and tool registration (Linux)
         if: runner.os == 'Linux'
         run: nix develop -c node --test pi/routing.test.ts pi/tools.test.ts
+
+      # -- macOS: native
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        if: runner.os == 'macOS'
+        with:
+          toolchain: 1.99.1 # keep equal to rustc in the Nix devShell
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v6
+        if: runner.os == 'macOS'
+        with:
+          node-version: '26' # keep equal to nodejs in the Nix devShell
+          package-manager-cache: false
+      # `stat` must be macOS's own, and `timeout`, without which many tests in
+      # tests/serve.rs skip, is `gtimeout` in Homebrew. Two links, not coreutils'
+      # gnubin: the rest of the tools stay the ones a Mac has.
+      - name: Install test fixtures (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install tmux coreutils ripgrep fd dash gawk
+          bin="$RUNNER_TEMP/fixture-bin"
+          mkdir -p "$bin"
+          ln -s /usr/bin/stat "$bin/stat"
+          ln -s "$(brew --prefix coreutils)/bin/gtimeout" "$bin/timeout"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Check test fixtures (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustc -Vv
+          cargo -V
+          node --version
+          for tool in tmux zsh dash perl python3 which ssh ssh-keygen rg fd gawk; do
+            command -v "$tool"
+          done
+          test -x /bin/zsh
+          test -x /usr/sbin/sshd
+          tmux -V
+          ssh -V
+          timeout 5 true
+          test "$(printf eA== | base64 -d)" = x
+          test "$(command -v stat)" = "$RUNNER_TEMP/fixture-bin/stat"
+          stat -f %m . # BSD's flag for the mtime; GNU's -f means something else
+          test "$(printf '\303\251' | LC_ALL=en_US.UTF-8 gawk '{ print length($0) }')" = 1
+      - name: Test Pi routing (macOS)
+        if: runner.os == 'macOS'
+        run: node --test pi/routing.test.ts
+
       - uses: Swatinem/rust-cache@v2
         with:
-          key: stable-${{ hashFiles('flake.lock') }}
-      - name: Rust gate
+          key: ${{ runner.os == 'macOS' && 'macos-native' || format('stable-{0}', hashFiles('flake.lock')) }}
+
+      # Both test runs set MULE_REQUIRE_LAYERS: fail, rather than skip, if tmux
+      # or /usr/sbin/sshd is missing.
+      - name: Rust gate (Linux)
+        if: runner.os == 'Linux'
         env:
-          # Fail, rather than skip, if tmux or /usr/sbin/sshd is missing.
           MULE_REQUIRE_LAYERS: "1"
         run: |
           nix develop -c bash -euc '
-            if [ "$(uname)" = Darwin ]; then
-              d=$(mktemp -d)
-              ln -s /usr/bin/stat "$d/stat"
-              export PATH="$d:$PATH"
-            fi
             cargo fmt --check
             cargo clippy --all-targets --locked -- -D warnings
             cargo test --locked
           '
+      - name: Format (macOS)
+        if: runner.os == 'macOS'
+        run: cargo fmt --check
+      - name: Clippy (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MULE_REQUIRE_LAYERS: "1"
+        run: cargo test --locked
+
       - name: Check flake formatting
         if: runner.os == 'Linux'
         run: nix fmt -- --check flake.nix
@@ -75,6 +157,7 @@ jobs:
   # claim and the check cannot drift apart).
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
@@ -88,6 +171,7 @@ jobs:
   # here rather than on release day.
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31

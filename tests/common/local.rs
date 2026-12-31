@@ -38,12 +38,61 @@ pub fn isolate_state() -> &'static Path {
 /// parallel with plugin spawns.
 pub static SPAWN_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Write an executable that no fork of this process can hold open.
+///
+/// The gate covers the spawns that take its read side. It cannot cover one
+/// inside the library (`spawn_fed` forks and then waits in one call), so the
+/// bytes go through a `tee`: this process never has the file open for
+/// writing, and `tee`, which forks nothing, has exited by the return.
 pub fn write_exec(path: impl AsRef<Path>, text: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let _g = SPAWN_GATE.write().unwrap();
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    let _g = SPAWN_GATE.write().unwrap();
     let path = path.as_ref();
-    std::fs::write(path, text)?;
+    let mut tee = Command::new("tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let wrote = tee.stdin.take().expect("piped").write_all(text.as_ref());
+    let status = tee.wait()?;
+    wrote?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("tee: {status}")));
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Copy an executable to where a test will run it, under the gate's write
+/// side for the whole copy (see [`SPAWN_GATE`]). Three CI runs on Linux
+/// failed with `Text file busy` on a copy made outside it.
+pub fn copy_exec(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<u64> {
+    let _g = SPAWN_GATE.write().unwrap();
+    std::fs::copy(from, to)
+}
+
+/// The live processes (`pid`, command line) in any of the process groups
+/// `groups`, or why they could not be listed. A zombie runs nothing, so it
+/// is not one of them.
+pub fn live_in_groups(groups: &[u32]) -> Result<Vec<(u32, String)>, String> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,pgid=,stat=,command="])
+        .output()
+        .map_err(|e| format!("cannot run ps: {e}"))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(format!("ps failed: {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let group: u32 = words.next()?.parse().ok()?;
+            let stat = words.next()?;
+            (groups.contains(&group) && !stat.starts_with('Z'))
+                .then(|| (pid, words.collect::<Vec<_>>().join(" ")))
+        })
+        .collect())
 }
 
 pub fn path_executable(name: &str) -> Option<PathBuf> {
@@ -178,6 +227,26 @@ impl LocalTmux {
             .status()
             .is_ok_and(|s| s.success())
     }
+
+    /// [`pane_groups`] of this server.
+    pub fn pane_groups(&self) -> Vec<u32> {
+        pane_groups(&self.socket)
+    }
+}
+
+/// The process group of each pane on the server `socket`, none if it is down.
+/// tmux makes a pane's first process the leader of its own session, and every
+/// shell of a job stays in it.
+pub fn pane_groups(socket: &str) -> Vec<u32> {
+    let out = Command::new("tmux")
+        .args(["-L", socket, "list-panes", "-a", "-F", "#{pane_pid}"])
+        .stderr(Stdio::null())
+        .output()
+        .expect("tmux failed to spawn");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|pid| pid.trim().parse().ok())
+        .collect()
 }
 
 impl Drop for LocalTmux {
@@ -310,10 +379,8 @@ pub struct ShimHost {
 
 impl ShimHost {
     pub fn new(tag: &str) -> Self {
-        let dir = scratch(tag);
-        let state = dir.join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        let tmux = LocalTmux::new(tag);
+        let host = Self::without_ssh(tag);
+        let dir = &host.dir;
         let shim = dir.join("ssh");
         write_exec(
             &shim,
@@ -339,6 +406,24 @@ impl ShimHost {
             let _g = SPAWN_GATE.read().unwrap();
             let _ = Command::new(&shim).arg("-O").output();
         }
+        host
+    }
+
+    /// A host whose `ssh` is a link to `ssh`, a shim that names nothing of
+    /// the host's own. One file for many hosts: macOS scans each new
+    /// executable at its first run (141ms median against 14ms for a link to
+    /// one already scanned), and the fault sweeps make over a thousand hosts.
+    pub fn with_ssh(tag: &str, ssh: &Path) -> Self {
+        let host = Self::without_ssh(tag);
+        std::os::unix::fs::symlink(ssh, host.dir.join("ssh")).unwrap();
+        host
+    }
+
+    fn without_ssh(tag: &str) -> Self {
+        let dir = scratch(tag);
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let tmux = LocalTmux::new(tag);
         let config = dir.join("config.toml");
         std::fs::write(
             &config,

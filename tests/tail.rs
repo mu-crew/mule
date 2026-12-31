@@ -1,6 +1,10 @@
 mod common;
 
 use std::io::Cursor;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use common::local::isolate_state;
 
@@ -97,7 +101,9 @@ fn deferred_follow_writes_the_log_only_after_completion() {
     isolate_state();
     let fake = Fake::new();
     fake.push(reply("rc=\nalive=1", 1, b"a"));
-    fake.push(reply("rc=0\nalive=0", 2, b"b"));
+    // Done, but its log pipeline still runs: not yet.
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 1, b""));
+    fake.push(reply("rc=0\nalive=1\ndrained=1", 2, b"b"));
     fake.push(Output::ok("ab"));
     let mut out = Cursor::new(Vec::new());
 
@@ -106,7 +112,15 @@ fn deferred_follow_writes_the_log_only_after_completion() {
         0
     );
     assert_eq!(out.into_inner(), b"ab");
-    assert!(fake.scripts()[2].contains("cat"));
+    let scripts = fake.scripts();
+    assert_eq!(scripts.len(), 4, "three probes, then one read of the log");
+    let log_read = format!(
+        "cat {}/log",
+        mule::wrapper::state_dir(&"abc123".parse().unwrap())
+    );
+    for (i, script) in scripts.iter().enumerate() {
+        assert_eq!(script.contains(&log_read), i == 3, "call {i}: {script}");
+    }
 }
 
 #[test]
@@ -209,8 +223,12 @@ fn a_job_that_finishes_within_one_probe_still_prints_its_output() {
     let fake = Fake::new();
     // First probe: already done, its log pipeline still running, no bytes yet.
     fake.push(reply("rc=0\nalive=1\ndrained=0", 0, b""));
-    // The next finds them, and the log final.
-    fake.push(reply("rc=0\nalive=1\ndrained=1", 5, b"late\n"));
+    // Some bytes, then none twice: neither means the log is final.
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b"early\n"));
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b""));
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b""));
+    // The last bytes, and the log final.
+    fake.push(reply("rc=0\nalive=1\ndrained=1", 11, b"late\n"));
 
     let mut out = Vec::new();
     let code = mule::tail::follow(&fake, &host(), &"abc123".parse().unwrap(), 0, &mut out).unwrap();
@@ -218,14 +236,12 @@ fn a_job_that_finishes_within_one_probe_still_prints_its_output() {
     assert_eq!(code, 0);
     assert_eq!(
         String::from_utf8_lossy(&out),
-        "late\n",
+        "early\nlate\n",
         "output arriving with rc must not be lost"
     );
-    assert_eq!(
-        fake.scripts().len(),
-        2,
-        "read until the log is final, no further"
-    );
+    let scripts = fake.scripts();
+    assert_eq!(scripts.len(), 5, "read until the log is final, no further");
+    assert!(scripts[4].contains("tail -c +7"), "{}", scripts[4]);
 }
 
 #[test]
@@ -260,36 +276,6 @@ fn a_plain_wait_does_not_pay_for_the_terminal_read() {
 }
 
 #[test]
-fn follow_reads_until_the_log_is_final() {
-    isolate_state();
-    let fake = Fake::new();
-    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b"early\n"));
-    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b""));
-    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b""));
-    fake.push(reply("rc=0\nalive=1\ndrained=1", 11, b"late\n"));
-    let mut out = Vec::new();
-
-    let code = follow(&fake, &host(), &"abc123".parse().unwrap(), 0, &mut out).unwrap();
-
-    assert_eq!((code, out.as_slice()), (0, b"early\nlate\n".as_slice()));
-    assert!(fake.scripts()[3].contains("tail -c +7"));
-}
-
-#[test]
-fn deferred_follow_reads_the_log_only_once_it_is_final() {
-    isolate_state();
-    let fake = Fake::new();
-    fake.push(reply("rc=0\nalive=1\ndrained=0", 0, b""));
-    fake.push(reply("rc=0\nalive=1\ndrained=1", 2, b""));
-    fake.push(Output::ok("ab"));
-    let mut out = Vec::new();
-
-    let code = follow_deferred(&fake, &host(), &"abc123".parse().unwrap(), &mut out).unwrap();
-
-    assert_eq!((code, out.as_slice()), (0, b"ab".as_slice()));
-}
-
-#[test]
 fn a_log_still_held_open_ends_the_follow_at_the_bound() {
     // A job may leave a server running for good.
     isolate_state();
@@ -297,7 +283,7 @@ fn a_log_still_held_open_ends_the_follow_at_the_bound() {
     for _ in 0..200 {
         fake.push(reply("rc=0\nalive=1\ndrained=0", 0, b""));
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     // Its own host and socket: its probes would queue the other tests'.
     let held = Host {
         name: "held".into(),
@@ -308,34 +294,73 @@ fn a_log_still_held_open_ends_the_follow_at_the_bound() {
     let code = follow(&fake, &held, &"abc123".parse().unwrap(), 0, &mut Vec::new()).unwrap();
 
     assert_eq!(code, 0);
-    assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    assert!(started.elapsed() >= Duration::from_secs(5));
     assert!(fake.scripts().len() < 200, "bounded by the clock");
 }
 
 /// Another caller, queued from the first call on: the next one waits behind it.
 struct Overtaken {
     fake: Fake,
-    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Dropped, or sent to, it lets the queued caller go.
+    release: Option<Sender<()>>,
+    held: Mutex<Option<Receiver<()>>>,
+    waiter: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Overtaken {
+    fn new() -> Self {
+        let (release, held) = std::sync::mpsc::channel();
+        Self {
+            fake: Fake::new(),
+            release: Some(release),
+            held: Mutex::new(Some(held)),
+            waiter: Mutex::new(None),
+        }
+    }
+
+    /// Let the queued caller go, and wait until it has given up the lock. Not
+    /// under this host's lock: the caller may still be queued for it.
+    fn release(&mut self) {
+        drop(self.release.take());
+        if let Some(waiter) = self.waiter.lock().unwrap().take() {
+            let _ = waiter.join();
+        }
+    }
+}
+
+impl Drop for Overtaken {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl mule::transport::Transport for Overtaken {
     fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
-        if let Some(release) = self.release.lock().unwrap().take() {
+        if let Some(held) = self.held.lock().unwrap().take() {
             let lock = mule::lock::lock_path(&host.name);
             let queue = lock.clone();
-            std::thread::spawn(move || {
-                mule::lock::with_lock_at(&queue, || {
-                    let _ = release.recv_timeout(std::time::Duration::from_secs(60));
-                })
-            });
-            let queued = || {
-                std::fs::read_dir(&lock)
-                    .unwrap()
+            *self.waiter.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _ = mule::lock::with_lock_at(&queue, || {
+                    let _ = held.recv_timeout(Duration::from_secs(60));
+                });
+            }));
+            // Bounded: a ticket that never appears is a setup error to report,
+            // not a hang. The tail's own deadline has not started yet.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let queue: Vec<String> = std::fs::read_dir(&lock)?
                     .filter_map(Result::ok)
-                    .any(|e| e.file_name().to_string_lossy().starts_with("waiter."))
-            };
-            while !queued() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                if queue.iter().any(|name| name.starts_with("waiter.")) {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "test setup: no second caller queued for {} within 5s; its queue holds {queue:?}",
+                    host.name
+                );
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         self.fake.run_unlocked(host, script)
@@ -355,13 +380,9 @@ fn the_wait_for_a_finished_log_is_bounded_in_the_queue_too() {
         ..host()
     };
     let id = "abc123".parse().unwrap();
-    let (release, held) = std::sync::mpsc::channel();
-    let t = Overtaken {
-        fake: Fake::new(),
-        release: std::sync::Mutex::new(Some(held)),
-    };
+    let mut t = Overtaken::new();
     t.fake.push(reply("rc=4\nalive=1\ndrained=0", 0, b""));
-    let started = std::time::Instant::now();
+    let started = Instant::now();
 
     let code = follow(&t, &busy, &id, 0, &mut Vec::new()).unwrap();
 
@@ -371,7 +392,7 @@ fn the_wait_for_a_finished_log_is_bounded_in_the_queue_too() {
     assert_eq!(t.fake.scripts().len(), 1, "its turn never came");
 
     // The ticket it gave up holds nobody back.
-    release.send(()).unwrap();
+    t.release();
     t.fake.push(reply("rc=4\nalive=0\ndrained=1", 0, b""));
     assert_eq!(follow(&t, &busy, &id, 0, &mut Vec::new()).unwrap(), 4);
 }

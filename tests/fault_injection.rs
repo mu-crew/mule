@@ -29,13 +29,17 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
-use common::local::{ShimHost, scratch, stdout, tmux_available, wait_until};
+use common::local::{
+    ShimHost, live_in_groups, pane_groups, scratch, stdout, tmux_available, wait_until, write_exec,
+};
 
 /// Every external command a remote snippet may run. Builtins (`[`, `printf`,
 /// `read`, `case`) cannot fail this way; `test` is here for `find -exec test`.
@@ -100,7 +104,7 @@ fn shims() -> &'static Path {
                  {exec}\n"
             );
             let path = dir.join(tool);
-            std::fs::write(&path, body).unwrap();
+            write_exec(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir
@@ -109,32 +113,40 @@ fn shims() -> &'static Path {
 
 /// A host whose `ssh` numbers its remote calls when faults are on.
 fn fault_host(tag: &str) -> ShimHost {
-    let host = ShimHost::new(tag);
-    let ssh = host.dir.join("ssh");
-    // `$0` (this shim's path, under the host's dir) goes on the remote
-    // `sh`'s command line, so [`reap`] can find a script still running.
-    let gone = "{ unset MULE_FAULT_DIR MULE_FAULT_CALL; exec sh -c \"$last\" \"$0\"; }";
-    std::fs::write(
-        &ssh,
-        format!(
-        "#!/bin/sh\n\
-         for arg; do if [ \"$arg\" = -O ]; then echo 'Master running (pid=1)' >&2; exit 0; fi; done\n\
-         for last; do :; done\n\
-         if [ -n \"$MULE_FAULT_DIR\" ]; then\n\
-           F=$MULE_FAULT_DIR\n\
-           {wait_lock}\
-           c=0; if [ -f \"$F/calls\" ]; then read c < \"$F/calls\"; fi\n\
-           c=$((c + 1)); echo $c > \"$F/calls\"\n\
-           /bin/rmdir \"$F/lock\"\n\
-           max=999999; if [ -f \"$F/maxcall\" ]; then read max < \"$F/maxcall\"; fi\n\
-           if [ $c -le $max ]; then export MULE_FAULT_CALL=$c; else unset MULE_FAULT_CALL; fi\n\
-         fi\n\
-         exec sh -c \"$last\" \"$0\"\n",
-            wait_lock = lock_wait(gone),
-        ),
-    )
-    .unwrap();
-    host
+    use std::sync::OnceLock;
+    static SSH: OnceLock<PathBuf> = OnceLock::new();
+    let ssh = SSH.get_or_init(|| {
+        let ssh = scratch("fault-ssh").join("ssh");
+        // `$0` (the path it was run by: the link under the host's dir) goes on
+        // the remote `sh`'s command line, so [`reap`] can find a script still
+        // running.
+        let gone = "{ unset MULE_FAULT_DIR MULE_FAULT_CALL; exec sh -c \"$last\" \"$0\"; }";
+        write_exec(
+            &ssh,
+            format!(
+            "#!/bin/sh\n\
+             for arg; do if [ \"$arg\" = -O ]; then echo 'Master running (pid=1)' >&2; exit 0; fi; done\n\
+             for last; do :; done\n\
+             if [ -n \"$MULE_FAULT_DIR\" ]; then\n\
+               F=$MULE_FAULT_DIR\n\
+               {wait_lock}\
+               c=0; if [ -f \"$F/calls\" ]; then read c < \"$F/calls\"; fi\n\
+               c=$((c + 1)); echo $c > \"$F/calls\"\n\
+               /bin/rmdir \"$F/lock\"\n\
+               max=999999; if [ -f \"$F/maxcall\" ]; then read max < \"$F/maxcall\"; fi\n\
+               if [ $c -le $max ]; then export MULE_FAULT_CALL=$c; else unset MULE_FAULT_CALL; fi\n\
+             fi\n\
+             exec sh -c \"$last\" \"$0\"\n",
+                wait_lock = lock_wait(gone),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The scan at its first run must not count against a master check.
+        let _ = Command::new(&ssh).arg("-O").output();
+        ssh
+    });
+    ShimHost::with_ssh(tag, ssh)
 }
 
 /// The shims' wait for the fault dir's lock. Bounded, and it stops waiting
@@ -162,6 +174,10 @@ struct Fault {
     /// behind (a detached `mule rm`'s `--config`, the ssh shim, the remote
     /// `sh` it starts), so [`reap`] can find them.
     host_dir: PathBuf,
+    /// The host's tmux server, whose panes hold its jobs: not the run's to end.
+    socket: String,
+    /// [`Fault::finish`] ran: `Drop` has nothing left to wait for.
+    finished: Cell<bool>,
 }
 
 impl Fault {
@@ -176,7 +192,30 @@ impl Fault {
         Self {
             dir,
             host_dir: host.dir.clone(),
+            socket: host.tmux.socket.clone(),
+            finished: Cell::new(false),
         }
+    }
+
+    /// End the run: wait for every process it left, which a failed keyed
+    /// lease does (a detached, owner-fenced `mule rm` of its claim). Only then
+    /// are the ledger (`hit`, `stale`) and the host's state final, so this
+    /// comes before either is read. `Err` if the processes could not be seen
+    /// or one had to be killed: the state is then nobody's answer.
+    ///
+    /// Reading earlier was the flake in `keyed_lease_of_an_abandoned_claim`:
+    /// the stop's `rm -rf` had taken the claim's `key` and not yet its dir.
+    fn finish(&self) -> Result<(), String> {
+        self.finished.set(true);
+        let killed = reap(&self.host_dir, &self.socket)?;
+        if killed.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{} processes of the run never ended and were killed: {}",
+            killed.len(),
+            killed.join("; ")
+        ))
     }
 
     /// The tools run, in order.
@@ -195,11 +234,16 @@ impl Fault {
 
 impl Drop for Fault {
     // Hundreds of runs each make one: leave none behind, and no process
-    // either. The reap comes first, while the dir still exists, so a
-    // detached `mule rm` the run caused finishes its cleanup counted as it
-    // began, rather than after the dir it reports to is gone.
+    // either. For a run that ended by [`Fault::finish`] that is done. For any
+    // other the reap comes first, while the dir still exists, so a detached
+    // `mule rm` the run caused finishes its cleanup counted as it began,
+    // rather than after the dir it reports to is gone.
     fn drop(&mut self) {
-        let result = reap(&self.host_dir);
+        let result = if self.finished.get() {
+            Ok(Vec::new())
+        } else {
+            reap(&self.host_dir, &self.socket)
+        };
         let _ = std::fs::remove_dir_all(&self.dir);
         if let Err(err) = result {
             if std::thread::panicking() {
@@ -212,20 +256,22 @@ impl Drop for Fault {
 }
 
 /// Processes whose command line contains `marker` (`pid`, command line),
-/// the `ps` itself and tmux excepted. A tmux server keeps the command line
-/// of the client that started it, and a TUI dispatch's `new-session -c`
-/// names the job's dir under the host's: that server is the host's, and
-/// [`common::local::LocalTmux`] kills it with the host.
-fn processes_with(marker: &str) -> std::io::Result<Vec<(u32, String)>> {
+/// the `ps` itself and tmux excepted, or why they could not be listed. A tmux
+/// server keeps the command line of the client that started it, and a TUI
+/// dispatch's `new-session -c` names the job's dir under the host's: that
+/// server is the host's, and [`common::local::LocalTmux`] kills it with the
+/// host.
+fn processes_with(marker: &str) -> Result<Vec<(u32, String)>, String> {
     let out = Command::new("ps")
         .args(["-axww", "-o", "pid=,command="])
-        .output()?;
-    if !out.status.success() {
-        return Err(std::io::Error::other(format!(
+        .output()
+        .map_err(|e| format!("cannot run ps: {e}"))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(format!(
             "ps returned {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
-        )));
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -242,24 +288,41 @@ fn processes_with(marker: &str) -> std::io::Result<Vec<(u32, String)>> {
         .collect())
 }
 
-/// Wait up to 10s for every process naming `dir` to end -- a detached
-/// `mule rm` a failed lease spawned, a killed lease's ssh still running --
-/// then SIGKILL the rest.
-fn reap(dir: &Path) -> std::io::Result<()> {
+/// How long [`reap`] waits. A detached stop whose first master check misses
+/// mule's 2s bound on a loaded machine looks again every 5s: 10s killed one
+/// that was still going to do its work.
+const REAP_FOR: Duration = Duration::from_secs(30);
+
+/// Wait up to [`REAP_FOR`] for every process naming `dir` to end -- a
+/// detached `mule rm` a failed lease spawned, a killed lease's ssh still
+/// running -- then SIGKILL the rest. Returns what had to be killed.
+///
+/// A job in a pane of `socket` is not one of them, though a TUI job's `sh
+/// <dir>/cmd` names the host's dir too: it is the host's state, and ends with
+/// its server. Waiting for the `sleep 60` that `attach-running` attaches to
+/// cost every one of its injections the whole limit, and killed the job.
+fn reap(dir: &Path, socket: &str) -> Result<Vec<String>, String> {
     let marker = dir.display().to_string();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + REAP_FOR;
     loop {
-        let left = processes_with(&marker)?;
-        if left.is_empty() {
-            return Ok(());
+        let mut left = processes_with(&marker)?;
+        if !left.is_empty() {
+            let jobs = live_in_groups(&pane_groups(socket))?;
+            left.retain(|(pid, _)| jobs.iter().all(|(job, _)| job != pid));
         }
-        if std::time::Instant::now() >= deadline {
+        if left.is_empty() {
+            return Ok(Vec::new());
+        }
+        if Instant::now() >= deadline {
             for (pid, _) in &left {
                 let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
             }
-            return Ok(());
+            return Ok(left
+                .into_iter()
+                .map(|(pid, c)| format!("{pid} {}", c.chars().take(200).collect::<String>()))
+                .collect());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -267,10 +330,10 @@ fn reap(dir: &Path) -> std::io::Result<()> {
 /// (its path is under the shim dir) or anything naming a fault host's dir
 /// (`mule-fi-*` of this pid). Waits out a short grace first, since a shim
 /// that just ran may still be exiting; kills what survives it.
-fn strays() -> std::io::Result<Vec<String>> {
+fn strays() -> Result<Vec<String>, String> {
     let pid = std::process::id();
     let shims = shims().display().to_string();
-    let find = || -> std::io::Result<_> {
+    let find = || -> Result<Vec<(u32, String)>, String> {
         let mut found = processes_with(&shims)?;
         found.extend(
             processes_with("/mule-fi-")?
@@ -279,8 +342,8 @@ fn strays() -> std::io::Result<Vec<String>> {
         );
         Ok(found)
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !find()?.is_empty() && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while find().map_or(true, |left| !left.is_empty()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
     let left = find()?;
@@ -341,11 +404,11 @@ fn mule_for(host: &ShimHost, fault: &Fault, args: &[&str], limit: Duration) -> O
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + limit;
+    let deadline = Instant::now() + limit;
     let window = std::fs::read_to_string(fault.dir.join("maxcall"))
         .ok()
         .and_then(|max| max.trim().parse::<usize>().ok());
-    while std::time::Instant::now() < deadline {
+    while Instant::now() < deadline {
         if child.try_wait().unwrap().is_some() {
             break;
         }
@@ -367,11 +430,16 @@ fn mule_for(host: &ShimHost, fault: &Fault, args: &[&str], limit: Duration) -> O
 
 /// Run mule with the shims first on PATH and `fault` on.
 fn mule_with(host: &ShimHost, fault: &Fault, args: &[&str]) -> Output {
+    mule_on(&host.path_env(Some(shims())), host, fault, args)
+}
+
+/// [`mule_with`], on another `PATH`.
+fn mule_on(path: &str, host: &ShimHost, fault: &Fault, args: &[&str]) -> Output {
     retried(
         || {
             let mut command = host.command(args);
             command
-                .env("PATH", host.path_env(Some(shims())))
+                .env("PATH", path)
                 .env("MULE_FAULT_DIR", &fault.dir)
                 .stdin(Stdio::null());
             command
@@ -388,6 +456,17 @@ fn key_of(host: &ShimHost, id: &str) -> Option<String> {
     std::fs::read_to_string(host.jobs().join(id).join("key"))
         .ok()
         .map(|k| k.trim().to_string())
+}
+
+/// Every job dir and the key it holds, read once.
+fn keys(host: &ShimHost) -> BTreeMap<String, Option<String>> {
+    jobs(host)
+        .into_iter()
+        .map(|id| {
+            let key = key_of(host, &id);
+            (id, key)
+        })
+        .collect()
 }
 
 fn run_ok(host: &ShimHost, args: &[&str]) -> String {
@@ -459,6 +538,10 @@ impl Drop for Serial {
 /// A scenario: build a host's state, then check one verb run against it.
 struct Scenario {
     name: &'static str,
+    /// The verb only reads, so one fixture serves all of a worker's
+    /// injections: see [`Fixture::unchanged`]. Its jobs must then outlive the
+    /// whole sweep ([`KEEP`]).
+    reads: bool,
     /// Kill the verb after this long: for a lease that rightly holds on.
     hold_for: Option<Duration>,
     /// Remote calls to inject in (a lease runs on; its first calls decide).
@@ -490,7 +573,6 @@ const SCENARIOS: &[&str] = &[
     "rm-done-batch",
     "run-key",
     "run-key-new",
-    "run-key-new-strict",
     "run-tui-key-wd",
     "lease-existing",
     "lease-hold",
@@ -530,8 +612,147 @@ fn json(out: &Output) -> Option<serde_json::Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// The command of a session a fixture keeps for its whole sweep. The server's
+/// end releases it ([`Fixture::retire`]); the half hour only bounds what a
+/// killed test run leaves behind.
+const KEEP: &str = "sleep 1800";
+
+/// A job tree and the sessions beside it: what a verb that only reads must
+/// leave as it was. Per path, its mtime and its content (a link's target).
+#[derive(PartialEq)]
+struct State {
+    files: BTreeMap<PathBuf, (SystemTime, Vec<u8>)>,
+    sessions: BTreeSet<String>,
+}
+
+/// A scenario's host as its setup left it, and the verb's arguments there.
+struct Fixture {
+    host: ShimHost,
+    ids: Vec<String>,
+    args: Vec<String>,
+}
+
+impl Fixture {
+    fn new(scenario: &Scenario, tag: &str) -> Self {
+        let host = fault_host(&format!("fi-{}-{tag}", scenario.name));
+        let ids = (scenario.setup)(&host);
+        if scenario.reads {
+            // A job's log appears just after its session: part of the state
+            // every later run is compared with.
+            for id in &ids {
+                if host.tmux.has_session(&format!("mule-{id}")) {
+                    wait_until("the log", 10, || host.jobs().join(id).join("log").exists());
+                }
+            }
+        }
+        let args = (scenario.verb)(&ids);
+        Self { host, ids, args }
+    }
+
+    fn run(&self, scenario: &Scenario, fault: &Fault) -> Output {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        match scenario.hold_for {
+            Some(limit) => mule_for(&self.host, fault, &args, limit),
+            None => mule_with(&self.host, fault, &args),
+        }
+    }
+
+    /// Run the verb with no fault: `Err` unless it is the scenario's success.
+    fn sound(&self, scenario: &Scenario) -> Result<(), String> {
+        let fault = Fault::new(&self.host, None, scenario.max_call);
+        let out = self.run(scenario, &fault);
+        fault
+            .finish()
+            .and_then(|()| (scenario.baseline)(&self.host, &self.ids, &out))
+            .map_err(|why| {
+                format!(
+                    "{}: an unfaulted run on a worker's fixture: {why}\n    stdout: {}\n    stderr: {}",
+                    scenario.name,
+                    stdout(&out),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )
+            })
+    }
+
+    fn state(&self) -> State {
+        fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, (SystemTime, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let content = if meta.is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap();
+                    target.into_os_string().into_encoded_bytes()
+                } else if meta.is_dir() {
+                    walk(&path, files);
+                    Vec::new()
+                } else {
+                    std::fs::read(&path).unwrap()
+                };
+                files.insert(path, (meta.modified().unwrap(), content));
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(&self.host.jobs(), &mut files);
+        let out = self
+            .host
+            .tmux
+            .command(&["list-sessions", "-F", "#{session_name}"])
+            .output()
+            .unwrap();
+        State {
+            files,
+            sessions: String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    /// `Err`, naming what differs, unless the state is still `before`.
+    fn unchanged(&self, before: &State) -> Result<(), String> {
+        let now = self.state();
+        if now == *before {
+            return Ok(());
+        }
+        let paths: BTreeSet<_> = before.files.keys().chain(now.files.keys()).collect();
+        let changed: Vec<_> = paths
+            .into_iter()
+            .filter(|path| before.files.get(*path) != now.files.get(*path))
+            .collect();
+        Err(format!(
+            "a verb that only reads changed its host: files {changed:?}, sessions {:?} -> {:?}",
+            before.sessions, now.sessions
+        ))
+    }
+
+    /// End the sessions this fixture kept alive, and see their processes gone.
+    fn retire(self) -> Result<(), String> {
+        let panes = self.host.tmux.pane_groups();
+        let _ = self
+            .host
+            .tmux
+            .command(&["kill-server"])
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = live_in_groups(&panes)?;
+            if left.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                for (pid, _) in &left {
+                    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                }
+                return Err(format!("a fixture's jobs outlived its server: {left:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// Enumerate, then inject every mode at every command; panic listing every
-/// broken run. Prints the count, for the record.
+/// broken run. Prints the counts, for the record.
 fn exercise(scenario: &Scenario) {
     if !tmux_available() {
         eprintln!("skipping: tmux is not on PATH");
@@ -550,15 +771,58 @@ fn exercise(scenario: &Scenario) {
         return;
     }
     let _one_at_a_time = serial();
-    let host = fault_host(&format!("fi-{}-enum", scenario.name));
-    let ids = (scenario.setup)(&host);
-    let args = (scenario.verb)(&ids);
-    let fault = Fault::new(&host, None, scenario.max_call);
-    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-    let base = match scenario.hold_for {
-        Some(limit) => mule_for(&host, &fault, &args_ref, limit),
-        None => mule_with(&host, &fault, &args_ref),
-    };
+    let started = Instant::now();
+    let count = enumerate(scenario);
+
+    let mut cases: Vec<(usize, &str)> = (1..=count)
+        .flat_map(|n| MODES.iter().map(move |mode| (n, *mode)))
+        .collect();
+    let only = selected.flatten();
+    if let Some((n, mode)) = &only {
+        assert!(
+            *n <= count,
+            "MULE_FI_CASE: {} has commands 1..={count}, not {n}",
+            scenario.name
+        );
+        cases.retain(|case| case == &(*n, mode.as_str()));
+    }
+    let only = only.is_some();
+    let failures = std::sync::Mutex::new(Vec::new());
+    let setups = AtomicUsize::new(1); // the enumeration's
+    std::thread::scope(|scope| {
+        for chunk in cases.chunks(cases.len().div_ceil(4)) {
+            let (failures, setups) = (&failures, &setups);
+            scope.spawn(move || {
+                for why in sweep(scenario, chunk, only, setups) {
+                    failures.lock().unwrap().push(why);
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    eprintln!(
+        "HARNESS {} injections={} setups={} secs={:.1}",
+        scenario.name,
+        cases.len(),
+        setups.into_inner(),
+        started.elapsed().as_secs_f64()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} failures in {} injections:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+/// The unfaulted run: how many commands the verb runs, once it is seen to be
+/// the scenario's success.
+fn enumerate(scenario: &Scenario) -> usize {
+    let fixture = Fixture::new(scenario, "enum");
+    let fault = Fault::new(&fixture.host, None, scenario.max_call);
+    let base = fixture.run(scenario, &fault);
+    let finished = fault.finish();
     let tools = fault.log();
     let count = tools.len();
     eprintln!(
@@ -577,7 +841,10 @@ fn exercise(scenario: &Scenario) {
     if fixture_timeout(&base) {
         broken("lost the fake master: a harness failure".into());
     }
-    if let Err(why) = (scenario.baseline)(&host, &ids, &base) {
+    if let Err(why) = finished {
+        broken(format!("did not end: {why}"));
+    }
+    if let Err(why) = (scenario.baseline)(&fixture.host, &fixture.ids, &base) {
         broken(format!("did not succeed: {why}"));
     }
     // A lease that rightly holds on must still be holding when the harness
@@ -598,88 +865,108 @@ fn exercise(scenario: &Scenario) {
         }
     }
     assert!(count > 0, "{}: enumerated no commands", scenario.name);
-
-    let mut cases: Vec<(usize, &str)> = (1..=count)
-        .flat_map(|n| MODES.iter().map(move |mode| (n, *mode)))
-        .collect();
-    let only = selected.flatten();
-    if let Some((n, mode)) = &only {
-        assert!(
-            *n <= count,
-            "MULE_FI_CASE: {} has commands 1..={count}, not {n}",
-            scenario.name
-        );
-        cases.retain(|case| case == &(*n, mode.as_str()));
+    drop(fault);
+    if scenario.reads
+        && let Err(why) = fixture.retire()
+    {
+        panic!("{}: {why}", scenario.name);
     }
-    let only = only.is_some();
-    let failures = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for chunk in cases.chunks(cases.len().div_ceil(4)) {
-            let failures = &failures;
-            scope.spawn(move || {
-                for &(n, mode) in chunk {
-                    // A run that took a shorter path than the enumeration
-                    // (fewer commands) never reaches a late injection: run it
-                    // again on a fresh setup, so every point is tested.
-                    let mut attempt = 0;
-                    let (host, ids, out, hit, fault) = loop {
-                        attempt += 1;
-                        let host =
-                            fault_host(&format!("fi-{}-{n}-{mode}-{attempt}", scenario.name));
-                        let ids = (scenario.setup)(&host);
-                        let args = (scenario.verb)(&ids);
-                        let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-                        let fault = Fault::new(&host, Some((n, mode)), scenario.max_call);
-                        let out = match scenario.hold_for {
-                            Some(limit) => mule_for(&host, &fault, &args_ref, limit),
-                            None => mule_with(&host, &fault, &args_ref),
-                        };
-                        let hit = fault.hit();
-                        if !hit.is_empty() || attempt == 3 {
-                            break (host, ids, out, hit, fault);
-                        }
-                    };
-                    if only {
-                        eprintln!(
-                            "CASE log:\n{}\nstderr: {}",
-                            std::fs::read_to_string(fault.dir.join("log")).unwrap_or_default(),
-                            String::from_utf8_lossy(&out.stderr)
-                        );
+    count
+}
+
+/// One worker's injections, in order, and why each broken one is broken.
+///
+/// A scenario that only reads keeps one fixture for all of them, seen sound
+/// before the first and after the last, and compared after each. Any other
+/// gets a fresh one per run, as does a run after one that changed the kept
+/// fixture. The fault dir, and so the ledger, is each run's own either way.
+fn sweep(
+    scenario: &Scenario,
+    cases: &[(usize, &str)],
+    only: bool,
+    setups: &AtomicUsize,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut kept: Option<(Fixture, State)> = None;
+    for &(n, mode) in cases {
+        // A run that took a shorter path than the enumeration (fewer
+        // commands) never reaches a late injection: run it again on a fresh
+        // setup, so every point is tested.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (fixture, before) = match kept.take() {
+                Some((fixture, before)) => (fixture, Some(before)),
+                None => {
+                    setups.fetch_add(1, Ordering::Relaxed);
+                    let fixture = Fixture::new(scenario, &format!("{n}-{mode}-{attempt}"));
+                    let before = scenario.reads.then(|| fixture.state());
+                    if scenario.reads
+                        && let Err(why) = fixture.sound(scenario)
+                    {
+                        failures.push(why);
                     }
-                    let verdict = if fixture_timeout(&out) {
-                        // Retried already: still no master is the fixture's
-                        // failure, and this case tested nothing.
-                        Err("harness: the fake master's check timed out".into())
-                    } else if hit.is_empty() {
-                        // The scenario ran fewer commands this time: say so,
-                        // rather than pass a run that injected nothing.
-                        Err(format!("injection {n} was never reached"))
-                    } else if fault.dir.join("stale").exists() {
-                        Err("a shim's wait for the fault lock timed out".into())
-                    } else {
-                        (scenario.check)(&host, &ids, &out)
-                    };
-                    if let Err(why) = verdict {
-                        failures.lock().unwrap().push(format!(
-                            "{} #{n} {mode} ({}): {why}\n    stdout: {}\n    stderr: {}",
-                            scenario.name,
-                            hit.trim(),
-                            stdout(&out),
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ));
-                    }
+                    (fixture, before)
                 }
-            });
+            };
+            let fault = Fault::new(&fixture.host, Some((n, mode)), scenario.max_call);
+            let out = fixture.run(scenario, &fault);
+            let finished = fault.finish();
+            let hit = fault.hit();
+            let mut verdict = if fixture_timeout(&out) {
+                // Retried already: still no master is the fixture's
+                // failure, and this case tested nothing.
+                Err("harness: the fake master's check timed out".into())
+            } else if hit.is_empty() {
+                if attempt < 3 {
+                    continue;
+                }
+                // The scenario ran fewer commands this time: say so,
+                // rather than pass a run that injected nothing.
+                Err(format!("injection {n} was never reached"))
+            } else if fault.dir.join("stale").exists() {
+                Err("a shim's wait for the fault lock timed out".into())
+            } else {
+                finished.and_then(|()| (scenario.check)(&fixture.host, &fixture.ids, &out))
+            };
+            if only {
+                eprintln!(
+                    "CASE log:\n{}\nstderr: {}\nkeys: {:?}",
+                    std::fs::read_to_string(fault.dir.join("log")).unwrap_or_default(),
+                    String::from_utf8_lossy(&out.stderr),
+                    keys(&fixture.host)
+                );
+            }
+            drop(fault);
+            if let Some(before) = before {
+                match fixture.unchanged(&before) {
+                    Ok(()) => kept = Some((fixture, before)),
+                    // Whatever the answer was, the next run needs a new host.
+                    Err(why) => verdict = verdict.and(Err(why)),
+                }
+            }
+            if let Err(why) = verdict {
+                failures.push(format!(
+                    "{} #{n} {mode} ({}): {why}\n    stdout: {}\n    stderr: {}",
+                    scenario.name,
+                    hit.trim(),
+                    stdout(&out),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            break;
         }
-    });
-    let failures = failures.into_inner().unwrap();
-    assert!(
-        failures.is_empty(),
-        "{} of {} injections broke the discipline:\n{}",
-        failures.len(),
-        cases.len(),
-        failures.join("\n")
-    );
+    }
+    if let Some((fixture, before)) = kept {
+        let last = fixture
+            .sound(scenario)
+            .and_then(|()| fixture.unchanged(&before))
+            .and_then(|()| fixture.retire());
+        if let Err(why) = last {
+            failures.push(why);
+        }
+    }
+    failures
 }
 
 // -- checks ---------------------------------------------------------------------
@@ -801,10 +1088,11 @@ fn poll_check(host: &ShimHost, ids: &[String], out: &Output) -> Result<(), Strin
 fn poll_of_a_running_job() {
     exercise(&Scenario {
         name: "poll-running",
+        reads: true,
         baseline: |_, _, out| polled_as(out, "running"),
         hold_for: None,
         max_call: None,
-        setup: |h| vec![running(h, &["run", "--quiet", "sleep 60"])],
+        setup: |h| vec![running(h, &["run", "--quiet", KEEP])],
         verb: poll_verb,
         check: poll_check,
     });
@@ -814,6 +1102,7 @@ fn poll_of_a_running_job() {
 fn poll_of_a_done_job() {
     exercise(&Scenario {
         name: "poll-done",
+        reads: true,
         baseline: |_, _, out| {
             polled_as(out, "done")?;
             match json(out).map(|v| v["rc"].clone()) {
@@ -833,6 +1122,7 @@ fn poll_of_a_done_job() {
 fn poll_of_an_orphan() {
     exercise(&Scenario {
         name: "poll-orphan",
+        reads: true,
         baseline: |_, _, out| polled_as(out, "orphan"),
         hold_for: None,
         max_call: None,
@@ -842,7 +1132,7 @@ fn poll_of_an_orphan() {
             std::fs::write(d.join("cmd"), "sleep 1\n").unwrap();
             // A server for list-sessions to answer from.
             h.tmux
-                .command(&["new-session", "-d", "-s", "keeper", "sleep 60"])
+                .command(&["new-session", "-d", "-s", "keeper", KEEP])
                 .status()
                 .unwrap();
             vec!["0f0f01".into()]
@@ -857,13 +1147,14 @@ fn poll_of_a_missing_job_with_a_live_watchdog() {
     // Round 1's grep finding: absence of `mule-` and `watch-` must be seen.
     exercise(&Scenario {
         name: "poll-missing",
+        reads: true,
         baseline: |_, _, out| polled_as(out, "missing"),
         hold_for: None,
         max_call: None,
         setup: |h| {
             std::fs::create_dir_all(h.jobs()).unwrap();
             h.tmux
-                .command(&["new-session", "-d", "-s", "keeper", "sleep 60"])
+                .command(&["new-session", "-d", "-s", "keeper", KEEP])
                 .status()
                 .unwrap();
             vec!["0e0e01".into()]
@@ -877,9 +1168,9 @@ fn poll_of_a_missing_job_with_a_live_watchdog() {
 
 fn ls_setup(h: &ShimHost) -> Vec<String> {
     vec![
-        running(h, &["run", "--quiet", "--key", "mu.a", "sleep 60"]),
+        running(h, &["run", "--quiet", "--key", "mu.a", KEEP]),
         finished(h, &["run", "--quiet", "--key", "mu.b", "exit 2"]),
-        running(h, &["run", "--quiet", "sleep 60"]),
+        running(h, &["run", "--quiet", KEEP]),
     ]
 }
 
@@ -892,6 +1183,7 @@ fn ls_check(host: &ShimHost, ids: &[String], out: &Output) -> Result<(), String>
 fn ls_plain() {
     exercise(&Scenario {
         name: "ls",
+        reads: true,
         baseline: |_, ids, out| listed(out, &ids.iter().collect::<Vec<_>>()),
         hold_for: None,
         max_call: None,
@@ -905,6 +1197,7 @@ fn ls_plain() {
 fn ls_key_prefix() {
     exercise(&Scenario {
         name: "ls-key-prefix",
+        reads: true,
         baseline: |_, ids, out| listed(out, &[&ids[0], &ids[1]]),
         hold_for: None,
         max_call: None,
@@ -925,6 +1218,7 @@ fn ls_key_prefix() {
 fn ls_running_key_prefix() {
     exercise(&Scenario {
         name: "ls-running-key-prefix",
+        reads: true,
         baseline: |_, ids, out| listed(out, &[&ids[0]]),
         hold_for: None,
         max_call: None,
@@ -950,6 +1244,7 @@ fn prune_in_a_dispatch() {
     // unkeyed done job and an old orphan may go (prune's job).
     exercise(&Scenario {
         name: "prune",
+        reads: false,
         baseline: |host, ids, out| {
             // Prune ran: the old unkeyed done job and the old orphan are
             // gone, leaving the three kept and the new job.
@@ -999,6 +1294,7 @@ fn prune_in_a_dispatch() {
 fn rm_done_never_deletes_what_it_may_not() {
     exercise(&Scenario {
         name: "rm-done-batch",
+        reads: false,
         baseline: |host, ids, out| {
             exited(out, 0)?;
             let now = jobs(host);
@@ -1057,6 +1353,7 @@ fn rm_check(_: &ShimHost, _: &[String], out: &Output) -> Result<(), String> {
 fn rm_of_a_running_job() {
     exercise(&Scenario {
         name: "rm-running",
+        reads: false,
         baseline: rm_baseline,
         hold_for: None,
         max_call: None,
@@ -1078,6 +1375,7 @@ fn rm_baseline(host: &ShimHost, ids: &[String], out: &Output) -> Result<(), Stri
 fn rm_of_a_done_job() {
     exercise(&Scenario {
         name: "rm-done",
+        reads: false,
         baseline: rm_baseline,
         hold_for: None,
         max_call: None,
@@ -1118,6 +1416,7 @@ fn no_second_job(host: &ShimHost, ids: &[String], out: &Output) -> Result<(), St
 fn run_key_of_an_existing_key() {
     exercise(&Scenario {
         name: "run-key",
+        reads: false,
         baseline: |host, ids, out| {
             exited(out, 0)?;
             match stdout(out) == ids[0] && jobs(host).len() == 1 {
@@ -1145,6 +1444,7 @@ fn run_key_of_an_existing_key() {
 fn run_key_of_a_new_key() {
     exercise(&Scenario {
         name: "run-key-new",
+        reads: false,
         baseline: |host, _, out| {
             exited(out, 0)?;
             match holders(host, "mu.new") {
@@ -1179,6 +1479,26 @@ fn run_key_of_a_new_key() {
             if out.status.success() && !holders.contains(&printed) {
                 return Err(format!("printed {printed}, which does not hold the key"));
             }
+            // A failed dispatch may leave its holder only in doubt. One left
+            // as a definite orphan (or missing) would answer the key's next
+            // `run` with a job that never ran.
+            if !out.status.success() {
+                for id in &holders {
+                    let none = Fault::new(host, None, Some(0));
+                    let polled = mule_with(host, &none, &["poll", id, "--json"]);
+                    let state = json(&polled).map(|v| v["state"].clone());
+                    if polled.status.code() != Some(0)
+                        || !state.is_some_and(|s| s == "unknown" || s == "running")
+                    {
+                        return Err(format!(
+                            "failed run --key left holder {id}, whose poll exited {:?}: {} {}",
+                            polled.status.code(),
+                            stdout(&polled),
+                            String::from_utf8_lossy(&polled.stderr).trim()
+                        ));
+                    }
+                }
+            }
             Ok(())
         },
     });
@@ -1212,6 +1532,7 @@ fn keyed_lease_of_an_existing_key() {
     // and name only that job.
     exercise(&Scenario {
         name: "lease-existing",
+        reads: false,
         baseline: |host, ids, out| lease_ran(host, &ids[1], out, None),
         hold_for: None,
         max_call: Some(3),
@@ -1246,6 +1567,7 @@ fn keyed_lease_through_its_first_hold_tick() {
     // the job's code, never with a state it could not read.
     exercise(&Scenario {
         name: "lease-hold",
+        reads: false,
         baseline: |host, ids, out| lease_ran(host, &ids[1], out, None),
         hold_for: None,
         max_call: Some(4),
@@ -1276,6 +1598,7 @@ fn keyed_lease_of_a_new_key() {
     // for the key, and its job file names that job or nothing.
     exercise(&Scenario {
         name: "lease-new",
+        reads: false,
         baseline: |host, ids, out| lease_ran(host, &ids[0], out, None),
         hold_for: None,
         max_call: Some(2),
@@ -1285,9 +1608,6 @@ fn keyed_lease_of_a_new_key() {
         },
         verb: |ids| lease_verb(&ids[0]),
         check: |host, ids, _| {
-            // A failed dispatch's detached `rm` may still be removing the
-            // claim; let it.
-            std::thread::sleep(Duration::from_millis(300));
             let made: Vec<_> = jobs(host).into_iter().collect();
             if made.len() > 1 {
                 return Err(format!("two jobs: {made:?}"));
@@ -1409,6 +1729,7 @@ fn an_unreadable_key_is_refused_with_running_too() {
 fn r3_ls_all_with_uname() {
     exercise(&Scenario {
         name: "ls-all",
+        reads: true,
         baseline: |_, ids, out| listed(out, &ids.iter().collect::<Vec<_>>()),
         hold_for: None,
         max_call: None,
@@ -1426,6 +1747,7 @@ fn r3_ls_all_with_uname() {
 fn r3_attach_of_a_running_job() {
     exercise(&Scenario {
         name: "attach-running",
+        reads: false,
         baseline: |_, ids, out| {
             // Attached and held to the job's end: `sleep 60` exits 0.
             exited(out, 0)?;
@@ -1464,6 +1786,7 @@ fn r3_attach_of_a_running_job() {
 fn r3_exec_no_detach() {
     exercise(&Scenario {
         name: "exec-no-detach",
+        reads: false,
         baseline: |host, _, out| {
             exited(out, 0)?;
             let err = String::from_utf8_lossy(&out.stderr);
@@ -1511,63 +1834,10 @@ fn r3_exec_no_detach() {
 }
 
 #[test]
-fn r3_run_key_new_never_poisons_key_with_unstarted_orphan() {
-    exercise(&Scenario {
-        name: "run-key-new-strict",
-        baseline: |host, _, out| {
-            exited(out, 0)?;
-            match holders(host, "mu.new") {
-                held if held == [stdout(out)] => Ok(()),
-                held => Err(format!("printed {}, key held by {held:?}", stdout(out))),
-            }
-        },
-        hold_for: None,
-        max_call: None,
-        setup: |h| {
-            vec![running(
-                h,
-                &["run", "--quiet", "--key", "mu.other", "sleep 60"],
-            )]
-        },
-        verb: |_| {
-            vec![
-                "run".into(),
-                "--quiet".into(),
-                "--key".into(),
-                "mu.new".into(),
-                "sleep 60".into(),
-            ]
-        },
-        check: |host, ids, out| {
-            kept(host, ids)?;
-            let holders = holders(host, "mu.new");
-            if holders.len() > 1 {
-                return Err(format!("two jobs hold the key: {holders:?}"));
-            }
-            if !out.status.success() {
-                for h_id in &holders {
-                    let none = Fault::new(host, None, Some(0));
-                    let polled = mule_with(host, &none, &["poll", h_id, "--json"]);
-                    if let Some(v) = json(&polled)
-                        && v["state"] != "unknown"
-                        && v["state"] != "running"
-                    {
-                        return Err(format!(
-                            "failed run --key left holder {h_id} in definite state {}",
-                            v["state"]
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        },
-    });
-}
-
-#[test]
 fn r3_run_tui_key_new_and_watchdog() {
     exercise(&Scenario {
         name: "run-tui-key-wd",
+        reads: false,
         baseline: |host, _, out| {
             exited(out, 0)?;
             match holders(host, "mu.tui") {
@@ -1699,45 +1969,123 @@ fn here() -> String {
     mule::claimer::local_host().expect("a host name")
 }
 
+/// The claimer is gone (same host, pid dead), no session: the lease rolls
+/// the claim back and dispatches once. Injected anywhere in the claim,
+/// the claim state, the rollback, the second claim or the dispatch, it
+/// makes at most one job for the key, and names that job or nothing.
+const ABANDONED_CLAIM: Scenario = Scenario {
+    name: "lease-abandoned",
+    reads: false,
+    baseline: |host, ids, out| lease_ran(host, &ids[0], out, Some(ABANDONED)),
+    hold_for: None,
+    max_call: Some(5),
+    setup: |h| {
+        let claimer = mule::claimer::Claimer {
+            pid: common::local::dead_pid(),
+            host: here(),
+            start: "Thu Jan  1 00:00:00 1970".into(),
+        };
+        common::local::claim_by(h, ABANDONED, "mu.lease", &claimer);
+        vec![h.dir.join("w.job").display().to_string()]
+    },
+    verb: |ids| lease_verb(&ids[0]),
+    check: |host, ids, _| {
+        let made = keys(host);
+        let holders: Vec<_> = made
+            .iter()
+            .filter(|(_, key)| key.as_deref() == Some("mu.lease"))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if holders.len() > 1 {
+            return Err(format!("two jobs hold the key: {holders:?}"));
+        }
+        if let Ok(named) = std::fs::read_to_string(&ids[0])
+            && !holders.contains(&named.trim())
+            && made.contains_key(named.trim())
+        {
+            return Err(format!(
+                "job file names {}, not the key's job",
+                named.trim()
+            ));
+        }
+        Ok(())
+    },
+};
+
+/// The abandoned claim's id.
+const ABANDONED: &str = "0c1a1d";
+
 #[test]
 fn keyed_lease_of_an_abandoned_claim() {
-    // The claimer is gone (same host, pid dead), no session: the lease rolls
-    // the claim back and dispatches once. Injected anywhere in the claim,
-    // the claim state, the rollback, the second claim or the dispatch, it
-    // makes at most one job for the key, and names that job or nothing.
-    exercise(&Scenario {
-        name: "lease-abandoned",
-        baseline: |host, ids, out| lease_ran(host, &ids[0], out, Some("0c1a1d")),
-        hold_for: None,
-        max_call: Some(5),
-        setup: |h| {
-            let claimer = mule::claimer::Claimer {
-                pid: common::local::dead_pid(),
-                host: here(),
-                start: "Thu Jan  1 00:00:00 1970".into(),
-            };
-            common::local::claim_by(h, "0c1a1d", "mu.lease", &claimer);
-            vec![h.dir.join("w.job").display().to_string()]
-        },
-        verb: |ids| lease_verb(&ids[0]),
-        check: |host, ids, _| {
-            std::thread::sleep(Duration::from_millis(300));
-            let holders = holders(host, "mu.lease");
-            if holders.len() > 1 {
-                return Err(format!("two jobs hold the key: {holders:?}"));
-            }
-            if let Ok(named) = std::fs::read_to_string(&ids[0])
-                && !holders.iter().any(|id| id == named.trim())
-                && jobs(host).contains(named.trim())
-            {
-                return Err(format!(
-                    "job file names {}, not the key's job",
-                    named.trim()
-                ));
-            }
-            Ok(())
-        },
-    });
+    exercise(&ABANDONED_CLAIM);
+}
+
+#[test]
+fn a_detached_stop_ends_before_its_claim_is_judged() {
+    // The race behind that sweep's one recorded failure (`lease-abandoned:31:
+    // partial`), held open: a dispatch that fails on its key search leaves a
+    // detached stop, whose `rm -rf` takes the claim's `key` before its dir.
+    // Between the two the job file names a dir without the key, which the
+    // check must refuse; once the run is finished there is nothing to refuse.
+    if !tmux_available() {
+        eprintln!("skipping: tmux is not on PATH");
+        return;
+    }
+    let _one_at_a_time = serial();
+    let scenario = &ABANDONED_CLAIM;
+    let find = {
+        let fixture = Fixture::new(scenario, "stop-enum");
+        let fault = Fault::new(&fixture.host, None, scenario.max_call);
+        fixture.run(scenario, &fault);
+        fault.finish().unwrap();
+        // `<n> <call> <tool>`: the dispatch is the window's last call.
+        let log = std::fs::read_to_string(fault.dir.join("log")).unwrap();
+        log.lines()
+            .filter_map(|line| line.strip_suffix(" 5 find"))
+            .next_back()
+            .expect("the dispatch searches the keys")
+            .parse()
+            .unwrap()
+    };
+
+    let fixture = Fixture::new(scenario, "stop-held");
+    let (host, ids) = (&fixture.host, &fixture.ids);
+    let held = scratch("fi-held-rm");
+    // Outside the host's dir, so only the stop itself keeps the run open.
+    write_exec(
+        held.join("rm"),
+        format!(
+            "#!/bin/sh\n\
+             for a; do case $a in */jobs/{ABANDONED}) ;; */jobs/*) if [ -f \"$a/key\" ]; then\n\
+               /bin/rm -f \"$a/key\"; : > '{held}/'\"${{a##*/}}\"\n\
+               i=0; while [ ! -e '{held}/go' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n\
+             fi;; esac; done\n\
+             exec '{rm}' \"$@\"\n",
+            held = held.display(),
+            rm = shims().join("rm").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(held.join("rm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", held.display(), host.path_env(Some(shims())));
+    let fault = Fault::new(host, Some((find, "partial")), scenario.max_call);
+    let args: Vec<&str> = fixture.args.iter().map(String::as_str).collect();
+    let out = mule_on(&path, host, &fault, &args);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let named = std::fs::read_to_string(&ids[0]).expect("the lease named its claim");
+    let named = named.trim();
+    wait_until("the stop to take the key", 30, || held.join(named).exists());
+
+    let early = (scenario.check)(host, ids, &out);
+    std::fs::write(held.join("go"), "").unwrap();
+    fault.finish().unwrap();
+    assert!(fault.hit().contains("find partial"), "{}", fault.hit());
+
+    let early = early.expect_err("a dir without its key, named by the job file");
+    assert!(early.contains(named), "{early}");
+    assert_eq!((scenario.check)(host, ids, &out), Ok(()));
+    assert_eq!(keys(host), BTreeMap::new(), "the stop removed the claim");
+    let _ = std::fs::remove_dir_all(&held);
 }
 
 #[test]
@@ -1747,6 +2095,7 @@ fn keyed_lease_of_a_live_claimers_claim() {
     // never dispatches; it holds the claim as unknown until killed.
     exercise(&Scenario {
         name: "lease-claim-alive",
+        reads: false,
         baseline: |host, ids, _| {
             // Held as unknown (the harness checks it was still running):
             // the claim untouched, nothing started.
@@ -1874,8 +2223,8 @@ fn ends_once_its_fault_dir_is_gone(program: &Path, args: &[&str]) -> bool {
     let tomb = fault.with_extension("gone");
     std::fs::rename(&fault, &tomb).unwrap();
     std::fs::remove_dir_all(&tomb).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         if child.try_wait().unwrap().is_some() {
             return true;
         }
@@ -1925,7 +2274,10 @@ fn a_failed_lease_leaves_no_process_behind() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let n = {
         let fault = Fault::new(&h, None, Some(1));
-        let _ = mule_for(&h, &fault, &args, Duration::from_secs(2));
+        // Ends as soon as the window is passed; the limit is for a loaded
+        // machine, where 2s once killed it short of its `mv`.
+        let _ = mule_for(&h, &fault, &args, Duration::from_secs(30));
+        fault.finish().unwrap();
         fault.log().iter().position(|tool| tool == "mv").unwrap() + 1
     };
     for id in jobs(&h) {

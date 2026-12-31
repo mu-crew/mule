@@ -16,40 +16,77 @@
 
 mod common;
 
-use std::time::Duration;
-
-use common::local::{ShimHost, stderr, stdout, test_shells, tmux_available, wait_until};
+use common::local::{
+    ShimHost, live_in_groups, stderr, stdout, test_shells, tmux_available, wait_until,
+};
 
 const ROUNDS: usize = 4;
 
-/// Start `sleep 60` as a job whose tmux server runs panes under `shell`.
-fn start(host: &ShimHost, shell: &str) -> String {
+/// A running job, and the process group of its pane: the wrapper, which
+/// leads it, and everything the wrapper runs.
+struct Job {
+    id: String,
+    pane: u32,
+}
+
+/// Start a long job whose tmux server runs panes under `shell`, and return
+/// once its command runs and the wrapper waits for it.
+fn start(host: &ShimHost, shell: &str) -> Job {
+    // The command says it has started, then becomes its own long child.
+    let ready = host.dir.join("ready");
     let out = host
-        .command(&["run", "--quiet", "sleep 60"])
+        .command(&[
+            "run",
+            "--quiet",
+            &format!(
+                "echo $$ > '{0}.tmp'; mv '{0}.tmp' '{0}'; exec sleep 60",
+                ready.display()
+            ),
+        ])
         .env("SHELL", shell)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let id = stdout(&out);
-    wait_until("the job's session", 10, || {
-        host.tmux.has_session(&format!("mule-{id}"))
+    wait_until("the job's command to run", 20, || ready.exists());
+    let command = std::fs::read_to_string(&ready).unwrap();
+    let command: u32 = command.trim().parse().unwrap();
+    let panes = host.tmux.pane_groups();
+    let [pane] = panes[..] else {
+        panic!("one job, but panes {panes:?}");
+    };
+    // Past the shell's startup, into the wait for its child: the command is
+    // in the pane's group, and is `sleep` itself by now.
+    wait_until("the command to be the pane's own", 10, || {
+        let live = live_in_groups(&[pane]).unwrap();
+        live.iter().any(|(pid, _)| *pid == pane)
+            && live
+                .iter()
+                .any(|(pid, argv)| *pid == command && argv.starts_with("sleep"))
     });
-    // Past the shell's startup, into the wait for its child.
-    std::thread::sleep(Duration::from_millis(300));
-    id
+    Job { id, pane }
+}
+
+/// Wait for the session and then every process of its pane to end: a shell
+/// that outlives its session is what wrote the late `rc`, so nothing about
+/// `rc` is settled before.
+fn gone(host: &ShimHost, job: &Job) {
+    let target = format!("mule-{}", job.id);
+    wait_until("the session to go", 10, || !host.tmux.has_session(&target));
+    wait_until("the pane's processes to end", 10, || {
+        live_in_groups(&[job.pane]).unwrap().is_empty()
+    });
 }
 
 /// Tear the job's session down from outside mule, then wait for it to go.
-fn tear_down(host: &ShimHost, id: &str, how: &str) {
-    let target = format!("mule-{id}");
+fn tear_down(host: &ShimHost, job: &Job, how: &str) {
+    let target = format!("mule-{}", job.id);
     let args: &[&str] = match how {
         "kill-session" => &["kill-session", "-t", &target],
         _ => &["kill-server"],
     };
     let _ = host.tmux.command(args).status().unwrap();
-    wait_until("the session to go", 10, || !host.tmux.has_session(&target));
-    // Long enough for a surviving shell to have written anything it would.
-    std::thread::sleep(Duration::from_millis(300));
+    gone(host, job);
 }
 
 fn rc(host: &ShimHost, id: &str) -> Option<String> {
@@ -67,15 +104,15 @@ fn a_torn_down_job_is_an_orphan_with_no_rc() {
         for how in ["kill-session", "kill-server"] {
             for round in 0..ROUNDS {
                 let host = ShimHost::new("hup-orphan");
-                let id = start(&host, shell);
+                let job = start(&host, shell);
 
-                tear_down(&host, &id, how);
+                tear_down(&host, &job, how);
 
                 // Orphan means "not mule's doing": no rc may appear, not 129
                 // and not an empty file.
                 let what = format!("{shell} {how} round {round}");
-                assert_eq!(rc(&host, &id), None, "{what}");
-                assert_eq!(stdout(&host.mule(&["poll", &id])), "orphan", "{what}");
+                assert_eq!(rc(&host, &job.id), None, "{what}");
+                assert_eq!(stdout(&host.mule(&["poll", &job.id])), "orphan", "{what}");
             }
         }
     }
@@ -93,10 +130,11 @@ fn mule_kill_keeps_its_137_through_the_hangup_it_causes() {
         let shell = shell.to_str().unwrap();
         for round in 0..ROUNDS {
             let host = ShimHost::new("hup-kill");
-            let id = start(&host, shell);
+            let job = start(&host, shell);
+            let id = &job.id;
 
             let out = host
-                .command(&["kill", &id])
+                .command(&["kill", id])
                 .env("SHELL", shell)
                 .output()
                 .unwrap();
@@ -108,8 +146,8 @@ fn mule_kill_keeps_its_137_through_the_hangup_it_causes() {
                 "{what}: {}",
                 stderr(&out)
             );
-            std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(rc(&host, &id).as_deref(), Some("137\n"), "{what}");
+            gone(&host, &job);
+            assert_eq!(rc(&host, id).as_deref(), Some("137\n"), "{what}");
         }
     }
 }

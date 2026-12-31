@@ -115,33 +115,6 @@ fn pi_ops_over_a_capped_master() {
 }
 
 #[test]
-fn the_cap_refuses_a_second_session_on_one_connection() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let socket = sshd.dir.join("probe.sock");
-    let _master = sshd.open_master(&socket);
-
-    // Occupy the single channel.
-    let mut holder = occupy_the_only_session(&sshd, &socket, "5");
-
-    // A second command on the SAME socket is refused, and the refusal is the
-    // misleading one: ssh falls back to a fresh connection and fails there, so
-    // the surviving message is about credentials rather than sessions. This is
-    // the error that sends people to the wrong place.
-    let refused = sshd.ssh_via(&socket, &["echo", "second"]);
-    let text = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        text.contains("Session open refused")
-            || text.contains("session request failed")
-            || text.contains("Permission denied"),
-        "expected a session refusal, got: {text}"
-    );
-
-    let _ = holder.kill();
-    let _ = holder.wait();
-}
-
-#[test]
 fn mule_classifies_a_refused_session_instead_of_raw_ssh_stderr() {
     require_sshd!();
     let sshd = Sshd::start();
@@ -154,6 +127,30 @@ fn mule_classifies_a_refused_session_instead_of_raw_ssh_stderr() {
     // re-queues until the recovery budget is spent, and must then classify
     // the refusal rather than dump Permission denied (keyboard-interactive).
     let mut holder = holding_the_only_session(&sshd, "40");
+
+    // The premise, seen without mule: a second command on the SAME socket is
+    // refused, and by default the refusal is the misleading one. ssh falls
+    // back to a fresh connection of its own, so it is `ProxyCommand=false`
+    // that shows the command cannot run over this one.
+    let ran = sshd.dir.join("second-ran");
+    let refused = std::process::Command::new(sshd.dir.join("ssh"))
+        .arg("-S")
+        .arg(&sshd.socket)
+        .args(["-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false"])
+        .args(["127.0.0.1", "touch"])
+        .arg(&ran)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{text}");
+    assert!(!ran.exists(), "a second session ran on a held connection");
+    assert!(
+        text.contains("Session open refused")
+            || text.contains("session request failed")
+            || text.contains("Permission denied"),
+        "expected a session refusal, got: {text}"
+    );
 
     let started = Instant::now();
     let out = sshd.mule(&config, &["poll", "abc123"]);
@@ -297,171 +294,6 @@ fn concurrent_dispatches_all_succeed_through_the_gate() {
     assert_eq!(ids.len(), 5, "5 of 5 dispatches must succeed");
 
     clean_jobs(&sshd, &ids);
-}
-
-#[test]
-fn run_prints_next_steps_on_stderr_and_only_the_id_on_stdout() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "run-hint");
-    let config = sshd.write_config(&tmux.name);
-
-    let out = sshd.mule(&config, &["run", "sleep 30"]);
-    assert!(out.status.success());
-    let output_text = String::from_utf8_lossy(&out.stdout);
-    let id = output_text.trim();
-    assert_eq!(
-        output_text.len(),
-        7,
-        "stdout must be six hex characters and a newline: {output_text:?}"
-    );
-    assert!(
-        id.len() == 6
-            && id
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(&format!("mule wait {id}")), "{stderr}");
-    assert!(stderr.contains(&format!("mule tail {id}")), "{stderr}");
-
-    let quiet = sshd.mule(&config, &["--quiet", "run", "true"]);
-    assert!(quiet.status.success());
-    assert!(
-        quiet.stderr.is_empty(),
-        "--quiet must suppress hints: {}",
-        String::from_utf8_lossy(&quiet.stderr)
-    );
-    let quiet_id = stdout(&quiet);
-
-    let _ = sshd.mule(&config, &["--quiet", "kill", id]);
-    clean_jobs(&sshd, &[id.to_string(), quiet_id]);
-}
-
-#[test]
-fn tui_dispatch_hints_are_pasteable_with_a_hostile_forwarded_workstream() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "tui-hint-quote");
-    let config = sshd.write_config(&tmux.name);
-    let sentinel = sshd.dir.join("hint-expanded-workstream");
-    let workstream = format!("crew '$(touch {})'", sentinel.display());
-
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
-        .arg("--config")
-        .arg(&config)
-        .args(["run", "--tui", "sleep 30"])
-        .env("PATH", sshd.path_env())
-        .env("XDG_STATE_HOME", &sshd.state_root)
-        .env("MU_WORKSTREAM", &workstream)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let id = stdout(&out);
-    let hints = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        hints.contains(&format!("TUI job {id} is interactive")),
-        "{hints}"
-    );
-    assert!(hints.contains(&format!("mule tail {id}")), "{hints}");
-    assert!(hints.contains(&format!("select mule-{id}")), "{hints}");
-    assert!(hints.contains("--host '127.0.0.1'"), "{hints}");
-    assert!(
-        hints.contains(&format!(
-            "-w 'crew '\\''$(touch {})'\\'''",
-            sentinel.display()
-        )),
-        "{hints}"
-    );
-    assert!(hints.contains(&format!("--agent mule-{id})\"")), "{hints}");
-    assert!(hints.contains(&format!("mule kill --rm {id}")), "{hints}");
-    assert!(
-        !sentinel.exists(),
-        "rendering the hint executed workstream text"
-    );
-
-    let quiet = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
-        .arg("--config")
-        .arg(&config)
-        .args(["--quiet", "run", "--tui", "true"])
-        .env("PATH", sshd.path_env())
-        .env("XDG_STATE_HOME", &sshd.state_root)
-        .env("MU_WORKSTREAM", &workstream)
-        .output()
-        .unwrap();
-    assert!(quiet.status.success());
-    assert!(quiet.stderr.is_empty(), "--quiet must suppress TUI hints");
-
-    let _ = sshd.mule(&config, &["--quiet", "kill", "--rm", &id]);
-    clean_jobs(&sshd, &[stdout(&quiet)]);
-}
-
-#[test]
-fn suspicious_dispatch_warns_on_stderr_without_changing_the_id() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "dispatch-warning");
-    let config = sshd.write_config(&tmux.name);
-
-    let out = sshd.mule(&config, &["run", "printf ok | tail -1"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let id = stdout(&out);
-    assert!(
-        id.len() == 6
-            && id
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-        "stdout must contain only the job id: {:?}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("final head/tail pipeline"), "{stderr}");
-    // The advice must name THIS job, not a `<id>` placeholder. The warning
-    // used to print before dispatch, at the one moment no real id existed --
-    // so it reported a problem the reader could not act on, while the job ran
-    // anyway. Every suggested command has to be pasteable.
-    assert!(
-        stderr.contains(&format!("mule tail {id} -n 3")),
-        "the hint must name the real id: {stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("mule kill --rm {id}")),
-        "a warning about a running job must say how to end it: {stderr}"
-    );
-    assert!(
-        !stderr.contains("<id>"),
-        "no placeholder ids in a message about a job that exists: {stderr}"
-    );
-
-    // `--quiet` drops the HINTS and keeps the WARNING -- see
-    // quiet_drops_hints_but_keeps_warnings for the full contract. This test
-    // previously required stderr to be empty, which made the documented way
-    // to get a clean id also disable the safety net.
-    let quiet = sshd.mule(&config, &["--quiet", "run", "printf ok | tail -1"]);
-    assert!(quiet.status.success());
-    let quiet_err = String::from_utf8_lossy(&quiet.stderr);
-    assert!(
-        !quiet_err.contains("next: mule"),
-        "--quiet must suppress the hints: {quiet_err}"
-    );
-    assert!(
-        quiet_err.contains("may hide the job's failure"),
-        "--quiet must keep the warning: {quiet_err}"
-    );
-    let quiet_id = stdout(&quiet);
-
-    clean_jobs(&sshd, &[id, quiet_id]);
 }
 
 #[test]
@@ -674,157 +506,6 @@ fn run_applies_crew_metadata_only_to_managed_job_shells() {
             human_id.to_string(),
         ],
     );
-}
-
-#[test]
-fn tui_job_uses_the_remote_pane_pty_and_accepts_input() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "tui-pty");
-    let config = sshd.write_config(&tmux.name);
-    let command = "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] || exit 9; printf 'ready\\n'; IFS= read -r answer; printf 'answer:%s\\n' \"$answer\"";
-
-    let out = sshd.mule(&config, &["run", "--tui", command]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let id = stdout(&out);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let pane = sshd.ssh(&[
-            "tmux",
-            "-L",
-            &tmux.name,
-            "capture-pane",
-            "-p",
-            "-t",
-            &format!("mule-{id}"),
-        ]);
-        if String::from_utf8_lossy(&pane.stdout).contains("ready") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "early output never reached pane");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let sent = sshd.ssh(&[
-        "tmux",
-        "-L",
-        &tmux.name,
-        "send-keys",
-        "-t",
-        &format!("mule-{id}"),
-        "remote-input",
-        "Enter",
-    ]);
-    assert!(sent.status.success());
-    while stdout(&sshd.mule(&config, &["poll", &id])) == "running" {
-        assert!(Instant::now() < deadline, "TUI job never completed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let artifacts = sshd.ssh(&[&format!(
-        "d=$XDG_STATE_HOME/mule/jobs/{id}; cat $d/mode; cat $d/log; cat $d/screen"
-    )]);
-    assert!(artifacts.status.success());
-    let text = String::from_utf8_lossy(&artifacts.stdout);
-    assert!(text.contains("tui"), "{text:?}");
-    assert!(text.contains("ready"), "{text:?}");
-    assert!(text.contains("answer:remote-input"), "{text:?}");
-
-    clean_jobs(&sshd, &[id]);
-}
-
-#[test]
-fn tui_tail_reads_screen_by_default_and_raw_transcript_only_when_requested() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "tui-tail");
-    let config = sshd.write_config(&tmux.name);
-    let command = "printf 'first\\n'; printf '\\033[2Jvisible\\n'; IFS= read -r answer; printf 'final:%s\\n' \"$answer\"";
-
-    let id = stdout(&sshd.mule(&config, &["--quiet", "run", "--tui", command]));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let screen = sshd.mule(&config, &["tail", &id]);
-        if String::from_utf8_lossy(&screen.stdout).contains("visible") {
-            assert!(screen.status.success());
-            assert!(
-                !screen.stdout.windows(4).any(|bytes| bytes == b"\x1b[2J"),
-                "default TUI tail must be a readable screen snapshot: {:?}",
-                screen.stdout
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "running screen never became visible"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let sent = sshd.ssh(&[
-        "tmux",
-        "-L",
-        &tmux.name,
-        "send-keys",
-        "-t",
-        &format!("mule-{id}"),
-        "done",
-        "Enter",
-    ]);
-    assert!(sent.status.success());
-    while stdout(&sshd.mule(&config, &["poll", &id])) == "running" {
-        assert!(Instant::now() < deadline, "TUI job never completed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let completed = sshd.mule(&config, &["tail", &id]);
-    assert!(completed.status.success());
-    assert!(
-        String::from_utf8_lossy(&completed.stdout).contains("final:done"),
-        "completed tail must read the saved screen: {:?}",
-        completed.stdout
-    );
-
-    let transcript = sshd.mule(&config, &["tail", "--transcript", "--all", &id]);
-    assert!(transcript.status.success());
-    assert!(
-        transcript
-            .stdout
-            .windows(4)
-            .any(|bytes| bytes == b"\x1b[2J"),
-        "explicit transcript must preserve terminal bytes: {:?}",
-        transcript.stdout
-    );
-
-    clean_jobs(&sshd, &[id]);
-}
-
-#[test]
-fn tui_follow_refuses_with_screen_and_picker_hints() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "tui-follow");
-    let config = sshd.write_config(&tmux.name);
-    let id = stdout(&sshd.mule(&config, &["--quiet", "run", "--tui", "sleep 30"]));
-
-    let out = sshd.mule(&config, &["tail", "-f", &id]);
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains(&format!("mule tail {id}")), "{error}");
-    assert!(
-        error.contains("muster pick-and-connect --mode agents"),
-        "{error}"
-    );
-    assert!(!error.contains("--transcript"), "{error}");
-
-    let _ = sshd.mule(&config, &["--quiet", "kill", "--rm", &id]);
 }
 
 #[test]
@@ -1068,64 +749,6 @@ fn a_job_finishing_inside_its_remote_cap_keeps_its_rc_and_no_watchdog() {
 }
 
 #[test]
-fn ls_keeps_multiline_commands_on_one_row_without_shortening_json() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "multiline-ls");
-    let config = sshd.write_config(&tmux.name);
-    let command = "python3 -c \"print('ok')\n# this deliberately long comment makes the human listing truncate rather than wrap across the terminal\n#\ttabbed\"";
-
-    let run = sshd.mule(&config, &["run", command]);
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let id = stdout(&run);
-
-    let table = stdout(&sshd.mule(&config, &["ls", "--all"]));
-    let row = table
-        .lines()
-        .find(|line| line.starts_with(&id))
-        .expect("dispatched job must appear in ls");
-    assert!(row.contains("python3 -c \"print('ok') # this deliberately"));
-    assert!(
-        row.ends_with('…'),
-        "long command must have a visible marker: {row}"
-    );
-    assert_eq!(
-        table.lines().filter(|line| line.contains("tabbed")).count(),
-        0,
-        "embedded whitespace must not create a continuation row: {table}"
-    );
-
-    let json = stdout(&sshd.mule(&config, &["ls", "--all", "--json"]));
-    assert!(
-        json.contains(
-            "\"cmd\":\"python3 -c \\\"print('ok')\\n# this deliberately long comment makes the human listing truncate rather than wrap across the terminal\\n#\\ttabbed\\\"\""
-        ),
-        "json must keep the complete command: {json}"
-    );
-
-    let full = stdout(&sshd.mule(&config, &["ls", "--all", "--full"]));
-    let full_row = full
-        .lines()
-        .find(|line| line.starts_with(&id))
-        .expect("dispatched job must appear in ls --full");
-    assert!(
-        full_row.contains("tabbed"),
-        "--full must keep the whole command: {full_row}"
-    );
-    assert!(
-        !full_row.contains('\u{2026}'),
-        "--full must not truncate: {full_row}"
-    );
-
-    clean_jobs(&sshd, &[id]);
-}
-
-#[test]
 fn a_job_survives_the_loss_of_its_tmux_server() {
     require_sshd!();
     let sshd = Sshd::start();
@@ -1189,60 +812,6 @@ fn the_private_tmux_server_is_invisible_to_the_default_one() {
 
     let _ = sshd.mule(&config, &["kill", &id]);
     clean_jobs(&sshd, &[id]);
-}
-
-#[test]
-fn a_missing_master_exits_three_with_the_recovery_command() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    // Deliberately no master.
-    let tmux = Tmux::new(&sshd, "nomaster");
-    let config = sshd.write_config(&tmux.name);
-
-    for verb in [
-        vec!["run", "echo hi"],
-        vec!["poll", "abc123"],
-        vec!["wait", "abc123"],
-        vec!["tail", "abc123"],
-        vec!["kill", "abc123"],
-        vec!["rm", "abc123"],
-    ] {
-        let out = sshd.mule(&config, &verb);
-        assert_eq!(
-            out.status.code(),
-            Some(3),
-            "{verb:?} must exit 3 without a master"
-        );
-        let text = String::from_utf8_lossy(&out.stderr);
-        assert!(text.contains("ssh -MNf"), "{verb:?}: {text}");
-        assert!(
-            text.contains("tap a hardware key"),
-            "{verb:?} must say a human is needed: {text}"
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "{verb:?} must keep stdout clean for scripting"
-        );
-    }
-
-    // The two exceptions, asserted rather than trusted: "which of my hosts can
-    // I use right now" is the question these verbs answer, so a down master is
-    // their ANSWER, not their failure. Exit 3 here would make `ls` useless in
-    // exactly the situation a caller reaches for it -- and both were covered
-    // only over `Fake`, which has no process and so no exit status to check.
-    for verb in [vec!["ls"], vec!["host", "list"]] {
-        let out = sshd.mule(&config, &verb);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{verb:?} reports a down master rather than failing on it"
-        );
-        let text = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            text.contains("ssh -MNf"),
-            "{verb:?} must still name the fix: {text}"
-        );
-    }
 }
 
 #[test]
@@ -1332,88 +901,6 @@ fn host_info_probes_real_capabilities_and_reports_a_down_master() {
 }
 
 #[test]
-fn kill_rm_ends_the_job_and_drops_its_state() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "kill-rm");
-    let config = sshd.write_config(&tmux.name);
-
-    let out = sshd.mule(&config, &["run", "sleep 60"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let id = stdout(&out);
-    assert_eq!(stdout(&sshd.mule(&config, &["poll", &id])), "running");
-
-    // One verb, one decision. `kill` then `rm` was two round trips on the
-    // capped channel for what is nearly always a single intent: ending a job
-    // you did not mean to start also means discarding its output.
-    let killed = sshd.mule(&config, &["kill", "--rm", &id]);
-    assert!(
-        killed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&killed.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&killed.stderr).contains("killed and removed"),
-        "{}",
-        String::from_utf8_lossy(&killed.stderr)
-    );
-
-    // The state directory is gone, so the job is absent from `ls --all`
-    // entirely rather than listed as done.
-    let listed = stdout(&sshd.mule(&config, &["ls", "--all", "--quiet"]));
-    assert!(
-        !listed.contains(&id),
-        "kill --rm must leave no job state: {listed}"
-    );
-
-    // And the session is gone, so nothing is still running.
-    let sessions = sessions(&sshd, &tmux.name);
-    assert!(
-        !sessions.contains(&format!("mule-{id}")),
-        "kill --rm must end the job, not just forget it"
-    );
-}
-
-#[test]
-fn removed_jobs_are_missing_not_orphaned() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "missing-job");
-    let config = sshd.write_config(&tmux.name);
-
-    let id = stdout(&sshd.mule(&config, &["run", "sleep 60"]));
-    let removed = sshd.mule(&config, &["kill", "--rm", &id]);
-    assert!(removed.status.success());
-
-    // `poll --json` is not here: since the five-state poll (mu plugins spec
-    // D15) it answers `missing` with exit 0, asserted just below.
-    for args in [vec!["poll", &id], vec!["wait", &id], vec!["tail", &id]] {
-        let out = sshd.mule(&config, &args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(&format!("job {id} not found")),
-            "{args:?}: {stderr}"
-        );
-        assert!(!stderr.contains("orphan"), "{args:?}: {stderr}");
-    }
-    let out = sshd.mule(&config, &["poll", &id, "--json"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(
-        stdout(&out).starts_with("{\"state\":\"missing\""),
-        "{}",
-        stdout(&out)
-    );
-}
-
-#[test]
 fn quiet_drops_hints_but_keeps_warnings() {
     require_sshd!();
     let sshd = Sshd::start();
@@ -1433,6 +920,24 @@ fn quiet_drops_hints_but_keeps_warnings() {
         "{loud_err}"
     );
     assert!(loud_err.contains("next: mule wait"), "{loud_err}");
+    // The advice must name THIS job, not a `<id>` placeholder. The warning
+    // used to print before dispatch, at the one moment no real id existed --
+    // so it reported a problem the reader could not act on, while the job ran
+    // anyway. Every suggested command has to be pasteable.
+    let id = stdout(&loud);
+    assert!(loud_err.contains("final head/tail pipeline"), "{loud_err}");
+    assert!(
+        loud_err.contains(&format!("mule tail {id} -n 3")),
+        "the hint must name the real id: {loud_err}"
+    );
+    assert!(
+        loud_err.contains(&format!("mule kill --rm {id}")),
+        "a warning about a running job must say how to end it: {loud_err}"
+    );
+    assert!(
+        !loud_err.contains("<id>"),
+        "no placeholder ids in a message about a job that exists: {loud_err}"
+    );
 
     // `--quiet` means "stop holding my hand", not "disable the safety net".
     // Those are different classes: a hint is convenience, a warning is
@@ -1454,8 +959,16 @@ fn quiet_drops_hints_but_keeps_warnings() {
     // stdout stays exactly the id on both paths, so `id=$(mule run ...)` is
     // the clean way to get a handle and needs no piping at all.
     for out in [&loud, &quiet] {
-        let id = stdout(out);
-        assert_eq!(id.len(), 6, "stdout must be only the id: {id:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.len() == 7
+                && text.ends_with('\n')
+                && text
+                    .trim_end()
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "stdout must be only the id: {text:?}"
+        );
     }
 
     clean_jobs(&sshd, &[stdout(&loud), stdout(&quiet)]);
@@ -1551,11 +1064,68 @@ fn rm_id_is_a_proof_of_stop_over_the_capped_channel() {
     assert!(!session_exists(&sshd, &tmux, &format!("watch-{id}")));
     assert!(!job_state_dir(&sshd, &id).exists());
 
+    // A job that finished by itself: only its state is left to remove.
+    let finished = stdout(&sshd.mule(&config, &["run", "echo bye"]));
+    wait_until("the job to finish", Duration::from_secs(15), || {
+        stdout(&sshd.mule(&config, &["poll", &finished])) == "0"
+    });
+    assert!(job_state_dir(&sshd, &finished).exists());
+    let removed = sshd.mule(&config, &["rm", &finished]);
+    assert_eq!(
+        removed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!job_state_dir(&sshd, &finished).exists());
+
     // Idempotent, and a never-seen id is the same.
-    for id in [id.as_str(), "abc123"] {
+    for id in [id.as_str(), finished.as_str(), "abc123"] {
         let again = sshd.mule(&config, &["rm", id]);
         assert_eq!(again.status.code(), Some(0), "rm {id}");
     }
+
+    // `kill --rm`: one verb, one decision. `kill` then `rm` was two round
+    // trips on the capped channel for what is nearly always a single intent:
+    // ending a job you did not mean to start also means discarding its output.
+    let id = stdout(&sshd.mule(&config, &["run", "sleep 60"]));
+    assert_eq!(stdout(&sshd.mule(&config, &["poll", &id])), "running");
+    let killed = sshd.mule(&config, &["kill", "--rm", &id]);
+    let text = String::from_utf8_lossy(&killed.stderr);
+    assert!(killed.status.success(), "{text}");
+    assert!(text.contains("killed and removed"), "{text}");
+    let listed = sshd.mule(&config, &["ls", "--all", "--quiet"]);
+    assert!(listed.status.success());
+    assert!(
+        !stdout(&listed).contains(&id),
+        "kill --rm must leave no job state: {}",
+        stdout(&listed)
+    );
+    assert!(
+        !session_exists(&sshd, &tmux, &format!("mule-{id}")),
+        "kill --rm must end the job, not just forget it"
+    );
+
+    // Removed is missing, not orphaned. `poll --json` answers it with exit 0
+    // (the five-state poll, mu plugins spec D15); the text verbs fail.
+    for args in [vec!["poll", &id], vec!["wait", &id], vec!["tail", &id]] {
+        let out = sshd.mule(&config, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("job {id} not found")),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("orphan"), "{args:?}: {stderr}");
+    }
+    let out = sshd.mule(&config, &["poll", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout(&out).starts_with("{\"state\":\"missing\""),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]
@@ -1754,86 +1324,66 @@ fn a_forward_carries_traffic_while_the_only_session_is_held() {
 }
 
 #[test]
-fn removing_local_then_forwarding_again_rebinds() {
-    // Measured: after `rm L`, a bare `-O forward` exits 0 and binds nothing,
-    // because the master still lists the forward. mule cancels first.
+fn a_repeated_forward_binds_over_a_changed_remote_a_removed_local_and_a_stale_file() {
     require_sshd!();
     let sshd = Sshd::start();
     let _master = sshd.open_master_with(&sshd.socket, &MASTER_OPTS);
-    let tmux = Tmux::new(&sshd, "fwdrm");
+    let tmux = Tmux::new(&sshd, "fwdagain");
     let config = sshd.write_config(&tmux.name);
-    let (local, remote) = (sshd.dir.join("l.sock"), sshd.dir.join("r.sock"));
-    let _serve = Serve::start(remote.clone(), "again");
-    let spec = unix_spec(&local, &remote);
+    let ok = |out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let forward = |config: &std::path::Path, local: &std::path::Path, remote: &std::path::Path| {
+        ok(sshd.mule(config, &["forward", "--unix", &unix_spec(local, remote)]));
+    };
 
-    assert!(
-        sshd.mule(&config, &["forward", "--unix", &spec])
-            .status
-            .success()
-    );
-    std::fs::remove_file(&local).unwrap();
-    let out = sshd.mule(&config, &["forward", "--unix", &spec]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(through(&local), "again");
-}
-
-#[test]
-fn a_hand_opened_master_without_bind_unlink_still_forwards_over_a_stale_file() {
-    // Step 3 (unlink) is what makes the master command's option a convenience
-    // rather than a requirement.
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "fwdstale");
-    let config = sshd.write_config(&tmux.name);
-    let (local, remote) = (sshd.dir.join("l.sock"), sshd.dir.join("r.sock"));
-    let _serve = Serve::start(remote.clone(), "ok");
-    drop(std::os::unix::net::UnixListener::bind(&local).unwrap());
-
-    let out = sshd.mule(&config, &["forward", "--unix", &unix_spec(&local, &remote)]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(through(&local), "ok");
-}
-
-#[test]
-fn changing_remote_for_one_local_is_avoided_through_the_record() {
     // The wedge: L:R, then L:R2, then cancel one. A naive cancel -> unlink ->
     // forward reproduces it. The record makes mule cancel the OLD spec first.
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master_with(&sshd.socket, &MASTER_OPTS);
-    let tmux = Tmux::new(&sshd, "fwdwedge");
-    let config = sshd.write_config(&tmux.name);
     let local = sshd.dir.join("l.sock");
     let (r1, r2) = (sshd.dir.join("r1.sock"), sshd.dir.join("r2.sock"));
     let _s1 = Serve::start(r1.clone(), "one");
     let _s2 = Serve::start(r2.clone(), "two");
-
-    let forward = |remote: &std::path::Path| {
-        sshd.mule(&config, &["forward", "--unix", &unix_spec(&local, remote)])
-    };
-    assert!(forward(&r1).status.success());
+    forward(&config, &local, &r1);
     assert_eq!(through(&local), "one");
-    assert!(forward(&r2).status.success());
+    forward(&config, &local, &r2);
     assert_eq!(through(&local), "two");
-    let out = sshd.mule(&config, &["unforward", "--unix", &unix_spec(&local, &r2)]);
-    assert!(out.status.success());
+    ok(sshd.mule(&config, &["unforward", "--unix", &unix_spec(&local, &r2)]));
     // The step that was unrecoverable without the record.
-    let out = forward(&r1);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    forward(&config, &local, &r1);
     assert_eq!(through(&local), "one");
+
+    // A removed LOCAL, on a pair of its own. Measured: after `rm L`, a bare
+    // `-O forward` exits 0 and binds nothing, because the master still lists
+    // the forward. mule cancels first.
+    let (local, remote) = (sshd.dir.join("l3.sock"), sshd.dir.join("r3.sock"));
+    let _s3 = Serve::start(remote.clone(), "again");
+    forward(&config, &local, &remote);
+    std::fs::remove_file(&local).unwrap();
+    forward(&config, &local, &remote);
+    assert_eq!(through(&local), "again");
+
+    // A stale file at LOCAL, under a master opened by hand without the option
+    // that replaces one. mule's own unlink is what makes the master command's
+    // option a convenience rather than a requirement.
+    let by_hand = sshd.dir.join("by-hand.sock");
+    let _by_hand = sshd.open_master(&by_hand);
+    let text = std::fs::read_to_string(&config).unwrap().replace(
+        &sshd.socket.display().to_string(),
+        &by_hand.display().to_string(),
+    );
+    assert!(text.contains("by-hand.sock"), "{text}");
+    let config = sshd.dir.join("by-hand.toml");
+    std::fs::write(&config, text).unwrap();
+    let (local, remote) = (sshd.dir.join("l4.sock"), sshd.dir.join("r4.sock"));
+    let _s4 = Serve::start(remote.clone(), "ok");
+    drop(std::os::unix::net::UnixListener::bind(&local).unwrap());
+    assert!(local.exists(), "a file nothing listens on");
+    forward(&config, &local, &remote);
+    assert_eq!(through(&local), "ok");
 }
 
 #[test]
@@ -1870,23 +1420,6 @@ fn a_forced_wedge_is_detected_as_exit_three() {
     assert!(text.contains("-O exit"), "{text}");
     assert!(text.contains("ssh -MNf"), "{text}");
     assert!(out.stdout.is_empty());
-}
-
-#[test]
-fn forward_exits_three_without_a_master_and_unforward_does_not_need_one() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let tmux = Tmux::new(&sshd, "fwdnomaster");
-    let config = sshd.write_config(&tmux.name);
-    let (local, remote) = (sshd.dir.join("l.sock"), sshd.dir.join("r.sock"));
-    let spec = unix_spec(&local, &remote);
-
-    let out = sshd.mule(&config, &["forward", "--unix", &spec]);
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ssh -MNf"));
-
-    let out = sshd.mule(&config, &["unforward", "--unix", &spec]);
-    assert_eq!(out.status.code(), Some(0), "idempotent, master or not");
 }
 
 #[test]
@@ -2094,27 +1627,6 @@ fn exec_applies_env_for_a_multi_word_command_and_runs_in_cwd() {
 }
 
 #[test]
-fn exec_exits_seven_when_the_log_is_capped() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "exec-cap");
-    let config = sshd.write_config(&tmux.name);
-    let mut text = std::fs::read_to_string(&config).unwrap();
-    text.push_str("max_log_bytes = 1024\n");
-    std::fs::write(&config, text).unwrap();
-
-    let out = sshd.mule(
-        &config,
-        &["exec", "i=0; while [ $i -lt 500 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"],
-    );
-
-    assert_eq!(out.status.code(), Some(7));
-    assert_eq!(out.stdout.len(), 1024);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("max_log_bytes"));
-}
-
-#[test]
 fn a_long_exec_leaves_a_default_master_usable_and_a_signal_leaves_no_job() {
     require_sshd!();
     let sshd = Sshd::start();
@@ -2155,33 +1667,22 @@ fn a_long_exec_leaves_a_default_master_usable_and_a_signal_leaves_no_job() {
     assert!(started.elapsed() < Duration::from_secs(15));
 
     // SIGTERM mid-exec: no job left.
-    signal(&exec, "TERM");
-    let out = exec.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(143));
-    wait_until("the job to be removed", Duration::from_secs(15), || {
-        job_ids(&sshd).is_empty() && !sessions(&sshd, &tmux.name).contains("mule-")
-    });
-}
+    let stopped = |exec: std::process::Child, name: &str, code: i32| {
+        signal(&exec, name);
+        let out = exec.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{name}");
+        wait_until("the job to be removed", Duration::from_secs(15), || {
+            job_ids(&sshd).is_empty() && !sessions(&sshd, &tmux.name).contains("mule-")
+        });
+    };
+    stopped(exec, "TERM", 143);
 
-#[test]
-fn sigint_mid_exec_leaves_no_job_and_exits_130() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let _master = sshd.open_master(&sshd.socket);
-    let tmux = Tmux::new(&sshd, "exec-int");
-    let config = sshd.write_config(&tmux.name);
-
+    // SIGINT the same.
     let exec = spawn_mule(&sshd, &config, &["exec", "sleep 60"], &[]);
-    wait_until("the job to start", Duration::from_secs(10), || {
+    wait_until("the second job to start", Duration::from_secs(10), || {
         !job_ids(&sshd).is_empty()
     });
-    signal(&exec, "INT");
-
-    let out = exec.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130));
-    wait_until("the job to be removed", Duration::from_secs(15), || {
-        job_ids(&sshd).is_empty() && !sessions(&sshd, &tmux.name).contains("mule-")
-    });
+    stopped(exec, "INT", 130);
 }
 
 /// A directory holding an `ssh` that pauses inside every *probe* and drops a
@@ -2435,20 +1936,6 @@ fn a_signal_with_stdout_and_stderr_closed_does_not_panic() {
     wait_until("the job to be removed", Duration::from_secs(15), || {
         job_ids(&sshd).is_empty() && !sessions(&sshd, &tmux.name).contains("mule-")
     });
-}
-
-#[test]
-fn exec_exits_three_without_a_master_and_says_what_to_run() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let tmux = Tmux::new(&sshd, "exec-nomaster");
-    let config = sshd.write_config(&tmux.name);
-
-    let out = sshd.mule(&config, &["exec", "true"]);
-
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ssh -MNf"));
-    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -2772,26 +2259,6 @@ fn a_lease_exits_with_the_jobs_code_and_prints_its_final_screen() {
     assert!(!local.exists(), "unforwarded on the way out");
     assert_eq!(records(&sshd), 0);
     clean_jobs(&sshd, &[id]);
-}
-
-#[test]
-fn a_lease_exits_three_only_at_startup_without_a_master() {
-    require_sshd!();
-    let sshd = Sshd::start();
-    let tmux = Tmux::new(&sshd, "lease-nomaster");
-    let config = sshd.write_config(&tmux.name);
-
-    let lease = Lease::start(&sshd, &config, "nomaster", &[], &["sleep 60"]);
-    let job_file = lease.job_file.clone();
-    let out = lease.out.clone();
-    let (code, stderr) = lease.exit();
-
-    assert_eq!(code, Some(3), "{stderr}");
-    assert!(stderr.contains("ssh -MNf"), "{stderr}");
-    assert!(std::fs::read_to_string(out).unwrap().is_empty());
-    // No host claimed an id for it, so there is none to hand anyone.
-    assert!(!job_file.exists());
-    assert!(job_ids(&sshd).is_empty());
 }
 
 #[test]
@@ -3600,17 +3067,6 @@ fn attach_refuses_a_job_that_is_not_running_and_one_whose_job_file_names_another
             ],
         )
     };
-
-    // No master: exit 3 with nothing written.
-    let out = attach("abc123");
-    assert_eq!(
-        out.status.code(),
-        Some(3),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ssh -MNf"));
-    assert!(!job_file.exists());
 
     let _master = sshd.open_master_with(&sshd.socket, &MASTER_OPTS);
     let out = attach("abc123");

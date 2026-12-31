@@ -372,23 +372,6 @@ fn a_state_dir_removed_under_a_live_session_is_unknown_not_missing() {
 }
 
 #[test]
-fn poll_json_without_a_master_is_still_exit_three() {
-    if skip() {
-        return;
-    }
-    let host = ShimHost::new("status-nomaster");
-    host.master_down(true);
-
-    let out = host.mule(&["poll", "abc123", "--json"]);
-
-    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-    assert!(
-        out.stdout.is_empty(),
-        "no answer is printed for a hand-back"
-    );
-}
-
-#[test]
 fn ls_with_two_live_jobs_works_where_bsd_awk_refused_the_session_list() {
     // `awk -v live=<two lines>` is `awk: newline in string` on macOS, so
     // every `ls` failed once two jobs ran. The key lookup is an `ls`.

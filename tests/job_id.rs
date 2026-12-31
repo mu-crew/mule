@@ -1,6 +1,8 @@
 //! Job ids are parsed at the CLI boundary, so a hostile id cannot reach the
 //! remote shell.
 
+use std::collections::HashSet;
+
 use mule::wrapper::JobId;
 
 #[test]
@@ -39,6 +41,10 @@ fn hostile_ids_are_rejected() {
             "must reject hostile or malformed id {raw:?}"
         );
     }
+    // The message says what a valid id looks like, and where one comes from.
+    let err = "nope".parse::<JobId>().unwrap_err().to_string();
+    assert!(err.contains("hex"), "{err}");
+    assert!(err.contains("mule run"), "{err}");
 }
 
 #[test]
@@ -51,21 +57,19 @@ fn well_formed_ids_are_accepted_and_round_trip() {
 }
 
 #[test]
-fn generated_ids_always_parse() {
+fn generated_ids_always_parse_and_are_effectively_unique() {
     // `run` mints ids and then parses them; if that ever failed it would be a
     // panic on the dispatch path rather than a rejected argument.
-    for _ in 0..500 {
-        let generated = mule::wrapper::new_id();
+    let ids: Vec<String> = (0..1000).map(|_| mule::wrapper::new_id()).collect();
+    for id in &ids {
+        assert!(id.parse::<JobId>().is_ok(), "{id:?} does not parse");
         assert!(
-            generated.parse::<JobId>().is_ok(),
-            "generated id {generated:?} does not parse"
+            id.len() == 6
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{id:?} is not six lowercase hex characters"
         );
     }
-}
-
-#[test]
-fn the_rejection_message_says_what_a_valid_id_looks_like() {
-    let err = "nope".parse::<JobId>().unwrap_err().to_string();
-    assert!(err.contains("hex"), "{err}");
-    assert!(err.contains("mule run"), "{err}");
+    assert!(ids.iter().collect::<HashSet<_>>().len() > 990);
 }

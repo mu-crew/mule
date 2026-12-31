@@ -204,12 +204,6 @@ fn done_validates_every_emitted_line_as_a_job_id() {
     assert_eq!(remove(&fake, &h, &Target::AllDone).unwrap(), ["whatever"]);
 }
 
-#[test]
-fn done_without_a_master_is_an_error_before_any_script() {
-    let fake = Fake::no_master();
-    assert!(remove(&fake, &host("mule"), &Target::Done(vec![id("aaaaa1")])).is_err());
-}
-
 // -- binary-level argument validation ---------------------------------------------
 
 fn mule(args: &[&str]) -> Output {
@@ -234,7 +228,7 @@ fn mule(args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn rejected(args: &[&str]) {
+fn rejected(args: &[&str]) -> String {
     let out = mule(args);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{args:?} was accepted");
@@ -247,6 +241,7 @@ fn rejected(args: &[&str]) {
         !err.contains("SSH-WAS-CALLED"),
         "{args:?} reached ssh: {err}"
     );
+    err.into_owned()
 }
 
 #[test]
@@ -258,5 +253,9 @@ fn rm_rejects_malformed_forms_before_touching_ssh() {
     rejected(&["rm", "--done", "--retry-for", "5", "aaaaa1"]);
     rejected(&["rm", "--all", "aaaaa1"]);
     rejected(&["rm", "--done", "nothex"]);
-    rejected(&["rm"]);
+    // clap cannot express "one of a positional or a flag is required", so
+    // mule itself has to say what to do rather than dump a bare usage line.
+    let err = rejected(&["rm"]);
+    assert!(err.contains("mule rm <id>"), "{err}");
+    assert!(err.contains("mule rm --all"), "{err}");
 }

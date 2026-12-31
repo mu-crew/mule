@@ -1,8 +1,7 @@
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use mule::config::Host;
-use mule::wrapper::{Job, JobMetadata, dispatch_script, new_id, state_dir};
+use mule::wrapper::{Job, JobMetadata, dispatch_script, state_dir};
 
 fn host() -> Host {
     Host {
@@ -16,14 +15,6 @@ fn host() -> Host {
         max_log_bytes: 100 * 1024 * 1024,
         max_job_secs: 0,
     }
-}
-
-#[test]
-fn default_jobs_root_stays_in_the_remote_home() {
-    assert_eq!(
-        mule::wrapper::JOBS_ROOT,
-        "${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs"
-    );
 }
 
 #[test]
@@ -128,19 +119,6 @@ fn managed_jobs_apply_encoded_crew_metadata_only_to_the_final_shell() {
         },
     );
     assert!(human.contains("env -u MU_MANAGED_AGENT -u MU_AGENT_NAME -u MU_WORKSTREAM sh"));
-}
-
-#[test]
-fn generated_ids_are_short_lowercase_hex_and_effectively_unique() {
-    let ids = (0..1000).map(|_| new_id()).collect::<Vec<_>>();
-
-    assert!(ids.iter().all(|id| {
-        id.len() == 6
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    }));
-    assert!(ids.iter().collect::<HashSet<_>>().len() > 990);
 }
 
 #[test]

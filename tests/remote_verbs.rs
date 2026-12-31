@@ -12,7 +12,7 @@
 mod common;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::sshd::{Master, Sshd};
 
@@ -168,66 +168,6 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn probe_reports_every_state_from_real_artifacts() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let mut f = Fixture::new("probe");
-
-    // Running: no rc, session alive.
-    let running = f.run("sleep 30");
-    std::thread::sleep(Duration::from_millis(600));
-    let running_poll = f.mule(&["poll", &running]);
-    assert_eq!(
-        String::from_utf8_lossy(&running_poll.stdout).trim(),
-        "running"
-    );
-    let hint = String::from_utf8_lossy(&running_poll.stderr);
-    assert!(hint.contains(&format!("mule wait {running}")), "{hint}");
-    assert!(hint.contains(&format!("mule tail {running} -f")), "{hint}");
-
-    // Done: rc present, and the code is the job's.
-    let done = f.run("echo hi; exit 6");
-    f.await_done(&done);
-    let done_poll = f.mule(&["poll", &done]);
-    assert_eq!(String::from_utf8_lossy(&done_poll.stdout).trim(), "6");
-    let hint = String::from_utf8_lossy(&done_poll.stderr);
-    assert!(hint.contains(&format!("mule tail {done}")), "{hint}");
-    assert!(hint.contains(&format!("mule rm {done}")), "{hint}");
-
-    // Orphan: no rc, session gone. Kill the tmux session directly, bypassing
-    // `mule kill` so no rc is written.
-    let orphan = f.run("sleep 30");
-    std::thread::sleep(Duration::from_millis(600));
-    let _ = f
-        .sshd
-        .ssh(&[&format!("tmux -L {} kill-session -t mule-{orphan}", f.tmux)]);
-    let orphan_poll = f.mule(&["poll", &orphan]);
-    assert_eq!(
-        String::from_utf8_lossy(&orphan_poll.stdout).trim(),
-        "orphan"
-    );
-    let hint = String::from_utf8_lossy(&orphan_poll.stderr);
-    assert!(hint.contains("no exit code will arrive"), "{hint}");
-    assert!(hint.contains(&format!("mule tail {orphan}")), "{hint}");
-    assert!(hint.contains(&format!("mule rm {orphan}")), "{hint}");
-
-    // rc wins over a live session: a job that finished between the two reads is
-    // Done, not Running. Write an rc under a still-alive session to force it.
-    let racing = f.run("sleep 30");
-    std::thread::sleep(Duration::from_millis(600));
-    let _ = f
-        .sshd
-        .ssh(&[&format!("echo 3 > {}/rc", f.job_dir(&racing))]);
-    assert_eq!(
-        f.out(&["poll", &racing]),
-        "3",
-        "rc must take precedence over session presence"
-    );
-    let _ = f.mule(&["kill", &racing]);
-    let _ = f.mule(&["kill", &running]);
-}
-
-#[test]
 fn probe_survives_arbitrary_log_bytes() {
     require_sshd!();
     let _lane = fixture_lane();
@@ -304,124 +244,84 @@ fn kill_writes_rc_137_and_destroys_the_session() {
     assert!(!session.status.success(), "the session must be gone");
 }
 
-#[test]
-fn kill_never_overwrites_a_real_exit_code() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let mut f = Fixture::new("killrace");
-
-    // The job may finish between the decision to kill and the kill itself. The
-    // `[ -f rc ] ||` guard is what stops mule replacing a real exit code with
-    // 137 -- losing the actual result of completed work.
-    let id = f.run("echo done; exit 5");
-    f.await_done(&id);
-    assert_eq!(f.artifact(&id, "rc").trim(), "5");
-
-    let out = f.mule(&["kill", &id]);
-    assert!(
-        out.status.success(),
-        "kill of a finished job must succeed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        f.artifact(&id, "rc").trim(),
-        "5",
-        "kill must not overwrite a completed job's rc with 137"
-    );
-}
-
-#[test]
-fn ls_enumerates_real_jobs_with_their_commands() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let mut f = Fixture::new("ls");
-
-    let done = f.run("echo listed; exit 2");
-    f.await_done(&done);
-    let running = f.run("sleep 60");
-    std::thread::sleep(Duration::from_millis(600));
-
-    let listing = f.out(&["ls"]);
-    assert!(listing.contains(&done), "a recent finished job must appear");
-    assert!(listing.contains(&running), "a running job must appear");
-    // The command is a base64 display copy on the host; `ls` must decode it, or
-    // the id column is meaningless.
-    assert!(
-        listing.contains("echo listed; exit 2"),
-        "the command must round-trip through the state dir: {listing}"
-    );
-    assert!(listing.contains("sleep 60"), "{listing}");
-    assert!(listing.contains("done"), "{listing}");
-    assert!(listing.contains("running"), "{listing}");
-
-    // Lock files live beside the jobs directory; they must never be listed as
-    // jobs. This shipped once: `dev.lock` appeared as an orphan.
-    assert!(
-        !listing.contains(".lock"),
-        "lock files are not jobs: {listing}"
-    );
-
-    let _ = f.mule(&["kill", &running]);
+/// Set `path`'s mtime to `secs` before `now`, and see that it took.
+fn backdate(path: &std::path::Path, now: SystemTime, secs: u64) {
+    let want = now - Duration::from_secs(secs);
+    let file = std::fs::File::open(path).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(want))
+        .unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), want);
 }
 
 #[test]
 fn ls_and_poll_report_runtime_from_real_artifact_mtimes() {
     require_sshd!();
     let _lane = fixture_lane();
-    let mut f = Fixture::new("runtime");
+    let f = Fixture::new("runtime");
 
-    let done = f.run("sleep 2");
-    f.await_done(&done);
-    let running = f.run("sleep 60");
-    std::thread::sleep(Duration::from_secs(2));
-    let orphan = f.run("sleep 60");
-    std::thread::sleep(Duration::from_millis(600));
-    let _ = f
-        .sshd
-        .ssh(&[&format!("tmux -L {} kill-session -t mule-{orphan}", f.tmux)]);
+    let (done, running, orphan) = ("d00001", "d00002", "d00003");
+    let done_dir = f.seed_job(done, "sleep 2", Some("0\n"));
+    let running_dir = f.seed_job(running, "sleep 60", None);
+    let orphan_dir = f.seed_job(orphan, "sleep 60", None);
+    let started = f.sshd.ssh(&[&format!(
+        "tmux -L {} -f /dev/null new-session -d -s mule-{running} 'sleep 60'",
+        f.tmux
+    )]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    // Whole seconds, which is all `stat` reports. The dirs get ages of their
+    // own: a runtime read from one of those would be far off.
+    let now = SystemTime::UNIX_EPOCH
+        + Duration::from_secs(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+    backdate(&done_dir.join("cmd"), now, 4);
+    backdate(&done_dir.join("rc"), now, 2);
+    backdate(&running_dir.join("cmd"), now, 3);
+    for (dir, age) in [(&done_dir, 500), (&running_dir, 600), (&orphan_dir, 700)] {
+        backdate(dir, now, age);
+    }
+    // The running job's clock goes on: at least what was seeded, at most that
+    // and the time since.
+    let runs_for = |secs: u64| {
+        let most = SystemTime::now().duration_since(now).unwrap().as_secs() + 4;
+        assert!((3..=most).contains(&secs), "running for {secs}s of {most}s");
+    };
 
     let listing = f.out(&["ls", "--all"]);
     let header = listing.lines().next().unwrap_or_default();
     assert!(header.contains("RUNTIME"), "{header}");
     assert!(!header.contains("AGE"), "{header}");
-    let done_row = listing
-        .lines()
-        .find(|line| line.starts_with(&done))
-        .unwrap();
-    let displayed_runtime = done_row
-        .split_whitespace()
-        .nth(4)
-        .and_then(|cell| cell.strip_suffix('s'))
-        .and_then(|secs| secs.parse::<u64>().ok())
-        .unwrap_or_else(|| panic!("missing seconds runtime: {done_row}"));
-    assert!(displayed_runtime >= 2, "{done_row}");
-    let orphan_row = listing
-        .lines()
-        .find(|line| line.starts_with(&orphan))
-        .unwrap();
-    assert_eq!(
-        orphan_row.split_whitespace().nth(4),
-        Some("-"),
-        "an orphan's runtime is unknowable: {orphan_row}"
-    );
+    let cell = |id: &str| {
+        let row = listing.lines().find(|line| line.starts_with(id));
+        row.and_then(|row| row.split_whitespace().nth(4))
+            .unwrap_or_else(|| panic!("no runtime for {id}: {listing}"))
+    };
+    assert_eq!(cell(done), "2s");
+    assert_eq!(cell(orphan), "-", "an orphan's runtime is unknowable");
 
     let json: serde_json::Value = serde_json::from_str(&f.out(&["ls", "--all", "--json"])).unwrap();
     let jobs = json["items"].as_array().unwrap();
-    let runtime =
+    let listed =
         |id: &str| jobs.iter().find(|job| job["id"] == id).unwrap()["runtime_secs"].clone();
-    assert!(runtime(&done).as_u64().unwrap() >= 2);
-    assert!(runtime(&running).as_u64().unwrap() >= 2);
-    assert!(runtime(&orphan).is_null(), "{json}");
-
-    for (id, expected) in [(&running, Some(2)), (&done, Some(2)), (&orphan, None)] {
+    let polled = |id: &str| {
         let poll: serde_json::Value =
             serde_json::from_str(&f.out(&["poll", id, "--json"])).unwrap();
-        match expected {
-            Some(minimum) => assert!(poll["runtime_secs"].as_u64().unwrap() >= minimum),
-            None => assert!(poll["runtime_secs"].is_null(), "{poll}"),
-        }
+        poll["runtime_secs"].clone()
+    };
+    for runtime in [&listed as &dyn Fn(&str) -> serde_json::Value, &polled] {
+        assert_eq!(runtime(done), 2);
+        runs_for(runtime(running).as_u64().unwrap());
+        assert!(runtime(orphan).is_null());
     }
-    let running_poll = f.mule(&["poll", &running]);
+
+    let running_poll = f.mule(&["poll", running]);
     assert_eq!(
         String::from_utf8_lossy(&running_poll.stdout).trim(),
         "running"
@@ -431,8 +331,6 @@ fn ls_and_poll_report_runtime_from_real_artifact_mtimes() {
         "{}",
         String::from_utf8_lossy(&running_poll.stderr)
     );
-
-    let _ = f.mule(&["kill", &running]);
 }
 
 #[test]
@@ -522,34 +420,6 @@ fn prune_removes_finished_jobs_and_spares_running_and_orphans() {
     );
 
     let _ = f.mule(&["kill", &running]);
-}
-
-#[test]
-fn rm_drops_state_and_tolerates_a_missing_job() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let mut f = Fixture::new("rm");
-
-    let id = f.run("echo bye");
-    f.await_done(&id);
-    assert!(f.dir_exists(&id));
-
-    let out = f.mule(&["rm", &id]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(!f.dir_exists(&id), "rm must remove the state directory");
-
-    // Removing something already gone is not an error: `rm` is how a caller
-    // cleans up, and it must be safe to repeat.
-    let again = f.mule(&["rm", &id]);
-    assert!(again.status.success(), "rm must be idempotent");
-
-    // A well-formed id that was never a job behaves the same way.
-    let never = f.mule(&["rm", "abc123"]);
-    assert!(never.status.success(), "rm of an unknown id must not fail");
 }
 
 #[test]
@@ -647,87 +517,6 @@ fn run_wait_prints_the_output_of_an_instant_command() {
 }
 
 #[test]
-fn a_trivially_successful_job_reports_rc_zero() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let mut f = Fixture::new("rczero");
-
-    // `mule run true` reported rc 1. The wrapper ended with
-    // `[ -s .overflow ] && echo 1 > truncated`, and that test is the last
-    // command in the pipeline, so an empty overflow file made it exit 1 -- which
-    // became the job's status. Every successful job was affected.
-    for cmd in ["true", "ls", "echo hi", "printf ''"] {
-        let id = f.run(cmd);
-        f.await_done(&id);
-        assert_eq!(
-            f.out(&["poll", &id]),
-            "0",
-            "`{cmd}` must report success, not the truncation check's status"
-        );
-    }
-}
-
-#[test]
-fn a_mule_flag_after_the_command_warns_but_still_runs() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let mut f = Fixture::new("flagpos");
-
-    // `mule run ls --wait` sends `--wait` to `ls`, which must stay true --
-    // otherwise no command could take a flag mule also has. But it failed
-    // silently: the job dispatched, no output appeared because `--wait` never
-    // reached mule, and `ls` exited 1 on the unknown flag, which reads as a
-    // mule bug rather than a usage mistake.
-    let out = f.mule(&["run", "echo", "hi", "--wait"]);
-    assert!(out.status.success());
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    f.ids.push(id.clone());
-
-    let warning = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        warning.contains("--wait went to the command"),
-        "must warn about the swallowed flag: {warning}"
-    );
-    assert!(
-        warning.contains("mule run --wait echo"),
-        "must show the corrected form: {warning}"
-    );
-
-    // The command really did receive it, so the warning is accurate.
-    f.await_done(&id);
-    assert_eq!(f.artifact(&id, "cmd").trim(), "'echo' 'hi' '--wait'");
-
-    // `--` is the caller asserting the flags are the command's, so it silences
-    // the warning. Without this the escape hatch would nag on every use.
-    let explicit = f.mule(&["run", "--", "echo", "hi", "--wait"]);
-    let id2 = String::from_utf8_lossy(&explicit.stdout).trim().to_string();
-    f.ids.push(id2);
-    assert!(
-        !String::from_utf8_lossy(&explicit.stderr).contains("went to the command"),
-        "an explicit -- must silence the warning"
-    );
-
-    // Correct usage stays silent, and a flag mule does not own is not its
-    // business.
-    for args in [
-        vec!["run", "--wait", "echo", "quiet"],
-        vec!["run", "ls", "-la"],
-    ] {
-        let quiet = f.mule(&args);
-        let text = String::from_utf8_lossy(&quiet.stdout);
-        if let Some(line) = text.lines().next()
-            && line.len() == 6
-        {
-            f.ids.push(line.to_string());
-        }
-        assert!(
-            !String::from_utf8_lossy(&quiet.stderr).contains("went to the command"),
-            "{args:?} must not warn"
-        );
-    }
-}
-
-#[test]
 fn rm_all_clears_finished_jobs_and_never_stops_work() {
     require_sshd!();
     let _lane = fixture_lane();
@@ -794,21 +583,6 @@ fn rm_all_clears_finished_jobs_and_never_stops_work() {
 }
 
 #[test]
-fn rm_with_no_target_says_what_to_do() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let f = Fixture::new("rmnoarg");
-
-    // clap cannot express "one of a positional or a flag is required", so
-    // without this the user gets a bare usage dump for a reasonable command.
-    let out = f.mule(&["rm"]);
-    assert!(!out.status.success());
-    let text = String::from_utf8_lossy(&out.stderr);
-    assert!(text.contains("mule rm <id>"), "{text}");
-    assert!(text.contains("mule rm --all"), "{text}");
-}
-
-#[test]
 fn ls_explains_empty_and_hidden_results() {
     require_sshd!();
     let _lane = fixture_lane();
@@ -844,39 +618,103 @@ fn ls_explains_empty_and_hidden_results() {
 }
 
 #[test]
-fn ls_survives_a_command_containing_tabs_and_newlines() {
+fn ls_lists_real_jobs_one_row_each_whatever_their_commands_hold() {
     require_sshd!();
     let _lane = fixture_lane();
     let mut f = Fixture::new("lsweird");
 
+    // A job that runs throughout keeps the server up: a listing cannot race
+    // the last session's end.
+    let running = f.run("sleep 60");
+    let done = f.run("echo listed; exit 2");
     // The row format is tab-separated, so an un-encoded command containing a
     // tab or newline would silently shift or split a row.
-    let id = f.run("printf 'a\tb\nc'");
-    f.await_done(&id);
+    let weird = f.run("printf 'a\tb\nc'");
+    let long = "python3 -c \"print('ok')\n# this deliberately long comment makes the human listing truncate rather than wrap across the terminal\n#\ttabbed\"";
+    let multiline = f.run(long);
+    let sessions = |f: &Fixture| {
+        let out = f.sshd.ssh(&[&format!(
+            "tmux -L {} list-sessions -F '#{{session_name}}'",
+            f.tmux
+        )]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for id in [&done, &weird, &multiline] {
+        f.await_done(id);
+        while sessions(&f).contains(&format!("mule-{id}")) {
+            assert!(Instant::now() < deadline, "job {id}'s session never ended");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    assert!(sessions(&f).contains(&format!("mule-{running}")));
+    // Lock files live beside the jobs directory; they must never be listed as
+    // jobs. This shipped once: `dev.lock` appeared as an orphan.
+    let canary = f.sshd.state_root.join("mule/canary.lock");
+    std::fs::create_dir_all(&canary).unwrap();
 
-    let listing = f.out(&["ls", "--all"]);
-    let row = listing
-        .lines()
-        .find(|l| l.starts_with(&id))
-        .unwrap_or_else(|| panic!("job {id} missing from listing:\n{listing}"));
+    // The listing, and the status and stderr that explain a missing row.
+    let list = |args: &[&str]| {
+        let out = f.mule(args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {err}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), err)
+    };
+    let row = |(listing, err): &(String, String), id: &str| {
+        let rows: Vec<_> = listing.lines().filter(|l| l.starts_with(id)).collect();
+        let [row] = rows[..] else {
+            panic!("{} rows for {id} in:\n{listing}\nstderr: {err}", rows.len());
+        };
+        row.to_string()
+    };
+
+    let default = list(&["ls"]);
+    // The command is a base64 display copy on the host; `ls` must decode it,
+    // or the id column is meaningless.
+    let listed = row(&default, &done);
+    assert!(listed.contains("done"), "{listed}");
+    assert!(listed.contains("echo listed; exit 2"), "{listed}");
+    let listed = row(&default, &running);
+    assert!(listed.contains("running"), "{listed}");
+    assert!(listed.contains("sleep 60"), "{listed}");
     assert!(
-        row.contains("printf"),
-        "the command must appear on one row: {row:?}"
+        !default.0.contains(".lock"),
+        "lock files are not jobs: {}",
+        default.0
     );
-    // The table collapses whitespace so one job stays one scannable row. The
-    // tab and newline survive only on the machine surface -- a listing that
-    // dropped encoding would look identical in the table and lose them in JSON.
-    let json = f.out(&["ls", "--all", "--json"]);
+
+    // The table collapses whitespace so one job stays one scannable row, and
+    // marks a command it cut. The rest survives on the other surfaces.
+    let all = list(&["ls", "--all"]);
+    assert!(row(&all, &weird).contains("printf"));
+    let cut = row(&all, &multiline);
     assert!(
-        json.contains("\\t") && json.contains("\\n"),
-        "ls --json must keep the tab and newline: {json}"
+        cut.contains("python3 -c \"print('ok') # this deliberately"),
+        "{cut}"
     );
-    // One row per job, whatever the command contained.
-    assert_eq!(
-        listing.lines().filter(|l| l.starts_with(&id)).count(),
-        1,
-        "a tab or newline in a command must not split the row"
+    assert!(cut.ends_with('…'), "no visible marker: {cut}");
+    assert!(
+        !all.0.contains("tabbed"),
+        "embedded whitespace must not create a continuation row: {}",
+        all.0
     );
+    let full = row(&list(&["ls", "--all", "--full"]), &multiline);
+    assert!(full.contains("tabbed"), "{full}");
+    assert!(!full.contains('…'), "--full must not truncate: {full}");
+
+    let (json, err) = list(&["ls", "--all", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for (id, cmd) in [(&weird, "printf 'a\tb\nc'"), (&multiline, long)] {
+        let job = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == **id)
+            .unwrap_or_else(|| panic!("job {id} missing: {json}\n{err}"));
+        assert_eq!(job["cmd"], cmd, "--json must keep the complete command");
+    }
+
+    let _ = f.mule(&["kill", &running]);
 }
 
 #[test]
@@ -1009,52 +847,4 @@ fn prune_retains_many_old_keys_and_removes_eligible_unkeyed_jobs() {
             format!("scale.{id}\n")
         );
     }
-}
-
-#[test]
-fn rm_done_removes_a_large_batch_in_request_order() {
-    require_sshd!();
-    let _lane = fixture_lane();
-    let f = Fixture::new("rmscale");
-    let jobs: Vec<_> = (0..200)
-        .rev()
-        .map(|i| {
-            let id = format!("{i:06x}");
-            let dir = f.seed_job(&id, "true", Some("0\n\n"));
-            (id, dir)
-        })
-        .collect();
-    let pending = f.seed_job("ff0001", "true", Some("0\n"));
-    std::os::unix::fs::symlink("missing", pending.join("pending")).unwrap();
-    let corrupt = f.seed_job("ff0002", "true", Some("0\n1\n"));
-    let live = f.seed_job("ff0003", "true", Some("0\n"));
-    let started = f.sshd.ssh(&[&format!(
-        "tmux -L {} -f /dev/null new-session -d -s watch-ff0003 'sleep 60'",
-        f.tmux
-    )]);
-    assert!(
-        started.status.success(),
-        "{}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-
-    let expected: Vec<_> = jobs.iter().map(|(id, _)| id.as_str()).collect();
-    let mut args = vec!["rm", "--done", "ff0001", "ff0002"];
-    args.extend(&expected[..100]);
-    args.extend(["ff0003", "ff0004", expected[0]]);
-    args.extend(&expected[100..]);
-    let out = f.mule(&args);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
-        expected
-    );
-    assert!(jobs.iter().all(|(_, dir)| !dir.exists()));
-    assert!(pending.exists() && corrupt.exists() && live.exists());
 }

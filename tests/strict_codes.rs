@@ -66,16 +66,21 @@ fn strict_exec_leaves_other_codes_alone() {
 }
 
 #[test]
-fn strict_exec_no_master_is_still_3() {
-    let Some(h) = host("sc-exec-nomaster") else {
-        return;
-    };
+fn strict_exec_and_wait_without_a_master_are_still_3() {
+    let Some(h) = host("sc-nomaster") else { return };
+    // A real job, dispatched while the master was up.
+    let id = stdout(&h.mule(&["--quiet", "run", "exit 3"]));
     h.master_down(true);
+
     let out = h.mule(&["exec", "--strict-codes", "--", "exit 3"]);
     assert_eq!(code(&out), 3);
     let err = stderr(&out);
     assert!(err.contains("no control master"), "{err}");
     assert!(!err.contains("remapped"), "{err}");
+
+    let out = h.mule(&["wait", "--strict-codes", &id]);
+    assert_eq!(code(&out), 3);
+    assert!(!stderr(&out).contains("remapped"), "{}", stderr(&out));
 }
 
 #[test]
@@ -101,18 +106,6 @@ fn run_wait_and_wait_remap_only_under_the_flag() {
         stderr(&out).lines().next(),
         Some("mule: command exited 3 (remapped to 8)")
     );
-}
-
-#[test]
-fn strict_wait_no_master_is_still_3() {
-    let Some(h) = host("sc-wait-nomaster") else {
-        return;
-    };
-    let id = stdout(&h.mule(&["--quiet", "run", "exit 3"]));
-    h.master_down(true);
-    let out = h.mule(&["wait", "--strict-codes", &id]);
-    assert_eq!(code(&out), 3);
-    assert!(!stderr(&out).contains("remapped"));
 }
 
 #[test]

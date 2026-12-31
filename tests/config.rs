@@ -83,34 +83,32 @@ max_job_secs = 7200
 }
 
 #[test]
-fn single_host_needs_no_name() {
+fn a_host_lookup_finds_the_only_host_or_names_the_choices() {
+    // One host needs no name.
     let p = write_config("one", "[hosts.only]\n");
     let c = Config::load(&p).unwrap();
     assert_eq!(c.host(None).unwrap().name, "only");
     std::fs::remove_dir_all(tmp("one")).ok();
-}
 
-#[test]
-fn ambiguous_host_names_the_choices() {
-    let p = write_config("two", "[hosts.dev]\n[hosts.bubba]\n");
-    let c = Config::load(&p).unwrap();
-    let err = chain(c.host(None).unwrap_err());
     // Naming the choices is the whole value of the error: the fix is one flag
     // away and the user should not have to open the config to learn the names.
-    assert!(err.contains("dev"), "{err}");
-    assert!(err.contains("bubba"), "{err}");
-    assert!(err.contains("--host"), "{err}");
-    std::fs::remove_dir_all(tmp("two")).ok();
-}
-
-#[test]
-fn unknown_host_names_the_choices_too() {
-    let p = write_config("unk", "[hosts.dev]\n");
-    let c = Config::load(&p).unwrap();
-    let err = chain(c.host(Some("nope")).unwrap_err());
-    assert!(err.contains("nope"), "{err}");
-    assert!(err.contains("dev"), "{err}");
-    std::fs::remove_dir_all(tmp("unk")).ok();
+    for (tag, body, asked, named) in [
+        (
+            "two",
+            "[hosts.dev]\n[hosts.bubba]\n",
+            None,
+            ["dev", "bubba", "--host"].as_slice(),
+        ),
+        ("unk", "[hosts.dev]\n", Some("nope"), &["nope", "dev"]),
+    ] {
+        let p = write_config(tag, body);
+        let c = Config::load(&p).unwrap();
+        let err = chain(c.host(asked).unwrap_err());
+        for want in named {
+            assert!(err.contains(want), "{asked:?}: no {want:?} in {err}");
+        }
+        std::fs::remove_dir_all(tmp(tag)).ok();
+    }
 }
 
 #[test]

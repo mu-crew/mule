@@ -223,10 +223,19 @@ fn no_master_at_startup_is_exit_three_with_nothing_named() {
 
 #[test]
 fn a_rewritten_job_file_is_replaced_whole() {
-    let file = scratch().join("job");
+    let dir = scratch();
+    let file = dir.join("job");
     std::fs::write(&file, "stale contents that are longer\n").unwrap();
-    write_job_file(&file, &id()).unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a1b2c3\n");
+    for _ in 0..20 {
+        write_job_file(&file, &id()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a1b2c3\n");
+    }
+    // Every write used a temp file of its own, and left none behind.
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["job"], "{names:?}");
 }
 
 #[test]
@@ -269,20 +278,6 @@ fn a_planted_temp_symlink_is_never_followed() {
         "F is a regular file, not a link"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "a1b2c3\n");
-}
-
-#[test]
-fn every_temp_name_is_fresh_and_none_is_left_behind() {
-    let dir = scratch();
-    let file = dir.join("many.job");
-    for _ in 0..20 {
-        write_job_file(&file, &id()).unwrap();
-    }
-    let names: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(names, ["many.job"], "{names:?}");
 }
 
 // -- terminal states --------------------------------------------------------------
