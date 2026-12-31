@@ -88,12 +88,14 @@ fn removes_only_provably_finished_jobs_and_spares_the_rest() {
     let pending = job(&state, "bbbbb4", Some("0"));
     std::fs::write(pending.join("pending"), "").unwrap();
     std::fs::create_dir_all(job(&state, "bbbbb5", None).join("rc")).unwrap(); // non-regular rc
-    let unreadable = job(&state, "bbbbb6", Some("0"));
-    std::fs::set_permissions(
-        unreadable.join("rc"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
+    let rc = job(&state, "bbbbb6", Some("0")).join("rc");
+    std::fs::set_permissions(&rc, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::File::open(&rc).is_err();
+    if !unreadable {
+        eprintln!("skipping unreadable rc case: modes are not enforced for this user");
+        std::fs::remove_file(rc).unwrap();
+        std::fs::remove_dir(state.join("mule/jobs/bbbbb6")).unwrap();
+    }
     job(&state, "cccccc", Some("0")); // finished but mule-<id> alive
     job(&state, "dddddd", Some("0")); // finished but watch-<id> alive
     assert!(tmux(&["new-session", "-d", "-s", "mule-cccccc", "sleep 60"]).success());
@@ -124,17 +126,12 @@ fn removes_only_provably_finished_jobs_and_spares_the_rest() {
         v.sort();
         v
     };
-    assert_eq!(
-        left,
-        [
-            "bbbbb1", "bbbbb2", "bbbbb3", "bbbbb4", "bbbbb5", "bbbbb6", "cccccc", "dddddd"
-        ]
-    );
-    std::fs::set_permissions(
-        unreadable.join("rc"),
-        std::fs::Permissions::from_mode(0o644),
-    )
-    .ok();
+    let mut expected = vec!["bbbbb1", "bbbbb2", "bbbbb3", "bbbbb4", "bbbbb5"];
+    if unreadable {
+        expected.push("bbbbb6");
+    }
+    expected.extend(["cccccc", "dddddd"]);
+    assert_eq!(left, expected);
     let _ = std::fs::remove_dir_all(state);
 }
 

@@ -290,7 +290,6 @@ fn collect(
     let dir = state_dir(id);
     let socket = &host.tmux_socket;
     let max = host.max_log_bytes;
-    // `$(( ))` rather than the bare `wc -c` output, which BSD pads with spaces.
     // stderr has no wrapper-side cap, so it is bounded here on the way out; a
     // command whose error stream outgrows the cap is treated as truncated too.
     let script = format!(

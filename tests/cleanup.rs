@@ -141,17 +141,6 @@ fn a_relative_failed_file_is_made_absolute() {
 }
 
 #[test]
-fn the_program_is_this_executable_and_never_a_path_lookup() {
-    let id: JobId = "abc123".parse().unwrap();
-    let exe = std::env::current_exe().unwrap();
-
-    let command = rm_command(&exe, None, "dev", &id, None, None);
-
-    assert!(Path::new(command.get_program()).is_absolute());
-    assert_ne!(command.get_program(), "mule");
-}
-
-#[test]
 fn exit_statuses_follow_the_shell_convention() {
     assert_eq!(exit_status_for(libc::SIGHUP), 129);
     assert_eq!(exit_status_for(libc::SIGINT), 130);

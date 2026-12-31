@@ -16,6 +16,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use common::local::json;
+use common::local::stdout;
 use common::sshd::Sshd;
 use serde_json::{Value, json as rpc};
 
@@ -217,41 +219,18 @@ impl<'a> Tmux<'a> {
 
 impl Drop for Tmux<'_> {
     fn drop(&mut self) {
-        let script = format!(
-            "p=$(tmux -L {name} display-message -p '#{{socket_path}}' 2>/dev/null); \
-             tmux -L {name} kill-server 2>/dev/null; \
-             for c in \"$p\" \"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)/{name}\"; do \
-               [ -n \"$c\" ] && [ -S \"$c\" ] && rm -f \"$c\"; \
-             done; exit 0",
-            name = self.name
-        );
-        let _ = self.sshd.ssh(&[&script]);
+        self.sshd.cleanup_tmux(&self.name);
     }
-}
-
-fn stdout(out: &std::process::Output) -> String {
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn json(out: &std::process::Output) -> serde_json::Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("not json ({e}): {:?} / {}", stdout(out), stderr(out)))
-}
-
 fn job_ids(sshd: &Sshd) -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(sshd.state_root.join("mule/jobs"))
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort();
-    ids
+    common::local::job_ids(&sshd.state_root.join("mule/jobs"))
+        .into_iter()
+        .collect()
 }
 
 fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {

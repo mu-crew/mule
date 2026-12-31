@@ -8,10 +8,13 @@
 //! generation, before the fence is released. `tests/local_sshd.rs` drives the
 //! real binary for what a `Fake` cannot see.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use common::local::isolate_state;
 
 use mule::config::{Config, Host};
 use mule::errors::{MuleError, exit_code};
@@ -21,24 +24,19 @@ use mule::stopfence::StopFence;
 use mule::transport::{Fake, Output};
 use mule::wrapper::JobId;
 
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-attach-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Safe: runs once, before any thread reads it.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
+fn host() -> Host {
+    Config::parse(&format!(
+        "[hosts.attach]\ntarget = \"h\"\nsocket = {:?}\n",
+        isolate_state().join("attach.sock")
+    ))
+    .unwrap()
+    .host(None)
+    .unwrap()
+    .clone()
 }
 
-fn host() -> Host {
-    isolate_state();
-    Config::parse("[hosts.attach]\ntarget = \"h\"\n")
-        .unwrap()
-        .host(None)
-        .unwrap()
-        .clone()
+fn scratch() -> PathBuf {
+    common::local::scratch("attach")
 }
 
 fn id() -> JobId {
@@ -47,21 +45,6 @@ fn id() -> JobId {
 
 fn other() -> JobId {
     "ffff00".parse().unwrap()
-}
-
-fn scratch() -> PathBuf {
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "mule-attach-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Pids are reused, and nothing removes these dirs: a later run with
-    // this run's pid found an old run's job file and fence in its scratch
-    // dir (all of tests/attach.rs failed at once). Start empty.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 fn reply(exists: u8, rc: &str, alive: u8) -> Output {
@@ -84,7 +67,6 @@ fn fence_at(dir: &Path, generation: u64) -> StopFence {
     fence
 }
 
-/// `attach` with a recording `on_owned`.
 fn attach_recording(
     fake: &Fake,
     job_file: &Path,

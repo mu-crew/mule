@@ -7,6 +7,8 @@
 //! terminal state, holding on through a lost master, drift repair, the mirror
 //! window, and the order of the signal path.
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixListener;
@@ -15,6 +17,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::local::isolate_state;
+
 use mule::config::{Config, Host};
 use mule::errors::{EXIT_ORPHAN, MuleError};
 use mule::forward::{Spec, read_record};
@@ -22,17 +26,6 @@ use mule::jobfile::write_job_file;
 use mule::lease::{Hold, Request, SignalSteps, hold, on_signal, start};
 use mule::transport::{Fake, MuxOp, Output, Transport};
 use mule::wrapper::{JobId, JobMetadata};
-
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-lease-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Safe: runs once, before any thread reads it.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 fn host() -> Host {
     isolate_state();
@@ -43,24 +36,12 @@ fn host() -> Host {
         .clone()
 }
 
-fn id() -> JobId {
-    "a1b2c3".parse().unwrap()
+fn scratch() -> PathBuf {
+    common::local::scratch_in(Path::new("/tmp"), "lease")
 }
 
-/// A short directory: unix socket paths are capped near 104 bytes on macOS.
-fn scratch() -> PathBuf {
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    let dir = PathBuf::from(format!(
-        "/tmp/ml-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Pids are reused, and nothing removes these dirs: a later run with
-    // this run's pid found an old run's job file and fence in its scratch
-    // dir (all of tests/attach.rs failed at once). Start empty.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn id() -> JobId {
+    "a1b2c3".parse().unwrap()
 }
 
 type Listeners = Arc<Mutex<HashMap<PathBuf, UnixListener>>>;

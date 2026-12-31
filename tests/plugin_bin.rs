@@ -524,7 +524,7 @@ fn a_timeout_has_no_exit_code() {
     let Some(h) = host("pb-timeout") else { return };
     let mut p = Plugin::start(&h);
     let v = p.exec("exec sleep 30", 500);
-    assert!(v["result"]["exitCode"].is_null(), "{v}");
+    assert_eq!(v["result"].get("exitCode"), Some(&Value::Null), "{v}");
 }
 
 #[test]
@@ -624,7 +624,7 @@ fn nothing_starts_after_the_wire_deadline() {
     // A live deadline also bounds the run: 700 ms left of a 30 s timeoutMs.
     let t = std::time::Instant::now();
     let v = p.exec_by("exec sleep 30", 30_000, now_ms() + 700);
-    assert!(v["result"]["exitCode"].is_null(), "{v}");
+    assert_eq!(v["result"].get("exitCode"), Some(&Value::Null), "{v}");
     // Not the 30 s timeoutMs. Alone it is 2-4 s (700 ms plus the stop); in a
     // loaded 12-test run (load 12) it went past 8 s, hence the headroom.
     assert!(t.elapsed() < std::time::Duration::from_secs(20));
@@ -667,26 +667,46 @@ fn a_cancel_right_behind_its_request_runs_nothing() {
     assert!(!started.exists(), "a cancelled call was dispatched");
 }
 
-#[test]
-fn eof_kills_the_local_ssh_a_stalled_call_holds() {
-    let Some(h) = host("pb-eof") else { return };
+fn stall_ssh(h: &ShimHost) -> std::path::PathBuf {
     let pids = h.dir.join("pids");
     let shim = h.dir.join("ssh");
     let text = std::fs::read_to_string(&shim).unwrap();
-    // Every non-`-O` ssh records itself and stalls (a hung session).
+    // Every non-mux ssh records itself and stalls to simulate a hung session.
     write_exec(
         &shim,
         text.replace(
             "exec sh -c \"$last\"",
-            &format!("echo $$ >> {}; exec sleep 300", pids.display()),
+            &format!(
+                "echo $$ >> {}; exec sleep 300",
+                mule::cli::shell_quote(pids.to_str().unwrap())
+            ),
         ),
     )
     .unwrap();
-    // And `ps` is useless (absent, or failing): shutdown must not depend on
-    // discovering the tree. A stalled helper has to die regardless.
+    // Shutdown cannot rely on ps discovering the process tree.
     let ps = h.dir.join("ps");
     write_exec(&ps, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    pids
+}
+
+fn assert_ssh_gone(pids: &std::path::Path) {
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let all = std::fs::read_to_string(pids).expect("ssh never ran");
+    assert!(!all.trim().is_empty(), "ssh never ran");
+    for pid in all.lines().map(|line| line.trim().parse::<i32>().unwrap()) {
+        // SAFETY: signal 0 probes for existence. Kill any helper left behind.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!alive, "ssh {pid} outlived the plugin");
+    }
+}
+
+#[test]
+fn eof_kills_the_local_ssh_a_stalled_call_holds() {
+    let Some(h) = host("pb-eof") else { return };
+    let pids = stall_ssh(&h);
     let mut p = Plugin::start(&h);
     p.send(
         1,
@@ -705,16 +725,7 @@ fn eof_kills_the_local_ssh_a_stalled_call_holds() {
     let t = std::time::Instant::now();
     p.child.wait().unwrap();
     assert!(t.elapsed() < std::time::Duration::from_secs(10));
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let all = std::fs::read_to_string(&pids).unwrap();
-    for pid in all.lines().map(|l| l.trim().parse::<i32>().unwrap()) {
-        // SAFETY: signal 0 only probes for existence.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        if alive {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        assert!(!alive, "ssh {pid} outlived the plugin");
-    }
+    assert_ssh_gone(&pids);
 }
 
 #[test]
@@ -894,41 +905,15 @@ fn preflight_uses_the_snapshot_and_dispatches_before_the_deadline() {
 #[test]
 fn eof_after_a_timeout_reply_still_kills_the_stalled_helper() {
     let Some(h) = host("pb-eof-late") else { return };
-    let pids = h.dir.join("pids");
-    let shim = h.dir.join("ssh");
-    let text = std::fs::read_to_string(&shim).unwrap();
-    write_exec(
-        &shim,
-        text.replace(
-            "exec sh -c \"$last\"",
-            &format!("echo $$ >> {}; exec sleep 300", pids.display()),
-        ),
-    )
-    .unwrap();
-    let ps = h.dir.join("ps");
-    write_exec(&ps, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let pids = stall_ssh(&h);
     let mut p = Plugin::start(&h);
     // The timeout reply empties the call map; the helper may still live.
     let v = p.exec("true", 4_000);
-    assert!(v["result"]["exitCode"].is_null(), "{v}");
+    assert_eq!(v["result"].get("exitCode"), Some(&Value::Null), "{v}");
     std::thread::sleep(std::time::Duration::from_millis(200));
     drop(p.stdin.take());
     p.child.wait().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let all = std::fs::read_to_string(&pids).unwrap();
-    assert!(!all.trim().is_empty(), "ssh never ran");
-    for pid in all.lines().map(|l| l.trim().parse::<i32>().unwrap()) {
-        // SAFETY: signal 0 only probes for existence.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        if alive {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        assert!(
-            !alive,
-            "ssh {pid} outlived the plugin after a timeout reply"
-        );
-    }
+    assert_ssh_gone(&pids);
 }
 
 #[test]

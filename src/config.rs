@@ -137,8 +137,8 @@ fn expand_tilde(raw: &str) -> Result<PathBuf> {
 pub const TEMPLATE: &str = "\
 # mule hosts. Uncomment and edit -- the section name is what you pass to --host.
 #
-# One block per host. `target` is the only key worth setting by hand; every
-# other line below shows its default and can stay commented out.
+# One block per host. All keys are optional. Values below show the defaults
+# except for the example `default_cwd`, which is unset by default.
 #
 # [hosts.build]
 # target      = \"build\"                    # ssh target (default: section name)
@@ -220,13 +220,10 @@ pub fn default_path() -> Result<PathBuf> {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        Self::read(path, Self::parse)
-    }
-
-    fn read(path: &Path, parse: fn(&str) -> Result<Self>) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg = parse(&text).with_context(|| format!("in config {}", path.display()))?;
+        let mut cfg =
+            Self::parse(&text).with_context(|| format!("in config {}", path.display()))?;
         cfg.source = Some(path.to_path_buf());
         Ok(cfg)
     }

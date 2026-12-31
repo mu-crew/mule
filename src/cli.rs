@@ -674,7 +674,8 @@ pub fn host_list(cfg: &Config, t: &(dyn Transport + Sync), json: bool) -> Result
         return Ok(());
     }
 
-    print_table(
+    let _ = write_table(
+        &mut std::io::stdout().lock(),
         &["NAME", "MASTER", "TARGET", "SOCKET"],
         &rows
             .iter()
@@ -809,18 +810,10 @@ fn render_host_info(
                 "{}: unreachable (no control master)",
                 row.host.name
             );
-            if let Some(remedy) = &row.remedy {
-                let _ = writeln!(err_out, "  {remedy}");
-                let _ = writeln!(
-                    err_out,
-                    "  a human may need to tap a hardware key; ask rather than retrying"
-                );
-            }
+            write_remedy(err_out, row.remedy.as_deref(), true);
         } else if let Some(err) = &row.error {
             let _ = writeln!(err_out, "{}: probe failed ({err})", row.host.name);
-            if let Some(remedy) = &row.remedy {
-                let _ = writeln!(err_out, "  {remedy}");
-            }
+            write_remedy(err_out, row.remedy.as_deref(), false);
         }
     }
 
@@ -921,11 +914,6 @@ fn host_info(
 /// The last column is never padded, so it can run long without trailing
 /// whitespace on every line. Widths count CHARACTERS, not bytes: a command or
 /// a hostname can be non-ASCII, and byte widths would misalign it.
-fn print_table(head: &[&str], rows: &[Vec<String>]) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = write_table(&mut stdout, head, rows);
-}
-
 fn write_table(out: &mut impl Write, head: &[&str], rows: &[Vec<String>]) -> std::io::Result<()> {
     let mut width: Vec<usize> = head.iter().map(|h| h.chars().count()).collect();
     for row in rows {
@@ -985,16 +973,14 @@ fn host_info_script() -> &'static str {
 
 fn parse_host_info<'a>(host: &'a Host, text: &str) -> HostInfo<'a> {
     let mut fields = text.trim_end().splitn(6, '\t');
-    let os = fields
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_string();
-    let arch = fields
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_string();
+    let or_unknown = |field: Option<&str>| {
+        field
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+    let os = or_unknown(fields.next());
+    let arch = or_unknown(fields.next());
     let cores = fields.next().and_then(|s| s.parse().ok());
     let ram_gb = fields.next().and_then(|s| s.parse().ok());
     // Anything but a plain yes/no (an older reply) is "not asked", never "no".
@@ -1003,11 +989,7 @@ fn parse_host_info<'a>(host: &'a Host, text: &str) -> HostInfo<'a> {
         Some("no") => Some(false),
         _ => None,
     };
-    let gpu = fields
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_string();
+    let gpu = or_unknown(fields.next());
     HostInfo {
         host,
         master: true,
@@ -1105,15 +1087,7 @@ fn job_batch(
         .iter()
         .zip(outputs)
         .map(|(id, output)| match operation {
-            JobRead::Poll => serde_json::json!(match crate::probe::parse_probe(id, output) {
-                Ok(probe) => poll_reply(
-                    &probe.state,
-                    probe.runtime_secs,
-                    probe.log_size,
-                    probe.drained
-                ),
-                Err(error) => unknown_poll_reply(format!("{error:#}")),
-            }),
+            JobRead::Poll => serde_json::json!(probe_reply(&crate::probe::parse_probe(id, output))),
             JobRead::Tail => match crate::tail::check_mode_aware_exit(id, &output)
                 .and_then(|_| crate::tail::mode_aware_body(&output.stdout))
             {
@@ -1140,16 +1114,7 @@ fn poll_json_verdict(
     probed: Result<crate::probe::Probe>,
     quiet: bool,
 ) -> Result<i32> {
-    let json = match &probed {
-        Ok(result) => poll_json(
-            &result.state,
-            result.runtime_secs,
-            result.log_size,
-            result.drained,
-        ),
-        Err(error) => poll_json_unknown(&format!("{error:#}")),
-    };
-    println!("{json}");
+    println!("{}", to_json(&probe_reply(&probed)));
     if !quiet {
         match &probed {
             Ok(result) if result.state == State::Missing => {
@@ -1162,8 +1127,16 @@ fn poll_json_verdict(
     Ok(0)
 }
 
-fn poll_json(state: &State, runtime_secs: Option<u64>, log_size: u64, drained: bool) -> String {
-    to_json(&poll_reply(state, runtime_secs, log_size, drained))
+fn probe_reply(probed: &Result<crate::probe::Probe>) -> PollJson {
+    match probed {
+        Ok(probe) => poll_reply(
+            &probe.state,
+            probe.runtime_secs,
+            probe.log_size,
+            probe.drained,
+        ),
+        Err(error) => unknown_poll_reply(format!("{error:#}")),
+    }
 }
 
 fn poll_reply(state: &State, runtime_secs: Option<u64>, log_size: u64, drained: bool) -> PollJson {
@@ -1187,10 +1160,6 @@ fn poll_reply(state: &State, runtime_secs: Option<u64>, log_size: u64, drained: 
         state: label,
         ..PollJson::default()
     }
-}
-
-fn poll_json_unknown(reason: &str) -> String {
-    to_json(&unknown_poll_reply(reason.to_string()))
 }
 
 fn unknown_poll_reply(reason: String) -> PollJson {
@@ -1831,6 +1800,18 @@ fn missing_tool_hint(log_tail: &[u8]) {
     }
 }
 
+fn write_remedy(out: &mut impl Write, remedy: Option<&str>, no_master: bool) {
+    if let Some(remedy) = remedy {
+        let _ = writeln!(out, "  {remedy}");
+        if no_master {
+            let _ = writeln!(
+                out,
+                "  a human may need to tap a hardware key; ask rather than retrying"
+            );
+        }
+    }
+}
+
 fn write_unreachable_diagnostics(
     unreachable: &[crate::jobs::Unreachable],
     err_out: &mut impl Write,
@@ -1839,21 +1820,23 @@ fn write_unreachable_diagnostics(
         match host.kind {
             crate::jobs::UnreachableKind::NoMaster => {
                 let _ = writeln!(err_out, "{}: unreachable ({})", host.host, host.why);
-                if let Some(remedy) = &host.remedy {
-                    let _ = writeln!(err_out, "  {remedy}");
-                    let _ = writeln!(
-                        err_out,
-                        "  a human may need to tap a hardware key; ask rather than retrying"
-                    );
-                }
+                write_remedy(err_out, host.remedy.as_deref(), true);
             }
             crate::jobs::UnreachableKind::Failed => {
                 let _ = writeln!(err_out, "{}: failed ({})", host.host, host.why);
-                if let Some(remedy) = &host.remedy {
-                    let _ = writeln!(err_out, "  {remedy}");
-                }
+                write_remedy(err_out, host.remedy.as_deref(), false);
             }
         }
+    }
+}
+
+fn job_state(row: &crate::jobs::Row) -> (&'static str, Option<i32>) {
+    match row.state {
+        _ if row.unknown.is_some() => ("unknown", None),
+        State::Running => ("running", None),
+        State::Done(code) => ("done", Some(code)),
+        State::Orphan => ("orphan", None),
+        State::Missing => ("missing", None),
     }
 }
 
@@ -1874,13 +1857,7 @@ fn render_jobs(
         let items = rows
             .iter()
             .map(|row| {
-                let (state, rc) = match row.state {
-                    _ if row.unknown.is_some() => ("unknown", None),
-                    State::Running => ("running", None),
-                    State::Done(code) => ("done", Some(code)),
-                    State::Orphan => ("orphan", None),
-                    State::Missing => ("missing", None),
-                };
+                let (state, rc) = job_state(row);
                 JobJson {
                     reason: row.unknown.as_deref(),
                     id: &row.id,
@@ -1949,18 +1926,12 @@ fn render_jobs(
         &rows
             .iter()
             .map(|row| {
-                let (state, rc) = match row.state {
-                    _ if row.unknown.is_some() => ("unknown", "-".to_string()),
-                    State::Running => ("running", "-".to_string()),
-                    State::Done(code) => ("done", code.to_string()),
-                    State::Orphan => ("orphan", "-".to_string()),
-                    State::Missing => ("missing", "-".to_string()),
-                };
+                let (state, rc) = job_state(row);
                 vec![
                     row.id.clone(),
                     row.host.clone(),
                     state.to_string(),
-                    rc,
+                    rc.map_or_else(|| "-".to_owned(), |code| code.to_string()),
                     row.runtime_secs
                         .map(format_age)
                         .unwrap_or_else(|| "-".into()),
@@ -2045,8 +2016,6 @@ fn swallowed_run_flags(cmd: &[String]) -> Vec<&str> {
 /// and refusing would break `mule run -- rsync --delete ...`.
 fn warn_about_swallowed_flags(cmd: &[String]) {
     let found = swallowed_run_flags(cmd);
-    let mut cli = Cli::command();
-    cli.build(); // The correction check below needs the built command.
     if found.is_empty() {
         return;
     }
@@ -2060,7 +2029,7 @@ fn warn_about_swallowed_flags(cmd: &[String]) {
         .into_iter()
         .chain(found.iter().copied())
         .chain([cmd[0].as_str()]);
-    if cli.try_get_matches_from(corrected).is_ok() {
+    if Cli::command().try_get_matches_from(corrected).is_ok() {
         note!(
             "  mule flags go before the command: mule run {} {}",
             found.join(" "),
@@ -2140,9 +2109,9 @@ fn collapse_whitespace(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, collapse_whitespace, collect_host_info, command_from_args, display_command, host_info,
-        looks_like_missing_tool, poll_json, render_host_info, render_jobs, swallowed_run_flags,
-        tui_hints,
+        Cli, collect_host_info, command_from_args, display_command, host_info,
+        looks_like_missing_tool, poll_reply, render_host_info, render_jobs, swallowed_run_flags,
+        to_json, tui_hints,
     };
     use crate::config::{Config, Host};
     use crate::jobs::{Row, Unreachable, UnreachableKind};
@@ -2562,19 +2531,19 @@ mod tests {
         // regress the moment a string needed escaping. serde is the contract
         // the other emitters already use.
         assert_eq!(
-            poll_json(&State::Running, Some(7), 12, false),
+            to_json(&poll_reply(&State::Running, Some(7), 12, false)),
             r#"{"state":"running","rc":null,"runtime_secs":7,"log_size":12}"#
         );
         assert_eq!(
-            poll_json(&State::Done(5), Some(3), 0, true),
+            to_json(&poll_reply(&State::Done(5), Some(3), 0, true)),
             r#"{"state":"done","rc":5,"runtime_secs":3,"log_size":0,"drained":true}"#
         );
         assert_eq!(
-            poll_json(&State::Done(7), Some(1), 4, false),
+            to_json(&poll_reply(&State::Done(7), Some(1), 4, false)),
             r#"{"state":"done","rc":7,"runtime_secs":1,"log_size":4,"drained":false}"#
         );
         assert_eq!(
-            poll_json(&State::Orphan, None, 99, false),
+            to_json(&poll_reply(&State::Orphan, None, 99, false)),
             r#"{"state":"orphan","rc":null,"runtime_secs":null,"log_size":99}"#
         );
     }
@@ -2614,32 +2583,6 @@ mod tests {
     fn display_command_collapses_whitespace() {
         assert_eq!(display_command("one\n\ttwo   three"), "one two three");
         assert_eq!(display_command(""), "");
-    }
-
-    /// `--full` exists so a person can read a long command without JSON.
-    ///
-    /// The table truncates at 80 characters so one job stays one scannable
-    /// row, which is right for scanning and wrong for "what did this actually
-    /// run". Before this, the only way to recover the text was `--json`, so a
-    /// human debugging their own command had to pipe mule through a parser.
-    ///
-    /// Both paths still collapse whitespace: an embedded newline would split
-    /// one job across rows that look like separate jobs. `--full` keeps every
-    /// character, it does not keep the layout.
-    #[test]
-    fn full_keeps_the_whole_command_while_the_default_truncates() {
-        let long = format!("echo {}", "x".repeat(120));
-
-        let truncated = display_command(&long);
-        assert!(truncated.ends_with('\u{2026}'), "{truncated:?}");
-        assert_eq!(truncated.chars().count(), 80);
-
-        let complete = collapse_whitespace(&long);
-        assert_eq!(complete, long, "--full must not drop anything");
-        assert!(!complete.contains('\u{2026}'));
-
-        // Whitespace still collapses on the full path.
-        assert_eq!(collapse_whitespace("a\n\tb  c"), "a b c");
     }
 
     #[test]

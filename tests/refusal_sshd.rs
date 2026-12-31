@@ -74,22 +74,6 @@ fn hold(sshd: &Sshd, secs: u32, tag: &str) -> std::process::Child {
     child
 }
 
-fn master_pid(sshd: &Sshd) -> i32 {
-    let out = Command::new(sshd.dir.join("ssh"))
-        .arg("-S")
-        .arg(&sshd.socket)
-        .args(["-O", "check", "127.0.0.1"])
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stderr);
-    let pid = text
-        .split("pid=")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .unwrap_or_else(|| panic!("no pid in {text:?}"));
-    pid.trim().parse().unwrap()
-}
-
 fn kill(pid: i32, signal: &str) {
     assert!(
         Command::new("kill")
@@ -234,7 +218,7 @@ fn a_stopped_master_fails_the_check_within_its_bound(sshd: &Sshd, host: &Host) {
     // A plain `-O check` against a SIGSTOPped master was still blocked at
     // 12.31s (measured); every verb checks before it queues.
     // On a thread, so a regression fails here instead of hanging the suite.
-    let pid = master_pid(sshd);
+    let pid = sshd.master_pid();
     kill(pid, "-STOP");
     let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();

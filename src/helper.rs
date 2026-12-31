@@ -127,9 +127,7 @@ mod tests {
             }
         }
         let _remove = Remove(root.clone());
-        let dirs: Vec<_> = ["missing", "dir", "noexec", "shim", "later"]
-            .map(|name| root.join(name))
-            .into();
+        let dirs = ["missing", "dir", "noexec", "shim", "later"].map(|name| root.join(name));
         for dir in &dirs[1..] {
             fs::create_dir(dir)?;
         }

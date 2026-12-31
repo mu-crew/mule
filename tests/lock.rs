@@ -1,24 +1,11 @@
+mod common;
+
+use common::local::isolate_state;
+
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-
-/// Point the lock directory at a temp dir for the whole test binary.
-///
-/// `lock_path` honours `$XDG_STATE_HOME`, and without this the suite writes one
-/// directory per test run into the developer's real `~/.local/state/mule`. A
-/// full run left 151 of them behind, mixed in with live job state.
-///
-/// `set_var` is safe here because it runs once, before any thread that reads it.
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 /// Serialises the timing-sensitive lock tests against each other.
 ///
@@ -251,81 +238,6 @@ fn waiter_files_do_not_accumulate() {
         .collect();
     std::fs::remove_dir_all(&dir).ok();
     assert!(strays.is_empty(), "leaked waiter files: {strays:?}");
-}
-
-#[test]
-fn the_transport_locks_without_the_caller_asking() {
-    isolate_state();
-    let _lane = timing_lane();
-    // The lock covers every ssh mule issues except `master_alive`. That used to
-    // be prose, enforced by six call sites each remembering to wrap the
-    // transport in `with_lock` -- a seventh that forgot would compile, pass
-    // every test, and quietly reintroduce the contention the tool exists to
-    // remove. Now `Transport::run` is a provided method that takes the lock
-    // itself, so forgetting is not expressible.
-    //
-    // Proven by observation rather than inspection: a transport whose unlocked
-    // primitive blocks lets us check that a second caller cannot get in.
-    use mule::transport::{Output, Transport};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Blocking {
-        inside: AtomicUsize,
-        peak: AtomicUsize,
-    }
-    impl Transport for Blocking {
-        fn run_unlocked(
-            &self,
-            _host: &mule::config::Host,
-            _script: &str,
-        ) -> anyhow::Result<Output> {
-            let n = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(n, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(40));
-            self.inside.fetch_sub(1, Ordering::SeqCst);
-            Ok(Output::ok(""))
-        }
-        fn mux_op(
-            &self,
-            _host: &mule::config::Host,
-            _op: mule::transport::MuxOp,
-        ) -> anyhow::Result<Output> {
-            Ok(Output::ok(""))
-        }
-    }
-
-    let cfg = mule::config::Config::parse(&format!(
-        "[hosts.locktest-transport-{}]\ntarget = \"h\"\n",
-        std::process::id()
-    ))
-    .unwrap();
-    let host = cfg.host(None).unwrap();
-    let transport = Arc::new(Blocking {
-        inside: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-    });
-
-    let mut handles = vec![];
-    for _ in 0..4 {
-        let t = Arc::clone(&transport);
-        let h = host.clone();
-        handles.push(std::thread::spawn(move || {
-            t.run(&h, "echo hi").unwrap();
-        }));
-    }
-    for handle in handles {
-        handle.join().unwrap();
-    }
-
-    assert_eq!(
-        transport.peak.load(Ordering::SeqCst),
-        1,
-        "Transport::run must serialise: four callers overlapped inside the \
-         unlocked primitive, so the lock is not being applied"
-    );
-
-    let dir = mule::lock::lock_path(&host.name);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

@@ -1,26 +1,13 @@
+mod common;
+
 use std::path::PathBuf;
 use std::time::Duration;
+
+use common::local::isolate_state;
 
 use mule::config::Host;
 use mule::probe::{State, next_interval, probe};
 use mule::transport::{Fake, Output};
-
-/// Point the lock directory at a temp dir for the whole test binary.
-///
-/// `lock_path` honours `$XDG_STATE_HOME`, and without this the suite writes one
-/// directory per test run into the developer's real `~/.local/state/mule`. A
-/// full run left 151 of them behind, mixed in with live job state.
-///
-/// `set_var` is safe here because it runs once, before any thread that reads it.
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 fn host() -> Host {
     isolate_state();
@@ -73,19 +60,8 @@ fn preserves_arbitrary_log_bytes_after_the_header() {
     assert_eq!(result.log_size, 22);
     assert_eq!(result.bytes, b"rc=9\nbytes:\n\xff\0tail");
     let scripts = fake.scripts();
-    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts.len(), 1, "one probe uses one round trip");
     assert!(scripts[0].contains("tail -c +18"));
-}
-
-#[test]
-fn probe_is_one_remote_round_trip() {
-    isolate_state();
-    let fake = Fake::new();
-    fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
-
-    probe(&fake, &host(), &"abc123".parse().unwrap(), 0).unwrap();
-
-    assert_eq!(fake.scripts().len(), 1);
 }
 
 #[test]

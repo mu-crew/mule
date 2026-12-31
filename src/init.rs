@@ -104,24 +104,9 @@ struct Registration {
 fn register(mu: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
     // The npm launcher runs the native mule from its platform package. Only
     // use the companion beside that binary, not some other install on PATH.
-    let mule = std::env::current_exe()?.canonicalize()?;
-    let plugin = mule.with_file_name(PLUGIN);
-    let meta = std::fs::metadata(&plugin).with_context(|| {
-        format!("missing companion {}\nnext: install a mule package that includes both binaries and rerun `mule init`", plugin.display())
-    })?;
-    check_trust(&mule, &plugin, &meta, config)?;
+    let argv = companion_argv("mu", PLUGIN, "both binaries", config)?;
 
-    let utf8 = |p: &Path| {
-        p.to_str().map(str::to_owned).ok_or_else(|| {
-            anyhow!("mu cannot register a non-UTF-8 path\nnext: move {} to a UTF-8 path and rerun `mule init`", p.display())
-        })
-    };
-    let mut argv = vec![utf8(&plugin)?];
-    if let Some(config) = config {
-        argv.extend(["--config".into(), utf8(config)?]);
-    }
-
-    let registered = mu_output(mu, &["plugin", "list", "--json"])
+    let registered = registry_output("mu", mu, &["plugin", "list", "--json"])
         .and_then(|out| {
             let reply: RegistryReply =
                 serde_json::from_slice(&out).context("reading mu's plugin list")?;
@@ -156,12 +141,12 @@ fn register(mu: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
     args.extend(["mule", "--"]);
     args.extend(argv.iter().map(String::as_str));
     if replacing {
-        mu_output(mu, &args).context(
+        registry_output("mu", mu, &args).context(
             "next: upgrade mu to a version whose `mu plugin add` supports --replace, or remove the plugin with `mu plugin rm mule` and rerun `mule init`",
         )?;
         writeln!(io::stdout(), "updated mule registration with mu")?;
     } else {
-        mu_output(mu, &args)
+        registry_output("mu", mu, &args)
             .context("next: fix the `mu plugin add` error and rerun `mule init`")?;
         writeln!(io::stdout(), "registered mule with mu")?;
     }
@@ -186,30 +171,9 @@ struct Mu3PluginRow {
 }
 
 fn register_mu3(mu3: &Path, config: Option<&Path>, replace: bool) -> Result<()> {
-    let mule = std::env::current_exe()?.canonicalize()?;
-    let plugin = mule.with_file_name(MU3_PLUGIN);
-    let meta = std::fs::metadata(&plugin).with_context(|| {
-        format!(
-            "missing companion {}\nnext: install a mule package that includes {MU3_PLUGIN} and rerun `mule init`",
-            plugin.display()
-        )
-    })?;
-    check_trust(&mule, &plugin, &meta, config)?;
+    let argv = companion_argv("mu3", MU3_PLUGIN, MU3_PLUGIN, config)?;
 
-    let utf8 = |p: &Path| {
-        p.to_str().map(str::to_owned).ok_or_else(|| {
-            anyhow!(
-                "mu3 cannot register a non-UTF-8 path\nnext: move {} to a UTF-8 path and rerun `mule init`",
-                p.display()
-            )
-        })
-    };
-    let mut argv = vec![utf8(&plugin)?];
-    if let Some(config) = config {
-        argv.extend(["--config".into(), utf8(config)?]);
-    }
-
-    let registered = mu3_output(mu3, &["plugin", "list"])
+    let registered = registry_output("mu3", mu3, &["plugin", "list"])
         .and_then(|out| {
             let reply: Mu3PluginListReply =
                 serde_json::from_slice(&out).context("reading mu3's plugin list")?;
@@ -236,18 +200,14 @@ fn register_mu3(mu3: &Path, config: Option<&Path>, replace: bool) -> Result<()> 
     }
     args.push("--");
     args.extend(argv.iter().map(String::as_str));
-    mu3_output(mu3, &args).context("next: fix the `mu3 plugin add` error and rerun `mule init`")?;
+    registry_output("mu3", mu3, &args)
+        .context("next: fix the `mu3 plugin add` error and rerun `mule init`")?;
     if updating {
         writeln!(io::stdout(), "updated mule registration with mu3")?;
     } else {
         writeln!(io::stdout(), "registered mule with mu3")?;
     }
     Ok(())
-}
-
-fn mu3_output(mu3: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new(mu3).args(args).stdin(Stdio::null()).output()?;
-    checked_output(&format!("mu3 {} {}", args[0], args[1]), out)
 }
 
 /// True when `new` differs from `old` only by the Nix store path of the plugin.
@@ -262,7 +222,6 @@ fn is_nix_store_upgrade(old: &[String], new: &[String], bin_name: &str) -> bool 
             && c[0] == Component::RootDir
             && c[1] == Component::Normal("nix".as_ref())
             && c[2] == Component::Normal("store".as_ref())
-            && c[3..].iter().all(|x| matches!(x, Component::Normal(_)))
             && c[c.len() - 1] == Component::Normal(bin_name.as_ref())
     };
     old.len() == new.len()
@@ -272,9 +231,39 @@ fn is_nix_store_upgrade(old: &[String], new: &[String], bin_name: &str) -> bool 
         && store(&new[0])
 }
 
-fn mu_output(mu: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new(mu).args(args).stdin(Stdio::null()).output()?;
-    checked_output(&format!("mu {} {}", args[0], args[1]), out)
+fn companion_argv(
+    registry: &str,
+    name: &str,
+    package_contents: &str,
+    config: Option<&Path>,
+) -> Result<Vec<String>> {
+    let mule = std::env::current_exe()?.canonicalize()?;
+    let plugin = mule.with_file_name(name);
+    let meta = std::fs::metadata(&plugin).with_context(|| {
+        format!(
+            "missing companion {}\nnext: install a mule package that includes {package_contents} and rerun `mule init`",
+            plugin.display()
+        )
+    })?;
+    check_trust(&mule, &plugin, &meta, config)?;
+    let utf8 = |path: &Path| {
+        path.to_str().map(str::to_owned).ok_or_else(|| {
+            anyhow!(
+                "{registry} cannot register a non-UTF-8 path\nnext: move {} to a UTF-8 path and rerun `mule init`",
+                path.display()
+            )
+        })
+    };
+    let mut argv = vec![utf8(&plugin)?];
+    if let Some(config) = config {
+        argv.extend(["--config".into(), utf8(config)?]);
+    }
+    Ok(argv)
+}
+
+fn registry_output(registry: &str, bin: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new(bin).args(args).stdin(Stdio::null()).output()?;
+    checked_output(&format!("{registry} {} {}", args[0], args[1]), out)
 }
 
 fn checked_output(command: &str, out: Output) -> Result<Vec<u8>> {

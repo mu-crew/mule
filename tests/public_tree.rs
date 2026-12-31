@@ -2,6 +2,7 @@
 //! `#` comments) at `$MU_PUBLIC_TERMS`, else `~/.config/mu/public-terms.txt`.
 //! Without that file the check passes.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,8 +12,13 @@ fn local_terms() -> Vec<String> {
         .or_else(|| {
             std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/mu/public-terms.txt"))
         });
-    let Some(text) = file.and_then(|f| std::fs::read_to_string(f).ok()) else {
+    let Some(file) = file else {
         return Vec::new();
+    };
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("cannot read {}: {e}", file.display()),
     };
     text.lines()
         .map(str::trim)
@@ -55,18 +61,18 @@ fn tracked_text_files_carry_no_listed_term() {
         return; // no term list, or not a git checkout (a crate tarball)
     }
     let mut failures = Vec::new();
-    for file in String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter(|f| !f.is_empty())
-    {
-        let Ok(bytes) = std::fs::read(root.join(file)) else {
-            continue; // deleted in the working tree
+    for file in out.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()) {
+        let file = Path::new(std::ffi::OsStr::from_bytes(file));
+        let bytes = match std::fs::read(root.join(file)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("cannot read {file:?}: {e}"),
         };
         if bytes.contains(&0) {
             continue; // binary
         }
         for hit in scan_text(&String::from_utf8_lossy(&bytes), &terms) {
-            failures.push(format!("{file}:{hit}"));
+            failures.push(format!("{}:{hit}", file.display()));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

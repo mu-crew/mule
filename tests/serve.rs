@@ -383,6 +383,17 @@ impl Transport for LocalSh {
     }
 }
 
+fn have_base64() -> bool {
+    let ok = Command::new("sh")
+        .args(["-c", "printf eA== | base64 -d"])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout == b"x");
+    if !ok {
+        eprintln!("skipping: no base64 -d on this machine");
+    }
+    ok
+}
+
 fn have_tools() -> bool {
     let ok = Command::new("sh")
         .arg("-c")
@@ -397,7 +408,10 @@ fn have_tools() -> bool {
 }
 
 fn round_trip(t: &LocalSh, ops: &[Op]) -> Output {
-    let payload: Vec<u8> = ops.iter().flat_map(|op| op_payload(op).to_vec()).collect();
+    let payload: Vec<u8> = ops
+        .iter()
+        .flat_map(|op| op_payload(op).iter().copied())
+        .collect();
     t.run_with_stdin(
         &host(&uniq("rt")),
         &batch_script(ops),
@@ -490,19 +504,6 @@ fn real(tool: &str) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// An `mv` that takes 0.5s for a destination with `slow` in its name: a
-/// write whose effect lands late enough to cancel.
-fn slow_mv_dir(tag: &str) -> std::path::PathBuf {
-    tool_dir(
-        tag,
-        "mv",
-        &format!(
-            "case \"$*\" in *slow*) sleep 0.5;; esac; exec {} \"$@\"",
-            real("mv")
-        ),
-    )
 }
 
 /// An `mv` that, for a destination with `slow` in its name, touches `ready`
@@ -620,12 +621,7 @@ fn path_without(missing: &str) -> String {
         if tool == missing {
             continue;
         }
-        let found = Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {tool}"))
-            .output()
-            .unwrap();
-        let found = String::from_utf8_lossy(&found.stdout).trim().to_string();
+        let found = real(tool);
         if found.is_empty() {
             continue; // pgrep and pkill are optional on the host
         }
@@ -711,7 +707,7 @@ fn hosts_without_timeout() -> Vec<(&'static str, LocalSh)> {
 
 #[test]
 fn a_host_without_timeout_serves_every_op() {
-    if !have_tools() {
+    if !have_base64() {
         return;
     }
     for (flavour, t) in hosts_without_timeout() {
@@ -742,7 +738,7 @@ fn a_host_without_timeout_serves_every_op() {
 /// fails the batch, before any op, with no `timeout(1)` to lean on.
 #[test]
 fn the_payload_read_is_bounded_on_a_host_without_timeout() {
-    if !have_tools() {
+    if !have_base64() {
         return;
     }
     let secs = u64::from(mule::serve::PAYLOAD_SECS);
@@ -786,7 +782,7 @@ fn the_payload_read_is_bounded_on_a_host_without_timeout() {
 /// bound, as `timeout -k 1` did, with no `timeout(1)` on the host.
 #[test]
 fn the_delivery_is_bounded_on_a_host_without_timeout() {
-    if !have_tools() {
+    if !have_base64() {
         return;
     }
     let secs = u64::from(mule::serve::DELIVER_SECS);
@@ -1112,8 +1108,10 @@ fn caller_eof_mid_op_cancels_it_and_exits() {
     if !have_tools() {
         return;
     }
-    let marker = scratch("eof").join("late-slow");
-    let t = with_tools(LocalSh::default(), &slow_mv_dir("eof-mv"));
+    let dir = scratch("eof");
+    let marker = dir.join("late-slow");
+    let ready = dir.join("ready");
+    let t = with_tools(LocalSh::default(), &stuck_mv_dir("eof-mv", &ready));
     let (mut w, _r, done) = spawn_serve(Arc::new(t));
     let data = B64.encode(b"x");
     writeln!(
@@ -1122,7 +1120,7 @@ fn caller_eof_mid_op_cancels_it_and_exits() {
         json!({"op":"write","id":1,"path":marker,"data_b64":data})
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    wait_until("the write to enter mv", 10, || ready.exists());
     drop(w);
     assert_eq!(joined(done, Duration::from_secs(4)), 0);
     std::thread::sleep(Duration::from_millis(1200));
@@ -1138,13 +1136,27 @@ fn spawn_binary(shim: &ShimHost) -> std::process::Child {
         .unwrap()
 }
 
-fn no_process_matching(pattern: &str) -> bool {
-    !Command::new("pgrep")
-        .args(["-f", pattern])
+fn no_process_matching(literal: &str) -> bool {
+    let mut pattern = String::new();
+    for c in literal.chars() {
+        if r".^$*+?()[]{}|\".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    let out = Command::new("pgrep")
+        .args(["-f", "--", &pattern])
         .output()
-        .unwrap()
-        .status
-        .success()
+        .expect("spawn pgrep");
+    match out.status.code() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => panic!(
+            "pgrep failed: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
 }
 
 #[test]
@@ -1153,11 +1165,12 @@ fn the_binary_answers_ops_and_a_sigkilled_caller_leaves_nothing_running() {
         return;
     }
     let shim = ShimHost::new("serve-bin");
+    let ready = shim.dir.join("ready");
     let file = shim.dir.join("hello");
     std::fs::write(&file, "hi\n").unwrap();
     let mut child = shim
         .command(&["serve", "--stdio"])
-        .env("PATH", shim.path_env(Some(&slow_mv_dir("bin-mv"))))
+        .env("PATH", shim.path_env(Some(&stuck_mv_dir("bin-mv", &ready))))
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1181,7 +1194,7 @@ fn the_binary_answers_ops_and_a_sigkilled_caller_leaves_nothing_running() {
         json!({"op":"write","id":2,"path":marker,"data_b64":data})
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until("the write to enter mv", 10, || ready.exists());
     child.kill().unwrap();
     child.wait().unwrap();
     let pattern = marker.display().to_string();
@@ -1635,16 +1648,10 @@ fn a_completed_ops_session_is_cleaned_with_the_tool_that_was_probed() {
     if !have_tools() {
         return;
     }
-    let real_setsid = real("setsid");
-    let probe = Command::new("sh")
-        .arg("-c")
-        .arg("pgrep -s 0 >/dev/null")
-        .status()
-        .is_ok_and(|s| s.success());
-    if real_setsid.is_empty() || !probe {
+    let Some(real_setsid) = session_tools() else {
         eprintln!("skipping: no setsid or no pgrep -s here");
         return;
-    }
+    };
     let dir = std::path::PathBuf::from(path_without("pkill"));
     std::os::unix::fs::symlink(&real_setsid, dir.join("setsid")).unwrap();
     let marker = scratch("no-pkill").join("late");
@@ -2224,12 +2231,10 @@ fn a_fifo_planted_on_the_temp_name_after_its_check_is_never_opened() {
 
 /// One request through a fresh serve over `t`, and its reply.
 fn one_reply(t: LocalSh, req: Value) -> Value {
-    let (mut w, mut r, done) = spawn_serve(Arc::new(t));
-    writeln!(w, "{req}").unwrap();
-    let v = reply(&mut r);
-    drop(w);
-    assert_eq!(joined(done, Duration::from_secs(5)), 0);
-    v
+    let mut runner = Loop::new(t);
+    let reply = runner.ask(req);
+    runner.end();
+    reply
 }
 
 /// A parent whose name ends in a newline is that parent: `$(pwd -P)` strips

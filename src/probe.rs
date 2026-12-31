@@ -144,17 +144,6 @@ pub enum Fetch {
 }
 
 impl Fetch {
-    /// The `tail -c +N` argument, or `None` when no bytes are wanted.
-    fn tail_arg(self) -> Option<u64> {
-        match self {
-            // `tail -c +N` is 1-based, so byte offset 0 is `+1`. Saturating at
-            // the top keeps a nonsensical offset from wrapping into a valid
-            // one; it reads the last byte instead of the whole file.
-            Fetch::Offset(n) => Some(n.saturating_add(1)),
-            Fetch::StateOnly | Fetch::Screen => None,
-        }
-    }
-
     /// The command that fills the `bytes:` section of the reply.
     fn bytes_command(self, socket: &str, id: &str) -> String {
         match self {
@@ -172,13 +161,16 @@ impl Fetch {
                    cat \"$d\"/screen || mule_u \"cannot read $d/screen\"; \
                  fi"
             ),
-            other => match other.tail_arg() {
-                Some(n) => format!(
+            Fetch::Offset(n) => {
+                // tail's +N starts at one. Saturate so an oversized offset
+                // cannot wrap and cause tail to read the entire file.
+                let n = n.saturating_add(1);
+                format!(
                     "if mule_regular \"$d\"/log log; then \
                        tail -c +{n} \"$d\"/log || mule_u \"cannot read $d/log\"; fi"
-                ),
-                None => "true".to_string(),
-            },
+                )
+            }
+            Fetch::StateOnly => "true".to_owned(),
         }
     }
 }

@@ -22,14 +22,13 @@ use mule::transport::{MuxOp, Output, Transport};
 /// without this every run would write lock directories into the developer's
 /// real `~/.local/state/mule`. `set_var` is safe here because it runs once,
 /// before any thread reads it.
-pub fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-local-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+pub fn isolate_state() -> &'static Path {
+    static STATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        let dir = scratch("local-state");
         unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
+        dir
+    })
 }
 
 /// Forks take the read side, writes of an executable the write side. Writing
@@ -41,7 +40,31 @@ pub static SPAWN_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub fn write_exec(path: impl AsRef<Path>, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     let _g = SPAWN_GATE.write().unwrap();
-    std::fs::write(path, text)
+    use std::os::unix::fs::PermissionsExt;
+    let path = path.as_ref();
+    std::fs::write(path, text)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+pub fn path_executable(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .map(|path| std::path::absolute(path).unwrap())
+}
+
+pub fn test_shells(optional: &[&str]) -> impl Iterator<Item = PathBuf> {
+    std::iter::once(PathBuf::from("/bin/sh")).chain(optional.iter().filter_map(|name| {
+        path_executable(name).or_else(|| {
+            let path = Path::new("/bin").join(name);
+            path.is_file().then_some(path)
+        })
+    }))
 }
 
 /// Is tmux here at all? Layer 2 skips, saying so, when it is not.
@@ -52,8 +75,13 @@ pub fn tmux_available() -> bool {
 
 /// A fresh scratch directory under the temp dir.
 pub fn scratch(tag: &str) -> PathBuf {
+    scratch_in(&std::env::temp_dir(), tag)
+}
+
+/// A scratch directory under /tmp keeps Unix socket paths short on macOS.
+pub fn scratch_in(base: &Path, tag: &str) -> PathBuf {
     static SEQ: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = base.join(format!(
         "mule-{tag}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
@@ -134,10 +162,12 @@ impl LocalTmux {
         .clone()
     }
 
-    /// `tmux -L <this server> <args>`.
+    /// Build a command that can start the server without loading user config.
     pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("tmux");
-        command.args(["-L", &self.socket]).args(args);
+        command
+            .args(["-L", &self.socket, "-f", "/dev/null"])
+            .args(args);
         command
     }
 
@@ -280,7 +310,6 @@ pub struct ShimHost {
 
 impl ShimHost {
     pub fn new(tag: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch(tag);
         let state = dir.join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -291,19 +320,18 @@ impl ShimHost {
             format!(
                 "#!/bin/sh\n\
                  for arg; do if [ \"$arg\" = -O ]; then\n\
-                   [ -e '{down}' ] && {{ echo 'Control socket connect: No such file or directory' >&2; exit 255; }}\n\
+                   [ -e {down} ] && {{ echo 'Control socket connect: No such file or directory' >&2; exit 255; }}\n\
                    echo 'Master running (pid=1)' >&2; exit 0; fi; done\n\
                  for last; do :; done\n\
-                 printf '%s\\n{sep}\\n' \"$last\" >> '{calls}'\n\
-                 [ -e '{down}' ] && exit 255\n\
+                 printf '%s\\n{sep}\\n' \"$last\" >> {calls}\n\
+                 [ -e {down} ] && exit 255\n\
                  exec sh -c \"$last\"\n",
-                down = dir.join("master-down").display(),
-                calls = dir.join("ssh.calls").display(),
+                down = mule::cli::shell_quote(dir.join("master-down").to_str().unwrap()),
+                calls = mule::cli::shell_quote(dir.join("ssh.calls").to_str().unwrap()),
                 sep = SHIM_CALL_END,
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Run it once now: the first exec of a fresh script on macOS can take
         // seconds (scan), and mule gives `-O check` 2 s -- a healthy master
         // read as down, 2 of 10 loaded runs.
@@ -395,6 +423,36 @@ impl Drop for ShimHost {
         );
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+pub fn job_ids(root: &Path) -> std::collections::BTreeSet<String> {
+    match std::fs::read_dir(root) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => panic!("read jobs in {}: {e}", root.display()),
+    }
+}
+
+pub fn claim_by(host: &ShimHost, id: &str, key: &str, claimer: &mule::claimer::Claimer) {
+    let dir = host.jobs().join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("claim"), format!("{}\n", claimer.line())).unwrap();
+    std::fs::write(dir.join("key"), format!("{key}\n")).unwrap();
+}
+
+/// Obtain a PID of a child that has already been reaped.
+pub fn dead_pid() -> u32 {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+pub fn json(out: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {:?} / {}", stdout(out), stderr(out)))
 }
 
 pub fn stdout(out: &std::process::Output) -> String {

@@ -6,24 +6,22 @@
 //! job. Here the transport is `sh -c` on this machine and the host's job root
 //! is a temp dir, so the scripts run for real.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+mod common;
+
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use common::local::{Local, LocalTmux, scratch, tmux_available, write_exec};
 use mule::config::Host;
 use mule::exec::{Request, finish, start};
 use mule::transport::{MuxOp, Output, Transport};
 use mule::wrapper::{JobId, Token};
 
-fn tmux_available() -> bool {
-    Command::new("tmux").arg("-V").output().is_ok()
-}
-
 /// Runs every script locally, with the job root pointed at `state`.
-struct Local {
-    state: PathBuf,
+struct Timed {
+    local: Local,
     /// The longest any one script ran. `Transport::run` holds the ticket for
     /// exactly this long, so it is the channel outage a caller can cause.
     longest: Mutex<Duration>,
@@ -31,13 +29,12 @@ struct Local {
     /// every locked script's PATH. A deliberate wait shows up here at its
     /// asked-for length, however loaded the machine is; wall time does not
     /// separate that from a slow fork.
-    shim: PathBuf,
     sleeps: PathBuf,
     /// The sleep the shim hands off to, for a job that must not be logged.
     real_sleep: PathBuf,
 }
 
-impl Local {
+impl Timed {
     fn new(state: PathBuf) -> Self {
         let shim = state.join("shim");
         std::fs::create_dir_all(&shim).unwrap();
@@ -46,21 +43,23 @@ impl Local {
             .find(|path| path.is_file())
             .expect("a sleep on PATH");
         let sleep = shim.join("sleep");
-        std::fs::write(
+        let sleeps = state.join("sleeps");
+        let quote = |path: &std::path::Path| mule::cli::shell_quote(path.to_str().unwrap());
+        write_exec(
             &sleep,
             format!(
-                "#!/bin/sh\necho \"$*\" >> \"$MULE_TEST_SLEEPS\"\nexec '{}' \"$@\"\n",
-                real.display()
+                "#!/bin/sh\necho \"$*\" >> {}\nexec {} \"$@\"\n",
+                quote(&sleeps),
+                quote(&real)
             ),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut local = Local::new(&state);
+        local.path_prefix = Some(shim);
         Self {
-            sleeps: state.join("sleeps"),
-            state,
+            local,
+            sleeps,
             longest: Mutex::new(Duration::ZERO),
-            shim,
             real_sleep: real,
         }
     }
@@ -73,70 +72,38 @@ impl Local {
     }
 }
 
-impl Transport for Local {
-    fn run_unlocked(&self, _: &Host, script: &str) -> anyhow::Result<Output> {
+impl Transport for Timed {
+    fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
         let started = Instant::now();
-        let path = std::env::join_paths(
-            std::iter::once(self.shim.clone())
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )?;
-        let out = Command::new("sh")
-            .args(["-c", script])
-            .env("XDG_STATE_HOME", &self.state)
-            .env("PATH", path)
-            .env("MULE_TEST_SLEEPS", &self.sleeps)
-            .stdin(Stdio::null())
-            .output()?;
+        let out = self.local.run_unlocked(host, script)?;
         let mut longest = self.longest.lock().unwrap();
         *longest = (*longest).max(started.elapsed());
-        Ok(Output {
-            stdout: out.stdout,
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            code: out.status.code().unwrap_or(-1),
-        })
+        Ok(out)
     }
 
-    fn mux_op(&self, _: &Host, _: MuxOp) -> anyhow::Result<Output> {
-        Ok(Output::ok(""))
+    fn mux_op(&self, host: &Host, op: MuxOp) -> anyhow::Result<Output> {
+        self.local.mux_op(host, op)
     }
 }
 
 struct Server {
     host: Host,
-    transport: Local,
+    tmux: LocalTmux,
+    transport: Timed,
     root: PathBuf,
 }
 
 impl Server {
     fn start(max_log_bytes: u64) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!("{}-{n}", std::process::id());
-        let root = std::env::temp_dir().join(format!("mule-exec-l2-{suffix}"));
-        std::fs::create_dir_all(&root).unwrap();
-        // The lock directory is keyed off XDG_STATE_HOME too; give the whole
-        // binary one private root before any thread reads it.
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let dir =
-                std::env::temp_dir().join(format!("mule-exec-l2-lock-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-        });
-        let host = Host {
-            name: format!("exec-l2-{suffix}"),
-            target: "local".into(),
-            socket: PathBuf::new(),
-            tmux_socket: format!("mule-exec-l2-{suffix}"),
-            max_running: 4,
-            default_cwd: None,
-            keep_days: 14,
-            max_log_bytes,
-            max_job_secs: 0,
-        };
+        let root = scratch("exec-l2");
+        let tmux = LocalTmux::new("exec");
+        let mut host = tmux.host();
+        host.name = tmux.socket.clone();
+        host.max_log_bytes = max_log_bytes;
         Self {
             host,
-            transport: Local::new(root.clone()),
+            tmux,
+            transport: Timed::new(root.clone()),
             root,
         }
     }
@@ -180,43 +147,17 @@ impl Server {
     }
 
     fn has_session(&self, name: &str) -> bool {
-        Command::new("tmux")
-            .args(["-L", &self.host.tmux_socket, "has-session", "-t", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        self.tmux.has_session(name)
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Ask tmux for the socket path before killing it; fall back to the
-        // conventional location when the server already exited with its last
-        // job, which leaves the socket file behind.
-        let asked = Command::new("tmux")
-            .args([
-                "-L",
-                &self.host.tmux_socket,
-                "display-message",
-                "-p",
-                "#{socket_path}",
-            ])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-        let _ = Command::new("tmux")
-            .args(["-L", &self.host.tmux_socket, "kill-server"])
+        let _ = self
+            .tmux
+            .command(&["kill-server"])
             .stderr(Stdio::null())
             .status();
-        let uid = Command::new("id").arg("-u").output().unwrap().stdout;
-        let fallback = Path::new(&std::env::var("TMUX_TMPDIR").unwrap_or("/tmp".into()))
-            .join(format!("tmux-{}", String::from_utf8_lossy(&uid).trim()))
-            .join(&self.host.tmux_socket);
-        for path in asked.into_iter().chain([fallback]) {
-            let _ = std::fs::remove_file(path);
-        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -316,7 +257,7 @@ fn env_prefixed_argv_reaches_the_remote_shell_with_the_env_applied() {
         return;
     }
     let server = Server::start(1 << 20);
-    let args: Vec<String> = [
+    let args = [
         "env",
         "K=v",
         "sh",
@@ -324,8 +265,7 @@ fn env_prefixed_argv_reaches_the_remote_shell_with_the_env_applied() {
         "printf '%s|%s' \"$K\" \"$0\"",
         "a b",
     ]
-    .map(String::from)
-    .to_vec();
+    .map(String::from);
     let command = mule::cli::command_from_args(&args);
 
     let (code, out, _) = server.exec("e20006", &command, None);
@@ -449,7 +389,10 @@ fn a_removal_that_fails_is_a_fatal_error_not_the_commands_exit_code() {
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::write(locked.join("evidence"), "x").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let rooted = std::fs::write(locked.join("probe"), "x").is_ok();
+    if std::fs::write(locked.join("probe"), "x").is_ok() {
+        eprintln!("skipping: modes are not enforced for this user");
+        return;
+    }
 
     let result = finish(
         &server.transport,
@@ -462,10 +405,6 @@ fn a_removal_that_fails_is_a_fatal_error_not_the_commands_exit_code() {
 
     // Restore so the fixture can clean up.
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-    if rooted {
-        eprintln!("skipping: modes are not enforced for this user");
-        return;
-    }
     // Before: Ok(0) with only a stderr line -- mu would read success and
     // delete its handle while the job's state was still on the host.
     let error = result.expect_err("a failed removal must not report the command's rc");

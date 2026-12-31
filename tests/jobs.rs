@@ -1,24 +1,16 @@
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::local::isolate_state;
+
 use mule::config::{Config, Host};
 use mule::jobs::{Target, decode_command, kill, list, prune, remove, remove_one_script};
-use mule::probe::State;
 use mule::transport::{Fake, Output, Transport};
 
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 fn host() -> Host {
     isolate_state();
@@ -53,12 +45,12 @@ fn ls_json_is_stable_for_every_job_state() {
     )
     .unwrap();
     let ssh = dir.join("ssh");
+    // A short job can already be done when ls is first used to recover its id.
     std::fs::write(
         &ssh,
         "#!/bin/sh\ncase \" $* \" in *\" -O check \"*) exit 0;; esac\nprintf 'abc123\\t12\\t12\\t\\t1\\tZWNobyBoaQ==\\ndef456\\t34\\t9\\t9\\t0\\tZmFsc2U=\\nfed987\\t56\\t\\t\\t0\\tdHJ1ZQ==\\n'\n",
     )
     .unwrap();
-    #[cfg(unix)]
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
@@ -66,6 +58,7 @@ fn ls_json_is_stable_for_every_job_state() {
         .arg(&config)
         .args(["ls", "--json"])
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .output()
         .unwrap();
 
@@ -79,37 +72,6 @@ fn ls_json_is_stable_for_every_job_state() {
         b"{\"items\":[{\"id\":\"abc123\",\"host\":\"dev\",\"state\":\"running\",\"rc\":null,\"age_secs\":12,\"runtime_secs\":12,\"cmd\":\"echo hi\"},{\"id\":\"def456\",\"host\":\"dev\",\"state\":\"done\",\"rc\":9,\"age_secs\":34,\"runtime_secs\":9,\"cmd\":\"false\"},{\"id\":\"fed987\",\"host\":\"dev\",\"state\":\"orphan\",\"rc\":null,\"age_secs\":56,\"runtime_secs\":null,\"cmd\":\"true\"}],\"unreachable\":[]}\n"
     );
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn list_parses_remote_jobs_and_keeps_recent_finished_ones() {
-    let fake = Fake::new();
-    // ages in seconds: running/12s, done/34s, orphan/56s. Commands use the
-    // same base64 protocol as dispatch.
-    fake.push(Output::ok(
-        "abc123\t12\t12\t\t1\tZWNobyBoaQ==\n\
-         def456\t34\t9\t9\t0\tZmFsc2U=\n\
-         fed987\t56\t\t\t0\tdHJ1ZQ==\n",
-    ));
-    let cfg = Config::parse("[hosts.dev]\nsocket = \"/tmp/mule.sock\"\n").unwrap();
-
-    let (rows, unreachable, _) = list(&cfg, &fake, None, false).unwrap();
-
-    assert!(unreachable.is_empty());
-    // All three are recent, so the default view shows the finished one too.
-    // This is the fix: a short job is already `done` when the user first looks,
-    // and `ls` is the documented recovery path for a lost id.
-    assert_eq!(rows.len(), 3, "a recent finished job must not be hidden");
-    assert_eq!(rows[0].id, "abc123");
-    assert_eq!(rows[0].host, "dev");
-    assert_eq!(rows[0].state, State::Running);
-    assert_eq!(rows[0].age_secs, 12);
-    assert_eq!(rows[0].runtime_secs, Some(12));
-    assert_eq!(rows[0].cmd, "echo hi");
-    assert_eq!(rows[1].state, State::Done(9));
-    assert_eq!(rows[1].cmd, "false");
-    assert_eq!(rows[2].state, State::Orphan);
-    assert_eq!(rows[2].cmd, "true");
 }
 
 #[test]
@@ -142,6 +104,7 @@ fn command_decoder_rejects_malformed_input() {
 
 #[test]
 fn listing_uses_a_fixed_number_of_processes_for_hundreds_of_jobs() {
+    isolate_state();
     let fake = Fake::new();
     fake.push(Output::ok(""));
     let cfg = Config::parse("[hosts.dev]\nsocket = \"/tmp/mule.sock\"\n").unwrap();
@@ -188,7 +151,6 @@ fn listing_uses_a_fixed_number_of_processes_for_hundreds_of_jobs() {
             ),
         )
         .unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -251,6 +213,7 @@ fn old_finished_jobs_need_all_but_running_and_orphan_never_do() {
 
 #[test]
 fn listing_accepts_hidden_count_without_confusing_legacy_rows() {
+    isolate_state();
     let cfg = Config::parse("[hosts.dev]\nsocket = \"/tmp/mule.sock\"\n").unwrap();
     let fake = Fake::new();
     fake.push(Output::ok("hidden\t0\t\t\t0\t\nhidden\t20\n"));

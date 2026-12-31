@@ -4,6 +4,8 @@
 //! run real git against real directories; only ssh is absent. The last test
 //! registers the built plugin with a real `mu3` binary when one is present.
 
+mod common;
+
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -201,6 +203,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         ])
         .arg(dir)
         .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .output()
@@ -888,14 +892,16 @@ fn link_fetch_pins_the_remote_commit_under_the_target_ref() {
 
 #[test]
 fn the_real_mu3_registers_the_plugin() {
-    let mu3 = Path::new("/Users/mtrojer/hacking/crew/mu3/target/release/mu3");
-    if !mu3.exists() {
-        eprintln!("skipping: {} is not built", mu3.display());
+    let mu3 = std::env::var_os("MULE_TEST_MU3")
+        .map(PathBuf::from)
+        .or_else(|| common::local::path_executable("mu3"));
+    let Some(mu3) = mu3 else {
+        eprintln!("skipping: mu3 is not on PATH and MULE_TEST_MU3 is unset");
         return;
-    }
+    };
     let fx = Fx::new();
     let db = fx.root.join("mu3.db");
-    let out = Command::new(mu3)
+    let out = Command::new(&mu3)
         .args(["plugin", "add", "mule", "--db"])
         .arg(&db)
         .arg("--")
@@ -925,7 +931,7 @@ fn the_real_mu3_registers_the_plugin() {
     assert_eq!(plugin["seams"].as_object().unwrap().len(), 3);
 
     // The registration survives a listing (digest pinned, seams stored).
-    let out = Command::new(mu3)
+    let out = Command::new(&mu3)
         .args(["plugin", "list", "--db"])
         .arg(&db)
         .output()

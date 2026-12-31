@@ -13,6 +13,7 @@
 
 mod common;
 
+use common::local::json;
 use common::local::{ShimHost, scratch, stderr, stdout, tmux_available, wait_until};
 use mule::config::{Config, Host};
 use mule::errors::{MuleError, exit_code};
@@ -38,11 +39,6 @@ fn probed(reply: &str) -> anyhow::Result<State> {
     let fake = Fake::new();
     fake.push(Output::ok(reply));
     probe(&fake, &host(), &id(), Fetch::StateOnly).map(|p| p.state)
-}
-
-fn json(out: &std::process::Output) -> serde_json::Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("not json ({e}): {:?}", stdout(out)))
 }
 
 // -- layer 1 ------------------------------------------------------------------
