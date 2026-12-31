@@ -6,9 +6,9 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 
 use crate::config::{Config, Host};
-use crate::probe::State;
+use crate::probe::{Cause, State};
 use crate::transport::{Output, Transport};
-use crate::wrapper::{JOBS_ROOT, JobId, state_dir};
+use crate::wrapper::{JOBS_ROOT, JobId, Token, state_dir};
 
 /// How far back `ls` reaches for finished jobs, absent `--all`.
 ///
@@ -78,12 +78,12 @@ const MAX_PARALLEL_HOSTS: usize = 16;
 /// `visit` every host, in parallel, and return the answers in `hosts` order.
 ///
 /// Hosts that share a control socket are visited one after another: they share
-/// one master, whose only session a parallel visit would be refused, and the
-/// ticket lock is per host name, so it does not keep them apart.
+/// one master and its ticket lock ([`crate::lock::with_host_lock`]), so
+/// visiting them in parallel would only queue threads on it.
 pub(crate) fn visit_hosts<T: Send>(hosts: &[&Host], visit: impl Fn(&Host) -> T + Sync) -> Vec<T> {
     let keys: Vec<_> = hosts
         .iter()
-        .map(|host| std::fs::canonicalize(&host.socket).unwrap_or_else(|_| host.socket.clone()))
+        .map(|host| crate::lock::resolve_socket(&host.socket))
         .collect();
     let mut masters: Vec<Vec<usize>> = Vec::new();
     for (index, key) in keys.iter().enumerate() {
@@ -230,6 +230,10 @@ fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<R
 /// BSD awk (macOS) refuses a `-v` value holding a newline (`awk: newline in
 /// string`), so with two live jobs on a macOS host every `ls` failed.
 /// `ENVIRON` is POSIX and takes the value as it is.
+///
+/// The clock is read before the mtimes, so a job made in between is newer
+/// than `now`, as is one whose clock was ahead. Its age is 0, like its
+/// runtime: a negative one failed to parse, and took every other row with it.
 fn list_script(host: &Host, all: bool) -> String {
     format!(
         "{prelude}mule_socket={socket}; root={JOBS_ROOT}; \
@@ -305,10 +309,10 @@ fn list_script(host: &Host, all: bool) -> String {
                    close(dir \"/key\"); \
                  }} \
                  if (bad == \"\" && rc == \"\" && !(id in cmd_mtime) && !(id in alive)) \
-                   bad = \"no cmd: claimed by its key but not started\"; \
+                   bad = \"no cmd: reserved but not started\"; \
                  if (bad == \"\" && rc == \"\" && (id in pending)) \
                    bad = \"pending: the dispatch did not complete\"; \
-                 age = now - dir_mtime[id]; \
+                 age = now - dir_mtime[id]; if (age < 0) age = 0; \
                  if (window && age >= window && rc != \"\" && rc + 0 <= {max_exit_code} && bad == \"\") {{ \
                    hidden++; continue; \
                  }} \
@@ -528,10 +532,11 @@ pub fn kill(transport: &dyn Transport, host: &Host, id: &JobId) -> Result<i32> {
     // kill-session's failure hide that no-op. Cancel watch-{id} too, or a
     // capped job's sleeper lives until max_secs and can overwrite rc with 124.
     let script = format!(
-        "d={dir}; [ -f $d/rc ] || echo 137 > $d/rc; \
+        "d={dir}; if [ -d \"$d\" ]; then {record}; fi; \
          tmux -L {socket} kill-session -t mule-{id} 2>/dev/null; \
          tmux -L {socket} kill-session -t watch-{id} 2>/dev/null; \
-         cat $d/rc",
+         cat \"$d\"/rc",
+        record = Cause::Killed.record("\"$d\""),
         socket = host.tmux_socket
     );
     let output = transport.run(host, &script)?;
@@ -549,6 +554,8 @@ pub fn kill(transport: &dyn Transport, host: &Host, id: &JobId) -> Result<i32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     One(JobId),
+    /// The job only if its state dir is still the one this token made.
+    Owned(JobId, Token),
     /// Every finished job, ignoring `keep_days`.
     ///
     /// Deliberately NOT "everything": `--all` never stops work. A running job
@@ -562,6 +569,16 @@ pub enum Target {
     /// Best-effort like `AllDone`, scoped to a caller's list: anything it
     /// cannot prove finished is skipped, never killed.
     Done(Vec<JobId>),
+}
+
+impl Target {
+    /// `id`, or only `owner`'s job of that id.
+    pub fn of(id: &JobId, owner: Option<&Token>) -> Self {
+        match owner {
+            Some(owner) => Self::Owned(id.clone(), owner.clone()),
+            None => Self::One(id.clone()),
+        }
+    }
 }
 
 /// The remote script behind `rm --done <id>...`.
@@ -678,6 +695,23 @@ done"#,
 /// directory behind an unsearchable parent, so it cannot tell "missing" from
 /// "cannot look". `ls -d` can, by its error (`LC_ALL=C` pins the text).
 pub fn remove_one_script(host: &Host, id: &JobId) -> String {
+    remove_script(host, id, None)
+}
+
+/// [`remove_script`]'s exit when the id is another job's now. Distinct from
+/// [`crate::wrapper::ID_IN_USE`], [`crate::remote::CANNOT_TELL`] and `rm`'s 1.
+const OTHER_OWNER: i32 = 87;
+
+/// [`remove_one_script`], for `owner`'s job only when one is given.
+///
+/// For a stop nobody named the job to: a signal can land while a dispatch is
+/// finding that its id is another job's, and that job is not ours to end.
+/// `owner` goes into a state dir as it is made, before anything can run in it,
+/// so no dir, no `owner` in it, or another one all mean the caller has no job
+/// under this id, and nothing is touched: exit 0 for no dir, [`OTHER_OWNER`]
+/// for a dir that is another job's. An `owner` that cannot be read proves
+/// nothing, and is exit 1 like every other failed check.
+fn remove_script(host: &Host, id: &JobId, owner: Option<&Token>) -> String {
     let dir = state_dir(id);
     let socket = &host.tmux_socket;
     // On the fail-closed prelude ([`crate::remote`]), with its stop status
@@ -688,7 +722,7 @@ pub fn remove_one_script(host: &Host, id: &JobId) -> String {
     // after `rm -rf`.
     format!(
         "{prelude}mule_u_code=1; mule_socket={socket}; d={dir}; \
-         {kill_mule}{kill_watch}\
+         {ours}{kill_mule}{kill_watch}\
          mule_sessions; alive=; \
          if mule_has mule-{id}; then alive=\"$alive mule-{id}\"; fi; \
          if mule_has watch-{id}; then alive=\"$alive watch-{id}\"; fi; \
@@ -700,6 +734,11 @@ pub fn remove_one_script(host: &Host, id: &JobId) -> String {
          if mule_absent \"$d\" \"state dir\"; then echo {id}; exit 0; fi; \
          echo \"state dir $d could not be removed (kept)\" >&2; exit 1",
         prelude = crate::remote::PRELUDE,
+        ours = owner.map_or(String::new(), |owner| format!(
+            "if mule_absent \"$d\" \"state dir\"; then exit 0; fi; \
+             mule_regular \"$d/owner\" owner || exit {OTHER_OWNER}; \
+             mule_read \"$d/owner\" owner; [ \"$REPLY\" = {owner} ] || exit {OTHER_OWNER}; "
+        )),
         kill_mule = kill_session_proven(socket, &format!("mule-{id}")),
         kill_watch = kill_session_proven(socket, &format!("watch-{id}")),
     )
@@ -726,11 +765,33 @@ fn kill_session_proven(socket: &str, name: &str) -> String {
 /// One round trip either way: enumeration and removal share a single remote
 /// script, because a list-then-delete pair would take the lock twice and could
 /// act on a job whose state changed in between.
+///
+/// A [`Target::Owned`] job whose id is another's now is nothing to remove.
 pub fn remove(transport: &dyn Transport, host: &Host, target: &Target) -> Result<Vec<String>> {
+    Ok(match remove_owned(transport, host, target)? {
+        Removal::Removed(ids) => ids,
+        Removal::OwnerMismatch => Vec::new(),
+    })
+}
+
+/// What a removal came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// The target is proven gone; the ids this call removed (empty: it
+    /// already was).
+    Removed(Vec<String>),
+    /// The id is another job's now, which was left alone. That job may be
+    /// running, so nothing kept for the id, its stop fence above all, may go.
+    OwnerMismatch,
+}
+
+/// [`remove`], telling a job that is gone from one whose id another job has.
+pub fn remove_owned(transport: &dyn Transport, host: &Host, target: &Target) -> Result<Removal> {
     crate::errors::require_master(transport, host)?;
 
     let script = match target {
         Target::One(id) => remove_one_script(host, id),
+        Target::Owned(id, owner) => remove_script(host, id, Some(owner)),
         // Presence of `rc` IS the definition of finished, the same test prune
         // uses -- so this is "prune now, ignoring the horizon".
         Target::Done(ids) => remove_done_script(host, ids),
@@ -744,6 +805,9 @@ pub fn remove(transport: &dyn Transport, host: &Host, target: &Target) -> Result
     };
 
     let output = transport.run(host, &script)?;
+    if output.code == OTHER_OWNER && matches!(target, Target::Owned(..)) {
+        return Ok(Removal::OwnerMismatch);
+    }
     if output.code != 0 {
         bail!("rm failed on {}: {}", host.name, output.stderr.trim());
     }
@@ -761,9 +825,10 @@ pub fn remove(transport: &dyn Transport, host: &Host, target: &Target) -> Result
                 Ok(_) => Ok(line),
                 Err(_) => bail!("rm --done on {}: unexpected output {line:?}", host.name),
             })
-            .collect();
+            .collect::<Result<_>>()
+            .map(Removal::Removed);
     }
-    Ok(lines.collect())
+    Ok(Removal::Removed(lines.collect()))
 }
 
 /// How much longer an `orphan` is kept than a finished job.
@@ -791,8 +856,9 @@ pub fn prune(host: &Host) -> String {
     // a proof and anything less stops the whole prune, deleting nothing more
     // ([`crate::remote`]): in the ordinary passes a dir goes only with its
     // `key` seen not to exist, and either an `rc` read as a regular file
-    // (done) or, for an orphan, `rc` seen absent,
-    // `cmd` present and neither session in a list tmux gave. A `find -exec
+    // (done) or, for an orphan, `rc` seen absent, `cmd` present (or `owner`:
+    // a lease that died before its dispatch) and neither session in a list
+    // tmux gave. A `find -exec
     // test` that failed used to read as "no key" and delete a keyed job. Runs
     // in a subshell, so a stop ends the prune and never the dispatch it rides
     // in. Silenced on stdout as well: the dispatch's reply is its key hits and
@@ -860,7 +926,7 @@ pub fn prune(host: &Host) -> String {
              id=\"${{d##*/}}\"; \
              mule_absent \"$d/key\" key || continue; \
              mule_regular \"$d/rc\" rc && continue; \
-             mule_regular \"$d/cmd\" cmd || continue; \
+             mule_regular \"$d/cmd\" cmd || mule_regular \"$d/owner\" owner || continue; \
              mule_regular \"$d/pending\" pending && continue; \
              if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
              rm -rf \"$d\" || mule_u \"cannot remove $d\"; \
@@ -906,6 +972,8 @@ pub struct RetryPolicy {
     /// read when signalled). `None` (exec's stop) is unfenced: nothing
     /// reattaches to an exec job.
     pub fence_gen: Option<u64>,
+    /// Stop the job only if this token made it ([`Target::Owned`]).
+    pub owner: Option<Token>,
     /// Where to write the stop-failure record on giving up, and what to remove
     /// on success.
     pub failed_file: Option<PathBuf>,
@@ -955,6 +1023,9 @@ impl Clock for RealClock {
 pub enum StopOutcome {
     /// `rm` proved the job gone; the ids removed (empty: it already was).
     Removed(Vec<String>),
+    /// The id is another job's now, so this stop's own job is gone. Nothing
+    /// of the other's was touched, its stop fence included.
+    OtherOwner,
     /// The fence generation moved: the job was reattached since this stop
     /// began. Nothing was removed, written or deleted.
     Fenced,
@@ -969,7 +1040,7 @@ impl StopOutcome {
     /// (or no longer this stop's to end), 3 no master, 1 anything else.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Removed(_) | Self::Fenced => 0,
+            Self::Removed(_) | Self::OtherOwner | Self::Fenced => 0,
             Self::GaveUp { code, .. } => *code,
         }
     }
@@ -995,6 +1066,7 @@ pub fn remove_with_retry(
     clock: &dyn Clock,
     fence: &crate::stopfence::StopFence,
 ) -> Result<StopOutcome> {
+    let target = Target::of(id, policy.owner.as_ref());
     let started = clock.now();
     let deadline = started + policy.retry_for;
     let mut attempts = 0u32;
@@ -1005,7 +1077,7 @@ pub fn remove_with_retry(
         // waits it out, and an attempt never starts on a stale generation.
         let mut held = match policy.fence_gen {
             Some(generation) => {
-                let mut lock = fence.lock()?;
+                let lock = fence.lock()?;
                 if lock.generation()? != generation {
                     return Ok(StopOutcome::Fenced);
                 }
@@ -1018,18 +1090,27 @@ pub fn remove_with_retry(
             MASTER_POLL
         } else {
             attempts += 1;
-            match remove(t, host, &Target::One(id.clone())) {
-                Ok(removed) => {
-                    // Proven gone, so the fence can go: a waiter on the old
-                    // inode then probes Missing, which is harmless.
-                    if let Some(lock) = held {
-                        let _ = lock.unlink();
-                    }
+            match remove_owned(t, host, &target) {
+                Ok(removal) => {
                     // Best effort, and only this job's own record.
                     if let Some(path) = &policy.failed_file {
                         let _ = std::fs::remove_file(path);
                     }
-                    return Ok(StopOutcome::Removed(removed));
+                    return Ok(match removal {
+                        Removal::Removed(removed) => {
+                            // Proven gone, so the fence can go: a waiter on
+                            // the old inode then probes Missing, which is
+                            // harmless.
+                            if let Some(lock) = held {
+                                let _ = lock.unlink();
+                            }
+                            StopOutcome::Removed(removed)
+                        }
+                        // The fence is the other job's too. Unlinked, it
+                        // would let two holders in, and forget the generation
+                        // that job's carrier owns.
+                        Removal::OwnerMismatch => StopOutcome::OtherOwner,
+                    });
                 }
                 Err(error) => {
                     drop(held.take());
@@ -1074,7 +1155,7 @@ pub fn remove_with_retry(
         // was abandoned.
         let _held = match policy.fence_gen {
             Some(generation) => {
-                let mut lock = fence.lock()?;
+                let lock = fence.lock()?;
                 if lock.generation()? != generation {
                     return Ok(StopOutcome::Fenced);
                 }

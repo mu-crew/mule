@@ -71,9 +71,9 @@ fn the_script_ssh_receives_stays_within_the_limit_near_the_boundary() {
     }
     let host = ShimHost::new("size-wire");
     let log = log_ssh(&host);
-    // About 80KB of command is ~110KB of base64'd script plus the prune
+    // About 79KB of command is ~110KB of base64'd script plus the prune
     // prefix and session count: just under the limit.
-    let out = exec_spread(&host, &[], 80_000);
+    let out = exec_spread(&host, &[], 79_000);
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let sent: Vec<usize> = std::fs::read_to_string(&log)

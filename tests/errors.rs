@@ -293,7 +293,7 @@ fn top_level_help_documents_the_operational_contract_and_exit_table() {
         "4   timed out waiting",
         "5   orphaned job",
         "6   connection dropped while waiting",
-        "7   exec only: output incomplete -- truncated at max_log_bytes, or a process",
+        "7   exec only: output incomplete -- truncated at max_log_bytes, a process",
         "still holds the job's stdout",
         "<n> wait/--wait/--lease return the job's own exit code",
         "129/130/143  exec and run --lease after SIGHUP/SIGINT/SIGTERM",
@@ -486,4 +486,31 @@ fn exit_seven_help_names_both_causes_at_the_top_level_and_on_exec() {
         );
         assert!(flat.contains("incomplete"), "{what}:\n{help}");
     }
+}
+
+#[test]
+fn recovery_commands_quote_a_socket_path_with_a_space() {
+    isolate_state();
+    let mut host = mule::config::Config::parse("[hosts.h]\ntarget = \"me@h\"\n")
+        .unwrap()
+        .host(None)
+        .unwrap()
+        .clone();
+    let dir = std::env::temp_dir().join(format!("mule quote {}", std::process::id()));
+    host.socket = dir.join("it's.sock");
+    let quoted = format!("'{}/it'\\''s.sock'", dir.display());
+
+    let open = mule::errors::master_command(&host);
+    assert!(
+        open.starts_with(&format!("run: ssh -MNf -S {quoted} -o ")),
+        "{open}"
+    );
+    assert!(open.ends_with(" me@h"), "{open}");
+    assert_eq!(
+        mule::errors::master_exit_command(&host),
+        format!("ssh -S {quoted} -O exit me@h")
+    );
+    let error = mule::errors::no_master(&host);
+    assert!(error.to_string().contains(&open), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

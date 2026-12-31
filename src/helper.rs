@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::{LazyLock, OnceLock};
 
 pub static SSH: Helper = Helper::new("ssh");
+pub static SH: Helper = Helper::new("sh");
 pub static SSH_ADD: Helper = Helper::new("ssh-add");
 pub static PS: Helper = Helper::new("ps");
 pub static MULE: Helper = Helper::new("mule");

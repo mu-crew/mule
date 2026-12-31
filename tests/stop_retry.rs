@@ -40,6 +40,16 @@ fn host() -> Host {
         .clone()
 }
 
+/// [`host`] under another name, and so with another control socket.
+fn named(name: &str) -> Host {
+    isolate_state();
+    Config::parse(&format!("[hosts.{name}]\ntarget = \"h\"\n"))
+        .unwrap()
+        .host(None)
+        .unwrap()
+        .clone()
+}
+
 fn id() -> JobId {
     "a1b2c3".parse().unwrap()
 }
@@ -125,6 +135,7 @@ fn policy(dir: &Path, generation: u64) -> RetryPolicy {
     RetryPolicy {
         retry_for: Duration::from_secs(600),
         fence_gen: Some(generation),
+        owner: None,
         failed_file: Some(stop_failed_path(&dir.join("w.job"), &id())),
     }
 }
@@ -619,6 +630,7 @@ fn without_a_fence_or_record_the_retry_still_runs_and_reports() {
     let policy = RetryPolicy {
         retry_for: Duration::from_secs(12),
         fence_gen: None,
+        owner: None,
         failed_file: None,
     };
 
@@ -706,7 +718,8 @@ fn lease_request() -> mule::lease::Request<'static> {
 /// keeps them (this test process's isolated state dir), so a stop that read
 /// the fence again would see what an attach did to it.
 fn lease_start(fake: &Fake, dir: &Path) -> anyhow::Result<mule::lease::Owned> {
-    fake.push(Output::ok("1\n"));
+    // The claim, then the dispatch.
+    fake.push(Output::ok("")).push(Output::ok("1\n"));
     let host = host();
     mule::lease::start(
         fake,
@@ -729,7 +742,7 @@ fn an_attach_after_the_old_carrier_let_go_is_not_stopped_by_its_late_stop() {
     let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
     let owned = lease_start(&fake, &dir).unwrap();
     assert_eq!(owned.fence_gen, 0, "a fresh id has no fence: generation 0");
-    let fence = StopFence::for_job(&owned.id);
+    let fence = StopFence::for_job(&host(), &owned.id);
     assert_eq!(fence.lock().unwrap().bump().unwrap(), 1, "the attach");
 
     let failed = stop_failed_path(&dir.join("w.job"), &owned.id);
@@ -742,6 +755,7 @@ fn an_attach_after_the_old_carrier_let_go_is_not_stopped_by_its_late_stop() {
     let policy = RetryPolicy {
         retry_for: retry.retry_for,
         fence_gen: retry.fence_gen,
+        owner: owned.token.clone(),
         failed_file: retry.failed_file.map(Path::to_path_buf),
     };
     let dispatched = fake.scripts().len();
@@ -767,12 +781,14 @@ fn a_lease_stop_always_carries_the_owned_generation() {
     let owned = mule::lease::Owned {
         id: id(),
         fence_gen: 7,
+        token: None,
     };
     std::fs::create_dir_all(dir.join("stopping").join(id().as_str())).unwrap();
     let failed = stop_failed_path(&dir.join("w.job"), &id());
 
     let retry = mule::lease::stop_retry(&owned, &failed, Duration::from_secs(600));
-    let command = mule::cleanup::rm_command(Path::new("/m"), None, "stop", &id(), Some(&retry));
+    let command =
+        mule::cleanup::rm_command(Path::new("/m"), None, "stop", &id(), None, Some(&retry));
 
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
     let at = args
@@ -832,4 +848,214 @@ fn a_fenced_child_whose_fence_breaks_runs_no_rm() {
 
     assert!(result.is_err(), "{result:?}");
     assert!(fake.scripts().is_empty(), "no rm without a checked fence");
+}
+
+#[test]
+fn an_attach_on_another_host_does_not_retire_this_hosts_stop() {
+    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+    let fences = dir.join("stopping");
+    let ours = StopFence::in_dir(&fences, &host(), &id());
+    let theirs = StopFence::in_dir(&fences, &named("other"), &id());
+    theirs.lock().unwrap().bump().unwrap();
+    fake.push(Output::ok("a1b2c3\n"));
+
+    let outcome =
+        remove_with_retry(&fake, &host(), &id(), &policy(&dir, 0), &clock, &ours).unwrap();
+
+    assert_eq!(outcome, StopOutcome::Removed(vec!["a1b2c3".into()]));
+    assert_eq!(fake.scripts().len(), 1, "the rm was sent");
+    assert_eq!(theirs.generation_unlocked().unwrap(), 1, "left alone");
+}
+
+#[test]
+fn a_fence_from_before_host_scoping_still_counts() {
+    // A carrier of an older mule owns generation 2 and is stopped by this
+    // binary, installed since: reading 0 would stand its stop down and leave
+    // the job running with nobody told.
+    let dir = scratch().join("stopping");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(id().as_str()), "2").unwrap();
+    let fence = StopFence::in_dir(&dir, &host(), &id());
+
+    assert_eq!(fence.generation_unlocked().unwrap(), 2);
+    let mut lock = fence.lock().unwrap();
+    assert_eq!(lock.generation().unwrap(), 2);
+    assert_eq!(lock.bump().unwrap(), 3, "an attach goes on from there");
+    drop(lock);
+    assert_eq!(fence.generation_unlocked().unwrap(), 3);
+    assert_eq!(
+        StopFence::at(dir.join(id().as_str()))
+            .generation_unlocked()
+            .unwrap(),
+        3,
+        "and so does a stop of the older mule's that only looks here"
+    );
+}
+
+#[test]
+fn an_attach_retires_a_stop_an_older_mule_left_running() {
+    // The old binary's `rm --retry-for` fences on `<id>` alone. It has been
+    // retrying since before the upgrade, so its fence exists: empty for a job
+    // never reattached, else at the generation it was told.
+    for (left, told) in [("", 0), ("2", 2)] {
+        let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+        let fences = dir.join("stopping");
+        std::fs::create_dir_all(&fences).unwrap();
+        std::fs::write(fences.join(id().as_str()), left).unwrap();
+        let old = StopFence::at(fences.join(id().as_str()));
+        let ours = StopFence::in_dir(&fences, &host(), &id());
+
+        fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
+        let owned = mule::lease::attach(
+            &fake,
+            &host(),
+            &id(),
+            &dir.join("w.job"),
+            &ours,
+            // Until the job is owned, an attempt of the old stop must wait.
+            &|_| assert!(old.try_lock().unwrap().is_none(), "{left:?}"),
+        )
+        .unwrap();
+        assert_eq!(ours.generation_unlocked().unwrap(), owned.fence_gen);
+
+        let calls = fake.scripts().len();
+        let outcome =
+            remove_with_retry(&fake, &host(), &id(), &policy(&dir, told), &clock, &old).unwrap();
+        assert_eq!(outcome, StopOutcome::Fenced, "{left:?}");
+        assert_eq!(fake.scripts().len(), calls, "{left:?}: no rm");
+    }
+}
+
+#[test]
+fn an_attach_waits_out_an_older_mules_attempt() {
+    let dir = scratch().join("stopping");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = StopFence::at(dir.join(id().as_str()));
+    let ours = StopFence::in_dir(&dir, &host(), &id());
+
+    let attempt = old.lock().unwrap();
+    assert!(ours.try_lock().unwrap().is_none());
+    drop(attempt);
+    assert!(ours.try_lock().unwrap().is_some());
+}
+
+#[test]
+fn an_older_mules_stop_that_starts_during_an_attach_is_retired_too() {
+    let dir = scratch().join("stopping");
+    let ours = StopFence::in_dir(&dir, &host(), &id());
+    let mut attach = ours.lock().unwrap();
+    // It makes its fence only as it starts.
+    let old = StopFence::at(dir.join(id().as_str()));
+    drop(old.lock().unwrap());
+
+    attach.bump().unwrap();
+
+    assert!(old.try_lock().unwrap().is_none(), "held to the end");
+    drop(attach);
+    assert_eq!(old.generation_unlocked().unwrap(), 1);
+}
+
+#[test]
+fn an_older_mules_stop_cannot_start_between_an_attachs_probe_and_its_job_file() {
+    // No older fence exists when the attach begins. The old binary's child
+    // makes it as it starts, here while the job is being probed.
+    struct Probed<'a>(&'a Fake, StopFence);
+    impl Transport for Probed<'_> {
+        fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
+            assert!(self.1.try_lock().unwrap().is_none(), "its attempt waits");
+            self.0.run_unlocked(host, script)
+        }
+        fn mux_op(&self, host: &Host, op: MuxOp) -> anyhow::Result<Output> {
+            self.0.mux_op(host, op)
+        }
+    }
+    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+    let fences = dir.join("stopping");
+    let old = StopFence::at(fences.join(id().as_str()));
+    let ours = StopFence::in_dir(&fences, &host(), &id());
+    fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
+
+    let t = Probed(&fake, old.clone());
+    mule::lease::attach(&t, &host(), &id(), &dir.join("w.job"), &ours, &|_| {}).unwrap();
+
+    let calls = fake.scripts().len();
+    let outcome = remove_with_retry(&fake, &host(), &id(), &policy(&dir, 0), &clock, &old).unwrap();
+    assert_eq!(outcome, StopOutcome::Fenced);
+    assert_eq!(fake.scripts().len(), calls, "no rm");
+}
+
+#[test]
+fn a_refused_attach_leaves_every_stop_armed() {
+    let dir = scratch();
+    let fences = dir.join("stopping");
+    std::fs::create_dir_all(&fences).unwrap();
+    let older = fences.join(id().as_str());
+    std::fs::write(&older, "2").unwrap();
+    let ours = StopFence::in_dir(&fences, &host(), &id());
+    let file = dir.join("w.job");
+    std::fs::write(&file, "ffff00\n").unwrap();
+    let fake = Fake::new();
+    fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
+
+    mule::lease::attach(&fake, &host(), &id(), &file, &ours, &|_| {
+        panic!("owns nothing")
+    })
+    .unwrap_err();
+
+    assert_eq!(std::fs::read_to_string(&older).unwrap(), "2");
+    assert_eq!(ours.generation_unlocked().unwrap(), 2);
+}
+
+#[test]
+fn hosts_that_share_a_master_share_its_fences() {
+    let dir = scratch();
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let on = |name: &str, socket: &str| Host {
+        socket: dir.join(socket),
+        ..named(name)
+    };
+    let fences = dir.join("stopping");
+    let fence = |host: &Host| StopFence::in_dir(&fences, host, &id());
+    let (one, two) = (fence(&on("one", "real/m")), fence(&on("two", "link/m")));
+
+    let mut attach = one.lock_for_attach().unwrap();
+    assert!(two.try_lock().unwrap().is_none(), "one lock");
+    assert_eq!(attach.bump().unwrap(), 1);
+    drop(attach);
+    assert_eq!(two.generation_unlocked().unwrap(), 1);
+    assert_eq!(two.lock().unwrap().bump().unwrap(), 2);
+    assert_eq!(one.generation_unlocked().unwrap(), 2);
+
+    // A host moved to another socket is still that host; another is not.
+    let moved = fence(&on("one", "real/moved"));
+    assert_eq!(moved.generation_unlocked().unwrap(), 1);
+    let other = fence(&on("three", "real/other"));
+    assert_eq!(other.generation_unlocked().unwrap(), 0);
+}
+
+#[test]
+fn a_stop_whose_id_is_another_jobs_now_leaves_that_jobs_fence() {
+    // The replacement's carrier owns generation 3 on the same fence.
+    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+    let fence = fence_at(&dir, 3);
+    let policy = RetryPolicy {
+        owner: Some(mule::wrapper::Token::new()),
+        ..policy(&dir, 3)
+    };
+    fake.push(Output::fail(87, ""));
+
+    let outcome = remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
+
+    assert_eq!(outcome, StopOutcome::OtherOwner);
+    assert_eq!(outcome.exit_code(), 0, "this stop's own job is gone");
+    assert_eq!(fake.scripts().len(), 1, "nothing to retry");
+    assert_eq!(fence.generation_unlocked().unwrap(), 3);
+    assert!(fence.path().exists());
+
+    // Gone with nobody in its place, the fence goes too.
+    fake.push(Output::ok(""));
+    let outcome = remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
+    assert_eq!(outcome, StopOutcome::Removed(vec![]));
+    assert!(!fence.path().exists());
 }

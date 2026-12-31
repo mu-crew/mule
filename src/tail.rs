@@ -5,7 +5,8 @@ use anyhow::{Result, bail};
 
 use crate::config::Host;
 use crate::errors::MuleError;
-use crate::probe::{Fetch, State, next_interval, probe};
+use crate::exec::{SESSION_END_WAIT, SETTLE_INTERVAL};
+use crate::probe::{Cause, Fetch, State, answers, next_interval, probe, probe_by};
 use crate::transport::{Output, Transport};
 use crate::wrapper::{JobId, state_dir};
 
@@ -46,7 +47,7 @@ pub fn once_mode_aware(
 pub(crate) fn mode_aware_script(host: &Host, id: Option<&JobId>, selection: Selection) -> String {
     // With no fixed ID, the batch passes a validated ID as $1.
     let id = id.map_or("$1", JobId::as_str);
-    let dir = format!("{}/{id}", crate::wrapper::JOBS_ROOT);
+    let dir = crate::wrapper::state_dir_of(id);
     let read = selection_command(selection, &dir);
     format!(
         "if [ ! -d {dir} ]; then exit 44; \
@@ -106,7 +107,8 @@ fn split_transcript(bytes: &[u8]) -> (&[u8], bool) {
 fn write_log(host: &Host, body: &[u8], truncated: bool, out: &mut dyn Write) -> Result<()> {
     out.write_all(body)?;
     if truncated {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "mule: log was capped at {} bytes; the job ran to completion but later output was discarded\n  the log holds stdout and stderr merged, in the order the job wrote them; redirect inside your command to separate them",
             host.max_log_bytes
         );
@@ -147,7 +149,16 @@ pub fn follow(
     from: u64,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    wait_loop(transport, host, id, Fetch::Offset(from), Some(out), None)
+    wait_loop(
+        transport,
+        host,
+        id,
+        Fetch::Offset(from),
+        Some(out),
+        None,
+        true,
+    )
+    .map(|ended| ended.code)
 }
 
 pub fn follow_deferred(
@@ -156,9 +167,14 @@ pub fn follow_deferred(
     id: &JobId,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let code = wait_only(transport, host, id, None)?;
-    once(transport, host, id, Selection::All, out)?;
-    Ok(code)
+    let ended = wait_loop(transport, host, id, Fetch::StateOnly, None, None, true)?;
+    // The read has no deadline: a large log takes what it takes. So not from
+    // a host that no longer answers; `wait_loop` has said where the log is.
+    let dropped = |error: anyhow::Error| error.context(MuleError::Dropped { id: id.to_string() });
+    if ended.answered || answers(transport, host, id).map_err(dropped)? {
+        once(transport, host, id, Selection::All, out)?;
+    }
+    Ok(ended.code)
 }
 
 pub fn wait_only(
@@ -176,9 +192,20 @@ pub fn wait_only(
         Fetch::StateOnly,
         None,
         timeout.map(Duration::from_secs),
+        false,
     )
+    .map(|ended| ended.code)
 }
 
+/// How [`wait_loop`] saw a job end.
+struct Ended {
+    code: i32,
+    /// Whether the last probe was answered.
+    answered: bool,
+}
+
+/// Poll until the job ends, streaming to `out`; with `settle`, for a caller
+/// that reads the log, until the log has ended too.
 fn wait_loop(
     transport: &dyn Transport,
     host: &Host,
@@ -186,12 +213,35 @@ fn wait_loop(
     mut from: Fetch,
     mut out: Option<&mut dyn Write>,
     timeout: Option<Duration>,
-) -> Result<i32> {
+    settle: bool,
+) -> Result<Ended> {
+    let answered = |code| Ended {
+        code,
+        answered: true,
+    };
     let started = Instant::now();
     let mut interval = Duration::from_secs(1);
+    // The job as first seen ended, and until when to wait for its log. From
+    // when it was seen, not when that probe began, as in `exec`: a probe
+    // queued past the bound would then allow no other.
+    let mut finished: Option<Finished> = None;
     loop {
-        let result = probe(transport, host, id, from)
-            .map_err(|error| error.context(MuleError::Dropped { id: id.to_string() }))?;
+        // Once the code is known the wait is for the log's last bytes only, so
+        // the bound covers the probe too, its place in the host's queue
+        // included: one stuck behind another caller, or on a host that had
+        // stopped answering, held back a code already in hand.
+        let result = match &finished {
+            None => probe(transport, host, id, from).map(Some),
+            Some(job) => probe_by(transport, host, id, from, job.until),
+        }
+        .map_err(|error| error.context(MuleError::Dropped { id: id.to_string() }))?;
+        let Some(result) = result else {
+            let job = finished.expect("only a finished job's probe has a deadline");
+            return Ok(Ended {
+                code: job.unfinished(id, false),
+                answered: false,
+            });
+        };
         let new_bytes = !result.bytes.is_empty();
         if let Some(writer) = out.as_deref_mut() {
             writer.write_all(&result.bytes)?;
@@ -204,29 +254,47 @@ fn wait_loop(
         }
 
         match result.state {
-            // One more read before returning. `rc` and `log` are written by
-            // different ends of a pipeline, so `rc` can land while the log's
-            // final bytes are still in flight -- measured: rc present with the
-            // log file not yet created. Returning on the first `Done` therefore
-            // dropped the output of any job short enough to finish inside one
-            // probe interval, which is most of them: `mule run --wait ls`
-            // printed the id and nothing else.
+            // `rc` and `log` are written by different ends of a pipeline, so
+            // `rc` can land while the log's final bytes are still in flight --
+            // measured: rc present with the log file not yet created. Returning
+            // on the first `Done` therefore dropped the output of any job short
+            // enough to finish inside one probe interval, which is most of
+            // them: `mule run --wait ls` printed the id and nothing else. One
+            // more read was not enough either: a process the command leaves
+            // holding its stdout keeps the pipeline open, and macOS's `head`
+            // writes nothing out until it closes, so `echo early; (sleep 4;
+            // echo late) & exit 0` printed neither line.
             //
-            // A single extra round trip, only on the terminal path, and only
-            // when someone is actually reading the output.
+            // So go on until the pipeline says it is through, or its session
+            // is gone. The probe looks at both before it reads the log, so its
+            // own bytes are then the last. Bounded, as in `exec`: a job may
+            // leave a server running for good.
             State::Done(code) => {
-                if let Some(writer) = out.as_deref_mut()
-                    && let Fetch::Offset(offset) = from
-                {
-                    let tail = probe(transport, host, id, Fetch::Offset(offset))?;
-                    writer.write_all(&tail.bytes)?;
+                if !settle || result.drained {
+                    return Ok(answered(code));
                 }
-                return Ok(code);
+                let job = finished.get_or_insert_with(|| Finished {
+                    code,
+                    cause: result.cause,
+                    until: Instant::now() + SESSION_END_WAIT,
+                });
+                if !result.alive {
+                    return Ok(answered(job.unfinished(id, true)));
+                }
+                std::thread::sleep(SETTLE_INTERVAL);
+                if Instant::now() >= job.until {
+                    return Ok(answered(job.unfinished(id, false)));
+                }
+                continue;
             }
             State::Orphan => {
                 return Err(MuleError::Orphan { id: id.to_string() }.into());
             }
             State::Missing => {
+                // Removed while its log settled: the code is known all the same.
+                if let Some(job) = finished {
+                    return Ok(answered(job.unfinished(id, true)));
+                }
                 return Err(MuleError::MissingJob { id: id.to_string() }.into());
             }
             State::Running => {}
@@ -239,5 +307,38 @@ fn wait_loop(
             .unwrap_or(interval);
         std::thread::sleep(sleep);
         interval = next_interval(interval, new_bytes);
+    }
+}
+
+/// A job that has ended, whose log has not been seen to.
+struct Finished {
+    code: i32,
+    cause: Option<Cause>,
+    until: Instant,
+}
+
+impl Finished {
+    /// The job's code, after saying that what was printed may lack its last
+    /// bytes: its session went without finalizing the log (`gone`), or the log
+    /// was still open at the bound. Silent for a log that ended because mule
+    /// cut the job off, which the code already says. Fallible: the code still
+    /// has to come out over a dead tty.
+    fn unfinished(&self, id: &JobId, gone: bool) -> i32 {
+        let mut err = std::io::stderr();
+        let _ = if !gone {
+            writeln!(
+                err,
+                "mule: job {id} ended but its log was not seen to within {}s: a process it left behind may still hold it; what was printed may be incomplete\n  later: mule tail {id}",
+                SESSION_END_WAIT.as_secs()
+            )
+        } else if Cause::explains(self.cause, self.code) {
+            Ok(())
+        } else {
+            writeln!(
+                err,
+                "mule: the log of job {id} was not finalized; what was printed may be incomplete"
+            )
+        };
+        self.code
     }
 }

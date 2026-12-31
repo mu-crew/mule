@@ -44,8 +44,6 @@ fn follow_streams_each_byte_once_and_returns_the_job_rc() {
     fake.push(reply("rc=\nalive=1", 1, b"a"));
     fake.push(reply("rc=\nalive=1", 2, b"b"));
     fake.push(reply("rc=3\nalive=0", 2, b""));
-    // The terminal re-read on the done path: nothing further arrived.
-    fake.push(reply("rc=3\nalive=0", 2, b""));
     let mut out = Cursor::new(Vec::new());
 
     let code = follow(&fake, &host(), &"abc123".parse().unwrap(), 0, &mut out).unwrap();
@@ -64,7 +62,6 @@ fn follow_does_not_trust_an_overlapping_reported_size_as_the_offset() {
     let fake = Fake::new();
     fake.push(reply("rc=\nalive=1", 20, b"a"));
     fake.push(reply("rc=0\nalive=0", 20, b"b"));
-    fake.push(reply("rc=0\nalive=0", 20, b"")); // terminal re-read
     let mut out = Cursor::new(Vec::new());
 
     follow(&fake, &host(), &"abc123".parse().unwrap(), 7, &mut out).unwrap();
@@ -170,7 +167,7 @@ fn tui_tail_selects_running_screen_saved_screen_and_explicit_transcript() {
             false,
             Selection::All,
             b"saved screen".as_slice(),
-            "cat ${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs/abc123/screen",
+            "cat \"${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs/abc123\"/screen",
         ),
         (
             Output::ok(b"raw\x1f"),
@@ -223,12 +220,10 @@ fn a_job_that_finishes_within_one_probe_still_prints_its_output() {
     // which is most of them: `mule run --wait ls` printed the id and nothing.
     isolate_state();
     let fake = Fake::new();
-    // First probe: already done, and no bytes yet.
-    fake.push(Output::ok("exists=1\nrc=0\nalive=0\nsize=6\nbytes:\n"));
-    // The terminal re-read finds them.
-    fake.push(Output::ok(
-        "exists=1\nrc=0\nalive=0\nsize=6\nbytes:\nlate\n",
-    ));
+    // First probe: already done, its log pipeline still running, no bytes yet.
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 0, b""));
+    // The next finds them, and the log final.
+    fake.push(reply("rc=0\nalive=1\ndrained=1", 5, b"late\n"));
 
     let mut out = Vec::new();
     let code = mule::tail::follow(&fake, &host(), &"abc123".parse().unwrap(), 0, &mut out).unwrap();
@@ -239,7 +234,11 @@ fn a_job_that_finishes_within_one_probe_still_prints_its_output() {
         "late\n",
         "output arriving with rc must not be lost"
     );
-    assert_eq!(fake.scripts().len(), 2, "one extra read on the done path");
+    assert_eq!(
+        fake.scripts().len(),
+        2,
+        "read until the log is final, no further"
+    );
 }
 
 #[test]
@@ -271,4 +270,121 @@ fn a_plain_wait_does_not_pay_for_the_terminal_read() {
 
     assert_eq!(code, 2);
     assert_eq!(fake.scripts().len(), 1, "no terminal read when not tailing");
+}
+
+#[test]
+fn follow_reads_until_the_log_is_final() {
+    isolate_state();
+    let fake = Fake::new();
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b"early\n"));
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b""));
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 6, b""));
+    fake.push(reply("rc=0\nalive=1\ndrained=1", 11, b"late\n"));
+    let mut out = Vec::new();
+
+    let code = follow(&fake, &host(), &"abc123".parse().unwrap(), 0, &mut out).unwrap();
+
+    assert_eq!((code, out.as_slice()), (0, b"early\nlate\n".as_slice()));
+    assert!(fake.scripts()[3].contains("tail -c +7"));
+}
+
+#[test]
+fn deferred_follow_reads_the_log_only_once_it_is_final() {
+    isolate_state();
+    let fake = Fake::new();
+    fake.push(reply("rc=0\nalive=1\ndrained=0", 0, b""));
+    fake.push(reply("rc=0\nalive=1\ndrained=1", 2, b""));
+    fake.push(Output::ok("ab"));
+    let mut out = Vec::new();
+
+    let code = follow_deferred(&fake, &host(), &"abc123".parse().unwrap(), &mut out).unwrap();
+
+    assert_eq!((code, out.as_slice()), (0, b"ab".as_slice()));
+}
+
+#[test]
+fn a_log_still_held_open_ends_the_follow_at_the_bound() {
+    // A job may leave a server running for good.
+    isolate_state();
+    let fake = Fake::new();
+    for _ in 0..200 {
+        fake.push(reply("rc=0\nalive=1\ndrained=0", 0, b""));
+    }
+    let started = std::time::Instant::now();
+    // Its own host and socket: its probes would queue the other tests'.
+    let held = Host {
+        name: "held".into(),
+        socket: "/tmp/mule-held.sock".into(),
+        ..host()
+    };
+
+    let code = follow(&fake, &held, &"abc123".parse().unwrap(), 0, &mut Vec::new()).unwrap();
+
+    assert_eq!(code, 0);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    assert!(fake.scripts().len() < 200, "bounded by the clock");
+}
+
+/// Another caller, queued from the first call on: the next one waits behind it.
+struct Overtaken {
+    fake: Fake,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl mule::transport::Transport for Overtaken {
+    fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
+        if let Some(release) = self.release.lock().unwrap().take() {
+            let lock = mule::lock::lock_path(&host.name);
+            let queue = lock.clone();
+            std::thread::spawn(move || {
+                mule::lock::with_lock_at(&queue, || {
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+                })
+            });
+            let queued = || {
+                std::fs::read_dir(&lock)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().starts_with("waiter."))
+            };
+            while !queued() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.fake.run_unlocked(host, script)
+    }
+
+    fn mux_op(&self, host: &Host, op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        self.fake.mux_op(host, op)
+    }
+}
+
+#[test]
+fn the_wait_for_a_finished_log_is_bounded_in_the_queue_too() {
+    isolate_state();
+    let busy = Host {
+        name: "busy".into(),
+        socket: "/tmp/mule-busy.sock".into(),
+        ..host()
+    };
+    let id = "abc123".parse().unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    let t = Overtaken {
+        fake: Fake::new(),
+        release: std::sync::Mutex::new(Some(held)),
+    };
+    t.fake.push(reply("rc=4\nalive=1\ndrained=0", 0, b""));
+    let started = std::time::Instant::now();
+
+    let code = follow(&t, &busy, &id, 0, &mut Vec::new()).unwrap();
+
+    assert_eq!(code, 4);
+    let took = started.elapsed().as_secs();
+    assert!((5..30).contains(&took), "{took}s");
+    assert_eq!(t.fake.scripts().len(), 1, "its turn never came");
+
+    // The ticket it gave up holds nobody back.
+    release.send(()).unwrap();
+    t.fake.push(reply("rc=4\nalive=0\ndrained=1", 0, b""));
+    assert_eq!(follow(&t, &busy, &id, 0, &mut Vec::new()).unwrap(), 4);
 }

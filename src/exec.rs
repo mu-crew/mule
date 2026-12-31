@@ -30,15 +30,15 @@ use anyhow::{Context, Result, bail};
 use crate::cleanup::{self, Signals};
 use crate::config::Host;
 use crate::errors::{EXIT_NO_MASTER, EXIT_TRUNCATED, MuleError, strict_code, strict_note};
-use crate::probe::{Fetch, State, probe};
+use crate::probe::{Cause, Fetch, READ_CAUSE, State, answers, probe, probe_by};
 use crate::transport::{InFlight, Ssh, Transport};
-use crate::wrapper::{Job, JobId, JobMetadata, JobMode, new_id, state_dir};
+use crate::wrapper::{Job, JobId, JobMetadata, JobMode, StateDir, Token, state_dir};
 
 const FIRST_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Spacing of the probes that wait for a finished job's session to end.
-const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How long a job with an `rc` may keep its session before exec gives up on the
 /// rest of its output. Wall-clock, probe round trips included: counting only
@@ -46,7 +46,7 @@ const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 /// drain takes milliseconds; a session that outlives this is held open by a
 /// process the command left behind holding its stdout (`sleep 30 &`), and
 /// waiting longer would only be waiting for that process.
-const SESSION_END_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const SESSION_END_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a signal waits for the locked call in flight (a dispatch already
 /// admitted, a probe, the collect) before cleaning up anyway.
@@ -99,7 +99,8 @@ pub fn preflight(host: &Host, id: &JobId, request: &Request) -> Result<()> {
 }
 
 fn check_size(host: &Host, job: &Job) -> Result<()> {
-    let size = crate::run::dispatch_script(host, job, None, false).len();
+    let token = Token::new(); // Any: they are all one length.
+    let size = crate::run::dispatch_script(host, job, None, false, StateDir::Fresh(&token)).len();
     if size > MAX_DISPATCH_BYTES {
         bail!(
             "command too large for one dispatch ({size} bytes of remote script, limit \
@@ -121,11 +122,27 @@ fn exec_job(host: &Host, id: JobId, request: &Request) -> Job {
     }
 }
 
-/// Start the job under `id`. Silent: warnings go nowhere.
-pub fn start(transport: &dyn Transport, host: &Host, id: JobId, request: &Request) -> Result<()> {
+/// Start the job under `id`, as `token`'s. Silent: warnings go nowhere.
+pub fn start(
+    transport: &dyn Transport,
+    host: &Host,
+    id: JobId,
+    token: &Token,
+    request: &Request,
+) -> Result<()> {
     let job = exec_job(host, id, request);
     check_size(host, &job)?;
-    crate::run::dispatch(transport, host, job, None, false, &mut std::io::sink()).map(drop)
+    let state = StateDir::Fresh(token);
+    crate::run::dispatch_in(
+        transport,
+        host,
+        job,
+        None,
+        false,
+        state,
+        &mut std::io::sink(),
+    )
+    .map(drop)
 }
 
 /// Wait for the job, print its output, remove it, and return the exit code.
@@ -168,30 +185,52 @@ pub fn finish_coded(
     strict: bool,
 ) -> Result<i32> {
     let mut interval = FIRST_INTERVAL;
-    // When the first probe that saw `rc` began. Measured on the wall clock and
-    // from before the probe, so the bound covers probe round trips too.
-    let mut settling: Option<Instant> = None;
+    // The code, once seen, and until when to wait for the rest of the output.
+    // On the wall clock and from before the probe that saw it, so the bound
+    // covers probe round trips too.
+    let mut settling: Option<(i32, Instant)> = None;
     let code = loop {
         pause(interval);
         let probed = Instant::now();
         // State only: the output comes back once, in the final read, so a
         // probe never ships bytes it would have to resend.
-        let result = probe(transport, host, id, Fetch::StateOnly).with_context(|| {
+        let lost = || {
             format!(
                 "lost contact with {} while waiting for the command",
                 host.name
             )
-        })?;
+        };
+        let result = match settling {
+            None => probe(transport, host, id, Fetch::StateOnly).map(Some),
+            // The bound is the probe's too, its place in the host's queue
+            // included: a host that stopped answering held back a code
+            // already in hand.
+            Some((_, until)) => probe_by(transport, host, id, Fetch::StateOnly, until),
+        }
+        .with_context(lost)?;
+        let Some(result) = result else {
+            let (code, _) = settling.expect("only a finished job's probe has a deadline");
+            // Cut short at the bound, or never answered: the read below waits
+            // for as long as its output takes, so only the first may reach it.
+            if !answers(transport, host, id).with_context(lost)? {
+                bail!(
+                    "{} stopped answering after the command exited {code}; its output was not read",
+                    host.name
+                );
+            }
+            break code;
+        };
         match result.state {
             // `rc` is written by the left end of the log pipeline and the log
             // by the right end, so `rc` can land while the last bytes -- and
-            // the `truncated` marker -- are still in flight. The session ends
-            // only when the whole pipeline has, so wait for that here, one
+            // the `truncated` marker -- are still in flight. The pipeline
+            // says when it is through (`drained`), or its session ends
+            // without it doing so; wait for either here, one
             // short probe at a time, rather than inside the one locked read
             // (a 5s wait there held the ticket and starved every other caller).
             State::Done(code) => {
-                let since = *settling.get_or_insert(probed);
-                if !result.alive || since.elapsed() >= settle {
+                let (_, until) = *settling.get_or_insert((code, probed + settle));
+                if result.drained || !result.alive || Instant::now() >= until {
                     break code;
                 }
                 // A drain is milliseconds; the probe's own round trip is the
@@ -220,10 +259,18 @@ pub fn finish_coded(
 /// outage for every other caller (a 5s wait was measured holding it ~14s with a
 /// background child). [`finish`] has already waited for the session to end; the
 /// script only *reports* whether it still lives (`live=`), read before the log
-/// so that `live=0` proves the log was complete when it was read. A session
-/// still alive means a process the command left behind holds its stdout: the
-/// output cannot be known complete, so exec returns exit 7 rather than the
-/// job's code beside a possibly-empty log, and still removes the job.
+/// and beside it whether the log pipeline finished (`drained=`), which alone
+/// proves the log complete. Without that proof exec returns exit 7 rather than
+/// the job's code beside a possibly-empty log, and still removes the job. A
+/// session still alive means a process the command left behind holds its
+/// stdout. A session gone means something ended it with bytes still in the
+/// pipe: `mule kill` during the settle wait left a 10-byte prefix under exit 0.
+///
+/// The codes mule itself cut a job off with stand, since neither can pass for
+/// a whole answer: 124 from the `--max-secs` watchdog and 137 from `mule kill`,
+/// each known by the [`Cause`] it recorded. The same number from the command
+/// itself says nothing of the kind, and is 7 like any other. The partial
+/// output is still named on stderr and in [`PARTIAL_FILE_ENV`].
 ///
 /// Removal is proved, not hoped for: it is `rm <id>`'s own script
 /// ([`crate::jobs::remove_one_script`]), so exit 0 means both sessions and the
@@ -249,13 +296,15 @@ fn collect(
     let script = format!(
         "{prelude}mule_socket={socket}; d={dir}; \
          mule_sessions; live=0; if mule_has mule-{id}; then live=1; fi; \
-         t=0; if mule_regular $d/truncated truncated; then t=1; fi; \
-         mule_size $d/log log; ls=$REPLY; \
-         mule_size $d/err err; es=$REPLY; \
+         dr=0; if mule_regular \"$d\"/drained drained; then dr=1; fi; \
+         t=0; if mule_regular \"$d\"/truncated truncated; then t=1; fi; \
+         {READ_CAUSE}; \
+         mule_size \"$d\"/log log; ls=$REPLY; \
+         mule_size \"$d\"/err err; es=$REPLY; \
          if [ $es -gt {max} ]; then es={max}; t=1; fi; \
-         printf 'trunc=%s\\nlive=%s\\nlog=%s\\nerr=%s\\nbytes:\\n' $t $live $ls $es; \
-         if [ $ls -gt 0 ]; then head -c $ls $d/log || mule_u \"cannot read $d/log\"; fi; \
-         if [ $es -gt 0 ]; then head -c $es $d/err || mule_u \"cannot read $d/err\"; fi; \
+         printf 'trunc=%s\\nlive=%s\\ndrained=%s\\ncause=%s\\nlog=%s\\nerr=%s\\nbytes:\\n' $t $live $dr \"$cause\" $ls $es; \
+         if [ $ls -gt 0 ]; then head -c $ls \"$d\"/log || mule_u \"cannot read $d/log\"; fi; \
+         if [ $es -gt 0 ]; then head -c $es \"$d\"/err || mule_u \"cannot read $d/err\"; fi; \
          ( {remove} ) >/dev/null || exit {REMOVAL_FAILED}; exit 0",
         prelude = crate::remote::PRELUDE,
         remove = crate::jobs::remove_one_script(host, id),
@@ -274,12 +323,17 @@ fn collect(
         .windows(MARKER.len())
         .position(|window| window == MARKER)
         .context("invalid exec reply: missing bytes marker")?;
-    let (mut truncated, mut live, mut log_len, mut err_len) = (false, None, 0usize, 0usize);
+    let (mut truncated, mut live, mut drained, mut cause) = (false, None, None, None);
+    let (mut log_len, mut err_len) = (0usize, 0usize);
     for line in String::from_utf8_lossy(&output.stdout[..marker]).lines() {
         if let Some(value) = line.strip_prefix("trunc=") {
             truncated = value == "1";
         } else if let Some(value) = line.strip_prefix("live=") {
             live = Some(value == "1");
+        } else if let Some(value) = line.strip_prefix("drained=") {
+            drained = Some(value == "1");
+        } else if let Some(value) = line.strip_prefix("cause=") {
+            cause = Cause::parse(value)?;
         } else if let Some(value) = line.strip_prefix("log=") {
             log_len = value.parse().context("invalid log size in exec reply")?;
         } else if let Some(value) = line.strip_prefix("err=") {
@@ -287,6 +341,9 @@ fn collect(
         }
     }
     let live = live.context("invalid exec reply: missing live")?;
+    let cut = !drained.context("invalid exec reply: missing drained")?;
+    let partial = truncated || cut;
+    let kept = !partial || (!truncated && !live && Cause::explains(cause, code));
     let bytes = &output.stdout[marker + MARKER.len()..];
     if bytes.len() < log_len + err_len {
         bail!("exec reply is shorter than its header says");
@@ -297,8 +354,7 @@ fn collect(
     // caller finds the original code. Only when the code is what exec returns
     // (not when 7 or a removal failure replaces it).
     if strict
-        && !truncated
-        && !live
+        && kept
         && output.code != REMOVAL_FAILED
         && let Some(note) = strict_note(code)
     {
@@ -308,7 +364,7 @@ fn collect(
     if output.code == REMOVAL_FAILED {
         // Cleanup failing says nothing about whether the bytes were clipped:
         // the caller reads the flag, not the (error) exit code.
-        if truncated || live {
+        if partial {
             note_partial();
         }
         bail!(
@@ -317,11 +373,15 @@ fn collect(
             output.stderr.trim()
         );
     }
-    if live {
+    if cut {
+        let why = if live {
+            "a process still holds the command's stdout"
+        } else {
+            "the job's session ended before its log was written out"
+        };
         writeln!(
             err,
-            "mule: output incomplete: a process still holds the command's stdout on {}; \
-             what was printed is partial",
+            "mule: output incomplete: {why} on {}; what was printed is partial",
             host.name
         )?;
     }
@@ -332,8 +392,10 @@ fn collect(
             host.name
         )?;
     }
-    if truncated || live {
+    if partial {
         note_partial();
+    }
+    if !kept {
         return Ok(EXIT_TRUNCATED);
     }
     Ok(if strict { strict_code(code) } else { code })
@@ -392,10 +454,18 @@ pub enum Cancel {
     InProcess,
 }
 
-/// Stop `id` the way `cancel` says. Errors are dropped: on the signal path
-/// stdio is already `/dev/null`, and on the others the caller is returning
-/// its own error.
-fn stop(cancel: Cancel, config: Option<&std::path::Path>, host: &Host, id: &JobId, retry: bool) {
+/// Stop `id` the way `cancel` says, if it is the job `token` made: a signal
+/// can land while the dispatch is still finding that the id is another job's.
+/// Errors are dropped: on the signal path stdio is already `/dev/null`, and on
+/// the others the caller is returning its own error.
+fn stop(
+    cancel: Cancel,
+    config: Option<&std::path::Path>,
+    host: &Host,
+    id: &JobId,
+    token: &Token,
+    retry: bool,
+) {
     match cancel {
         Cancel::Detach => {
             // Retried like a lease's stop, but unfenced and unrecorded:
@@ -406,12 +476,18 @@ fn stop(cancel: Cancel, config: Option<&std::path::Path>, host: &Host, id: &JobI
                 fence_gen: None,
                 failed_file: None,
             });
-            let _ = cleanup::spawn_rm(config, &host.name, id, retry.as_ref());
+            let _ = cleanup::spawn_rm(config, &host.name, id, Some(token), retry.as_ref());
         }
         // A fresh `Ssh`, not the gated one: the gate is closed by now, and
         // this call is the one the signal path exists to make.
         Cancel::InProcess => {
-            let _ = crate::jobs::remove(&Ssh, host, &crate::jobs::Target::One(id.clone()));
+            // After a failure the caller waits for this. A host that no longer
+            // answers would hold it for good, and could not be told anyway.
+            if !retry && !answers(&Ssh, host, id).unwrap_or(true) {
+                return;
+            }
+            let target = crate::jobs::Target::of(id, Some(token));
+            let _ = crate::jobs::remove(&Ssh, host, &target);
         }
     }
 }
@@ -427,7 +503,8 @@ pub fn run_cli(
     cancel: Cancel,
     strict: bool,
 ) -> Result<i32> {
-    let id: JobId = new_id().parse().expect("generated ids are valid");
+    let mut id = crate::run::draw_id();
+    let token = Token::new();
     // Before the signal handlers, the gate and every transport call: an
     // oversize command was never dispatched, so there is nothing to clean up.
     preflight(host, &id, request)?;
@@ -441,10 +518,13 @@ pub fn run_cli(
     // remote script runs on -- so the detached `rm` would be refused.
     let ssh = InFlight::new(Ssh);
     let calls = ssh.stopper();
+    // The id to stop, replaced if it turns out to be another job's. Until
+    // then only `token` keeps that job from being stopped for ours.
+    let named = Arc::new(std::sync::Mutex::new(id.clone()));
     {
         let host = host.clone();
-        let id = id.clone();
-        let config = config.clone();
+        let named = Arc::clone(&named);
+        let (config, token) = (config.clone(), token.clone());
         signals.on_signal(move |signal| {
             // First, so nothing below can panic on a dead tty (see
             // `redirect_stdio_to_null`).
@@ -458,14 +538,33 @@ pub fn run_cli(
             // job, and one behind a probe's session would be refused. A group
             // signal kills that ssh too, and the call returns at once.
             calls.stop(DISPATCH_GRACE);
-            stop(cancel, config.as_deref(), &host, &id, true);
+            let id = named
+                .lock()
+                .map_or_else(|poisoned| poisoned.into_inner().clone(), |id| (*id).clone());
+            stop(cancel, config.as_deref(), &host, &id, &token, true);
             std::process::exit(cleanup::exit_status_for(signal));
         });
     }
 
-    let started = start(&ssh, host, id.clone(), request);
+    let mut draws = 1;
+    let started = loop {
+        match start(&ssh, host, id.clone(), &token, request) {
+            Err(error) if crate::run::id_in_use(&error) && draws < crate::run::ID_DRAWS => {
+                draws += 1;
+                id = crate::run::draw_id();
+                if let Ok(mut named) = named.lock() {
+                    *named = id.clone();
+                }
+            }
+            started => break started,
+        }
+    };
     if let Err(error) = started {
         park_if_signalled(&signals);
+        // Another job's: nothing of ours exists, and stopping it ends that job.
+        if crate::run::id_in_use(&error) {
+            return Err(error);
+        }
         if matches!(
             error.downcast_ref::<MuleError>(),
             Some(MuleError::NoMaster { .. })
@@ -474,7 +573,7 @@ pub fn run_cli(
             return Ok(EXIT_NO_MASTER);
         }
         // The dispatch may have landed before the reply was lost.
-        stop(cancel, config.as_deref(), host, &id, false);
+        stop(cancel, config.as_deref(), host, &id, &token, false);
         return Err(error);
     }
 
@@ -498,7 +597,7 @@ pub fn run_cli(
     if result.is_err() {
         park_if_signalled(&signals);
         // No id was ever printed, so nobody else can remove this job.
-        stop(cancel, config.as_deref(), host, &id, false);
+        stop(cancel, config.as_deref(), host, &id, &token, false);
     }
     result
 }

@@ -12,7 +12,7 @@ use mule::config::{Config, Host};
 use mule::errors::{EXIT_TRUNCATED, MuleError};
 use mule::exec::{Request, finish, finish_coded, next_interval, start};
 use mule::transport::{Fake, Output};
-use mule::wrapper::JobId;
+use mule::wrapper::{JobId, Token};
 
 fn isolate_state() {
     use std::sync::Once;
@@ -38,7 +38,7 @@ fn host() -> Host {
     isolate_state();
     let name = format!("dev-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     Config::parse(&format!(
-        "[hosts.{name}]\ntarget = \"build.example\"\nsocket = \"/tmp/mule.sock\"\n"
+        "[hosts.{name}]\ntarget = \"build.example\"\nsocket = \"/tmp/mule-{name}.sock\"\n"
     ))
     .unwrap()
     .host(None)
@@ -57,7 +57,7 @@ fn state(state: &str) -> Output {
 /// The collect round trip's reply: header, then log bytes, then err bytes.
 fn collected(truncated: bool, log: &str, err: &str) -> Output {
     Output::ok(format!(
-        "trunc={}\nlive=0\nlog={}\nerr={}\nbytes:\n{log}{err}",
+        "trunc={}\nlive=0\ndrained=1\nlog={}\nerr={}\nbytes:\n{log}{err}",
         u8::from(truncated),
         log.len(),
         err.len()
@@ -109,6 +109,7 @@ fn start_dispatches_one_silent_round_trip_even_over_the_running_cap() {
         &fake,
         &host(),
         id(),
+        &Token::new(),
         &Request {
             cmd: "git rev-parse HEAD",
             cwd: None,
@@ -134,6 +135,7 @@ fn start_without_a_master_is_the_exit_three_error() {
         &Fake::no_master(),
         &host(),
         id(),
+        &Token::new(),
         &Request {
             cmd: "true",
             cwd: None,
@@ -308,7 +310,7 @@ fn argv_commands_keep_their_boundaries_for_env_prefixed_shells() {
 /// The collect reply when the job's session was still alive at read time.
 fn collected_live(log: &str) -> Output {
     Output::ok(format!(
-        "trunc=0\nlive=1\nlog={}\nerr=0\nbytes:\n{log}",
+        "trunc=0\nlive=1\ndrained=0\nlog={}\nerr=0\nbytes:\n{log}",
         log.len()
     ))
 }
@@ -446,7 +448,7 @@ fn a_failed_removal_is_a_fatal_exit_one_naming_it_never_the_commands_code() {
     // The collect script's removal step failed: its own status, with the proof
     // script's reason on stderr.
     fake.push(Output {
-        stdout: b"trunc=0\nlive=0\nlog=3\nerr=0\nbytes:\nhi\n".to_vec(),
+        stdout: b"trunc=0\nlive=0\ndrained=1\nlog=3\nerr=0\nbytes:\nhi\n".to_vec(),
         stderr: "state dir /x could not be removed (kept)\n".into(),
         code: 97,
     });
@@ -490,4 +492,132 @@ fn the_collect_script_removes_with_the_rm_proof_not_a_bare_rm() {
         "removal is verified by seeing absence: {collect}"
     );
     assert!(collect.contains("cannot verify"), "{collect}");
+}
+
+/// The collect reply when something ended the job's session with its log
+/// pipeline still running.
+fn collected_cut(cause: &str, log: &str) -> Output {
+    Output::ok(format!(
+        "trunc=0\nlive=0\ndrained=0\ncause={cause}\nlog={}\nerr=0\nbytes:\n{log}",
+        log.len()
+    ))
+}
+
+#[test]
+fn a_session_that_went_with_its_log_unfinished_is_partial() {
+    let run = |rc: i32, cause: &str| {
+        let fake = Fake::new();
+        fake.push(state(&format!("rc={rc}\nalive=0\ncause={cause}")));
+        fake.push(collected_cut(cause, "prefix"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+        assert_eq!(out, b"prefix");
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("output incomplete"), "{rc}: {err}");
+        assert!(err.contains("session ended"), "{rc}: {err}");
+        code
+    };
+
+    assert_eq!(run(0, ""), 7, "never a prefix under the command's code");
+    assert_eq!(run(3, ""), 7);
+    // The watchdog's and kill's codes already say the job was cut off.
+    assert_eq!(run(124, "timed_out"), 124);
+    assert_eq!(run(137, "killed"), 137);
+    // The same numbers from the command itself say nothing of the kind (an
+    // OOM kill, a `timeout` of its own), nor does a cause that lost its race.
+    assert_eq!(run(124, ""), 7);
+    assert_eq!(run(137, ""), 7);
+    assert_eq!(run(0, "timed_out"), 7);
+    // Either cause with either code is mule's doing: an older mule's `kill`
+    // and watchdog could overlap.
+    assert_eq!(run(137, "timed_out"), 137);
+    assert_eq!(run(124, "killed"), 124);
+}
+
+#[test]
+fn a_drained_log_is_whole_whatever_its_session_does() {
+    let fake = Fake::new();
+    fake.push(state("rc=0\nalive=1\ndrained=1"));
+    fake.push(Output::ok(
+        "trunc=0\nlive=1\ndrained=1\nlog=4\nerr=0\nbytes:\nall\n",
+    ));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+
+    assert_eq!((code, out.as_slice()), (0, b"all\n".as_slice()));
+    assert!(err.is_empty());
+    assert_eq!(fake.scripts().len(), 2, "no wait for the session to go");
+}
+
+/// Answers `answered` calls that carry a deadline, then none.
+struct Mute {
+    fake: Fake,
+    answered: std::sync::Mutex<usize>,
+}
+
+impl mule::transport::Transport for Mute {
+    fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
+        self.fake.run_unlocked(host, script)
+    }
+    fn run_unlocked_by(
+        &self,
+        host: &Host,
+        script: &str,
+        _deadline: Instant,
+    ) -> anyhow::Result<Option<Output>> {
+        let mut answered = self.answered.lock().unwrap();
+        if *answered == 0 {
+            return Ok(None);
+        }
+        *answered -= 1;
+        self.fake.run_unlocked(host, script).map(Some)
+    }
+    fn mux_op(&self, host: &Host, op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        self.fake.mux_op(host, op)
+    }
+}
+
+#[test]
+fn a_host_that_stops_answering_after_the_code_does_not_hold_exec() {
+    let mute = Mute {
+        fake: Fake::new(),
+        answered: 1.into(),
+    };
+    mute.fake
+        .push(state("rc=3\nalive=1"))
+        .push(state("rc=3\nalive=1"));
+
+    let error = finish(
+        &mute,
+        &host(),
+        &id(),
+        &no_pause(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+
+    let text = format!("{error:#}");
+    assert!(text.contains("stopped answering"), "{text}");
+    assert!(text.contains("exited 3"), "{text}");
+    assert_eq!(
+        mute.fake.scripts().len(),
+        2,
+        "the read has no deadline, so it is never sent"
+    );
+}
+
+#[test]
+fn the_signal_gate_passes_a_deadline_on() {
+    use mule::transport::{InFlight, Transport};
+    let gated = InFlight::new(Mute {
+        fake: Fake::new(),
+        answered: 0.into(),
+    });
+    let by = Instant::now() + Duration::from_secs(60);
+    assert!(gated.run_by(&host(), "true", by).unwrap().is_none());
+
+    gated.stopper().stop(Duration::ZERO);
+    gated.run_by(&host(), "true", by).unwrap_err();
 }

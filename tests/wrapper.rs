@@ -72,7 +72,7 @@ fn dispatch_encodes_the_command_in_a_detached_tmux_job() {
     // `dev.lock` as an orphaned job.
     assert_eq!(
         state_dir(&job.id),
-        "${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs/a1b2c3"
+        "\"${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs/a1b2c3\""
     );
 }
 
@@ -214,7 +214,7 @@ fn watchdog_writes_124_only_when_rc_is_absent() {
         },
     );
     let watch = script
-        .split_once("watch-abc123")
+        .split_once("new-session -d -s watch-abc123")
         .expect("capped jobs start a watch session")
         .1;
     let rest = watch
@@ -224,7 +224,7 @@ fn watchdog_writes_124_only_when_rc_is_absent() {
     let b64 = rest.split_whitespace().next().expect("watchdog payload");
     let payload = String::from_utf8(mule::jobs::decode_command(b64).unwrap()).unwrap();
     assert!(
-        payload.contains("if [ ! -f") && payload.contains("echo 124"),
+        payload.contains("if [ ! -f") && payload.contains("mule_c=124"),
         "124 must be gated on a missing rc: {payload}"
     );
     assert!(

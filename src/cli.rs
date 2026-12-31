@@ -158,8 +158,9 @@ Exit status:
   4   timed out waiting
   5   orphaned job (run --lease too)
   6   connection dropped while waiting
-  7   exec only: output incomplete -- truncated at max_log_bytes, or a process
-      still holds the job's stdout; what was printed is partial
+  7   exec only: output incomplete -- truncated at max_log_bytes, a process
+      still holds the job's stdout, or the job's session ended before its log
+      was written out; what was printed is partial
   8   only with --strict-codes: the command's 3, or its own 8 (ambiguous; 3 is
       always mule's handback)
   9   init only: mu is installed but plugin registration could not be completed
@@ -462,7 +463,7 @@ pub enum Commands {
         /// `rm <id>`, exit 0 does not prove every id is gone.
         #[arg(
             long,
-            conflicts_with_all = ["all", "retry_for", "fence_gen", "failed_file"]
+            conflicts_with_all = ["all", "retry_for", "fence_gen", "owner", "failed_file"]
         )]
         done: bool,
         /// Retry for up to SECS (monotonic) until the job is proven gone
@@ -479,6 +480,12 @@ pub enum Commands {
         /// stop began: exit 0 at once, with nothing removed or recorded.
         #[arg(long, value_name = "N", requires = "retry_for", conflicts_with = "all")]
         fence_gen: Option<u64>,
+        /// Stop only the job this token was dispatched under
+        ///
+        /// For a stop no user named the job to: ids are short, and the one it
+        /// was given may be another job's. Exit 0 then, with nothing removed.
+        #[arg(long, value_name = "TOKEN", conflicts_with = "all")]
+        owner: Option<crate::wrapper::Token>,
         /// On giving up, write a one-line record here; on success, remove it
         #[arg(
             long,
@@ -499,8 +506,9 @@ pub enum Commands {
     /// stderr, so stderr is the command's plus mule's fatal errors.
     ///
     /// Exits with the command's own code. Exit 7 means the output is
-    /// incomplete -- truncated at max_log_bytes, or a process the command left
-    /// behind still holds the job's stdout -- so never parse it as complete.
+    /// incomplete -- truncated at max_log_bytes, a process the command left
+    /// behind still holds the job's stdout, or the job's session ended before
+    /// its log was written out -- so never parse it as complete.
     /// Exit 1 names a job that could not be removed (never the command's code). Exit 3 means
     /// no master: stop and ask a human. On SIGHUP/SIGINT/SIGTERM, exec hands
     /// cleanup to a detached `mule rm`; the exit does not prove removal.
@@ -1207,6 +1215,15 @@ pub fn wait(
     crate::tail::wait_only(t, host, id, timeout)
 }
 
+/// `eprintln!` for what `run` says beside its answer. It must not panic, as
+/// `eprintln!` does on a closed pipe or a dead tty: the job has started by
+/// then, and a panic turns its exit code into 101.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 /// `--strict-codes` for a code a job produced (never mule's own handback, which
 /// is an `Err` on these paths): remap 3 and say so on stderr.
 fn strict_remap(code: i32, strict: bool) -> i32 {
@@ -1214,7 +1231,7 @@ fn strict_remap(code: i32, strict: bool) -> i32 {
         return code;
     }
     if let Some(note) = crate::errors::strict_note(code) {
-        eprintln!("{note}");
+        note!("{note}");
     }
     crate::errors::strict_code(code)
 }
@@ -1259,7 +1276,9 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
         } => {
             let host = cfg.host(host.host.as_deref())?;
             // Clap strips the explicit separator, so check the raw arguments.
-            if !std::env::args().any(|a| a == "--") {
+            // As OS strings: a path flag may be any bytes, and `args` panics
+            // on the ones that are not UTF-8.
+            if !std::env::args_os().any(|a| a == "--") {
                 warn_about_swallowed_flags(&cmd);
             }
             let command = command_from_args(&cmd);
@@ -1302,13 +1321,11 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             } else {
                 crate::wrapper::JobMode::Pipe
             };
-            let dispatched = crate::run::dispatch(
+            let dispatched = crate::run::dispatch_new(
                 &Ssh,
                 host,
                 crate::wrapper::Job {
-                    id: crate::wrapper::new_id()
-                        .parse()
-                        .expect("generated ids are valid"),
+                    id: crate::run::draw_id(),
                     cmd: command.clone(),
                     cwd,
                     max_secs: max_secs.unwrap_or(host.max_job_secs),
@@ -1329,7 +1346,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                     // got an old job, which is a fact about the answer, not a
                     // hint.
                     if existing && let Some(key) = &key {
-                        eprintln!("mule: key {key} already names job {id}; nothing was dispatched");
+                        note!("mule: key {key} already names job {id}; nothing was dispatched");
                     }
                     // Warn AFTER dispatch, so the advice can name the job it
                     // is about. Warning first meant printing a literal
@@ -1347,10 +1364,13 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                     if !wait {
                         if !quiet {
                             if tui {
-                                eprint!("{}", tui_hints(&id, &host.target, workstream.as_deref()));
+                                note!(
+                                    "{}",
+                                    tui_hints(&id, &host.target, workstream.as_deref()).trim_end()
+                                );
                             } else {
-                                eprintln!("next: mule wait {id} for the exit code");
-                                eprintln!("      mule tail {id} for output");
+                                note!("next: mule wait {id} for the exit code");
+                                note!("      mule tail {id} for output");
                             }
                         }
                         return Ok(0);
@@ -1370,7 +1390,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                             missing_tool_hint(&output.tail());
                         }
                         if !quiet {
-                            eprintln!("next: mule rm {id} to drop its state");
+                            note!("next: mule rm {id} to drop its state");
                         }
                     }
                     result
@@ -1381,7 +1401,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                         Some(MuleError::NoMaster { .. })
                     ) =>
                 {
-                    eprintln!("mule: {error}");
+                    note!("mule: {error}");
                     Ok(EXIT_NO_MASTER)
                 }
                 Err(error) => Err(error),
@@ -1655,6 +1675,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             done,
             retry_for,
             fence_gen,
+            owner,
             failed_file,
             host,
         } => {
@@ -1665,9 +1686,10 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 let policy = crate::jobs::RetryPolicy {
                     retry_for: std::time::Duration::from_secs(secs),
                     fence_gen,
+                    owner,
                     failed_file,
                 };
-                let fence = crate::stopfence::StopFence::for_job(&id);
+                let fence = crate::stopfence::StopFence::for_job(host, &id);
                 let outcome = crate::jobs::remove_with_retry(
                     &Ssh,
                     host,
@@ -1681,6 +1703,9 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                         Some(id) => println!("{id}"),
                         None => eprintln!("mule: nothing to remove"),
                     },
+                    crate::jobs::StopOutcome::OtherOwner => {
+                        eprintln!("mule: nothing to remove; job {id} is another job now");
+                    }
                     crate::jobs::StopOutcome::Fenced => {
                         eprintln!("mule: job {id} was reattached; this stop stands down");
                     }
@@ -1700,7 +1725,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 crate::jobs::Target::AllDone
             } else {
                 match <[_; 1]>::try_from(ids) {
-                    Ok([id]) => crate::jobs::Target::One(id),
+                    Ok([id]) => crate::jobs::Target::of(&id, owner.as_ref()),
                     Err(ids) if ids.is_empty() => anyhow::bail!(
                         "name a job, or pass --all to remove every finished one\n  \
                          mule rm <id>\n  mule rm --all"
@@ -1800,7 +1825,7 @@ fn looks_like_missing_tool(log_tail: &[u8]) -> bool {
 
 fn missing_tool_hint(log_tail: &[u8]) {
     if looks_like_missing_tool(log_tail) {
-        eprintln!(
+        note!(
             "mule: the job's shell is non-login, so ~/.bash_profile did not run. If this is a missing tool, put its shims dir on PATH: mule run 'export PATH=$HOME/.elan/bin:$PATH; <cmd>'"
         );
     }
@@ -2025,7 +2050,7 @@ fn warn_about_swallowed_flags(cmd: &[String]) {
     if found.is_empty() {
         return;
     }
-    eprintln!(
+    note!(
         "mule: warning: {} went to the command, not to mule",
         found.join(", ")
     );
@@ -2036,15 +2061,15 @@ fn warn_about_swallowed_flags(cmd: &[String]) {
         .chain(found.iter().copied())
         .chain([cmd[0].as_str()]);
     if cli.try_get_matches_from(corrected).is_ok() {
-        eprintln!(
+        note!(
             "  mule flags go before the command: mule run {} {}",
             found.join(" "),
             cmd[0]
         );
     } else {
-        eprintln!("  put mule flags and their values before the command");
+        note!("  put mule flags and their values before the command");
     }
-    eprintln!(
+    note!(
         "  to silence this, separate them explicitly: mule run -- {}",
         command_from_args(cmd)
     );
@@ -2062,14 +2087,14 @@ fn warn_about_swallowed_flags(cmd: &[String]) {
 fn warn_about_dispatch_patterns(command: &str, has_max_secs: bool, id: &crate::wrapper::JobId) {
     for warning in dispatch_warnings(command, has_max_secs) {
         match warning {
-            DispatchWarning::PipelineStatus => eprintln!(
+            DispatchWarning::PipelineStatus => note!(
                 "mule: warning: a final head/tail pipeline may hide the job's failure\n  \
                  rc will be the pipe's, so a failed command can report success\n  \
                  let mule shape the output instead: mule tail {id} -n 3\n  \
                  if intentional, set -o pipefail before the pipeline\n  \
                  to start over:  mule kill --rm {id}"
             ),
-            DispatchWarning::UnboundedLoop => eprintln!(
+            DispatchWarning::UnboundedLoop => note!(
                 "mule: warning: this looks like an unbounded loop, and nothing will stop it\n  \
                  it holds a tmux session and a growing log until the host reboots\n  \
                  stop it now:   mule kill --rm {id}\n  \

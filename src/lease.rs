@@ -4,9 +4,9 @@
 //! A held `ssh -t host pi` is that pane today, and on a `MaxSessions 1` host it
 //! is the long session hold mule exists to remove. The lease replaces it:
 //!
-//! 1. it **names the job first**: the id is written to `--job-file` before the
-//!    dispatch, so there is no window in which a job exists that nobody can
-//!    name (`mule rm` of a never-dispatched id is a no-op);
+//! 1. it **names the job first**: it claims an id on the host, then writes it
+//!    to `--job-file`, then dispatches, so there is no window in which a job
+//!    exists that nobody can name, nor one in which the file names another's;
 //! 2. it dispatches a detached TUI job, exactly as `run --tui` does;
 //! 3. it forwards mu's unix control socket over mule's master and keeps the
 //!    forward verified for the job's life;
@@ -42,7 +42,7 @@ use crate::probe::{Fetch, State, probe};
 use crate::run::Dispatched;
 use crate::stopfence::StopFence;
 use crate::transport::{InFlight, Ssh, Stopper, Transport};
-use crate::wrapper::{Job, JobId, JobMetadata, JobMode, new_id};
+use crate::wrapper::{Job, JobId, JobMetadata, JobMode, StateDir, Token};
 
 /// How long the remote screen is mirrored into the pane after the first
 /// successful forward. Long enough for mu's startup health scan and `mu agent
@@ -88,6 +88,10 @@ pub struct Request<'a> {
 pub struct Owned {
     pub id: JobId,
     pub fence_gen: u64,
+    /// The token this carrier claimed `id` under, before it knew whether the
+    /// id was free: its stop is a no-op on another job's. `None` for a job it
+    /// found (an attach, a held key), which its id or its key named.
+    pub token: Option<Token>,
 }
 
 /// The retrying stop a signalled carrier hands its detached `rm`: always
@@ -105,17 +109,18 @@ pub fn stop_retry<'a>(
     }
 }
 
-/// Name the job, own its fence generation, then dispatch it as `run --tui`
-/// does.
+/// Own a fence generation, claim an id, name it, then dispatch the job as
+/// `run --tui` does.
 ///
 /// The generation is read from `fences` (normally [`StopFence::dir`]) before
 /// anything is written or dispatched; an unreadable or invalid fence is an
 /// error with nothing launched, because the stop would have no generation to
-/// be fenced with. The id is in `job_file` before the dispatch ssh starts; if
-/// that write fails nothing is dispatched. `on_dispatch` brackets the ssh call
-/// (the owned job before, `None` after) so a signal path can wait for an
-/// in-flight dispatch rather than overtake it with an `rm` that would be a
-/// no-op.
+/// be fenced with. The id goes into `job_file` once the host has it as this
+/// lease's ([`crate::run::claim`]) and before the dispatch ssh starts; if
+/// that write fails nothing is dispatched and the claim is taken back.
+/// `on_dispatch` is given the owned job before the claim and again before the
+/// dispatch, and `None` after, so a signal path can wait for the call in
+/// flight rather than overtake it with an `rm` that would be a no-op.
 pub fn start(
     t: &dyn Transport,
     host: &Host,
@@ -142,12 +147,11 @@ pub fn start(
 /// holds `key` is held instead of a new one started.
 ///
 /// The job file must only ever name a job that holds the key, so the key is
-/// claimed first ([`crate::run::claim`]), in one locked round trip, before
-/// the job file is written:
+/// claimed with the id, in the same round trip:
 ///
 /// - **held by another job:** that job is owned as [`attach`] owns one --
-///   the fence lock, a probe, the job file published without replacing
-///   anything, the fence bumped -- except that any state is accepted,
+///   the fence lock, a probe, the fence bumped, the job file published
+///   without replacing anything -- except that any state is accepted,
 ///   `unknown` included (a claim whose dispatch is still to come). A finished
 ///   job is the answer to "start the effect with key K": the hold reports how
 ///   it ended. This is also the loser of a race between two keyed leases:
@@ -165,6 +169,11 @@ pub fn start(
 /// id exists, and a later failure must not spawn an `rm` for it (every injected
 /// failure past such a claim spawned a detached `mule rm` of an id that never
 /// existed).
+///
+/// An id that turns out to be another job's is taken back the same way before
+/// the next one is drawn. It was never in `job_file`, whose reader would `rm`
+/// that job; only a claim that someone removed and another job then drew again
+/// is found out as late as the dispatch, and is taken out of the file too.
 #[allow(clippy::too_many_arguments)] // `start`'s seam, plus the key.
 pub fn start_keyed(
     t: &dyn Transport,
@@ -177,93 +186,133 @@ pub fn start_keyed(
     on_unnamed: &dyn Fn(),
     warnings: &mut dyn Write,
 ) -> Result<Owned> {
-    let id: JobId = new_id().parse().expect("generated ids are valid");
+    let token = Token::new();
+    let mut draws = 1;
+    loop {
+        let started = start_as(
+            crate::run::draw_id(),
+            &token,
+            t,
+            host,
+            job_file,
+            fences,
+            request,
+            key,
+            on_dispatch,
+            on_unnamed,
+            warnings,
+        );
+        match started {
+            Err(error) if crate::run::id_in_use(&error) && draws < crate::run::ID_DRAWS => {
+                draws += 1;
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// [`start_keyed`] under one drawn `id`, claimed as `token`'s.
+#[allow(clippy::too_many_arguments)] // `start_keyed`'s, plus the claim's two.
+fn start_as(
+    id: JobId,
+    token: &Token,
+    t: &dyn Transport,
+    host: &Host,
+    job_file: &Path,
+    fences: &Path,
+    request: &Request,
+    key: Option<&JobKey>,
+    on_dispatch: &dyn Fn(Option<&Owned>),
+    on_unnamed: &dyn Fn(),
+    warnings: &mut dyn Write,
+) -> Result<Owned> {
     // Almost always missing (0) for a fresh id; read anyway, since a reused
     // id's leftover fence is exactly what the number must match. Read before
     // the claim, so a failure here leaves nothing on the host.
-    let fence_gen = StopFence::in_dir(fences, &id)
+    let fence_gen = StopFence::in_dir(fences, host, &id)
         .generation_unlocked()
         .context("cannot own the job's stop fence; nothing was dispatched")?;
-    if let Some(key) = key {
-        // Three claims at most: another after rolling back a claim proven
-        // abandoned, or after the holder vanished in between; past that the
-        // holder is owned as it is, never rolled back in a loop.
-        let mut rounds = 0;
-        loop {
-            rounds += 1;
-            // Named for the signal path before the claim can land: a signal
-            // from here on removes the claim (`rm` of this id), rather than
-            // leave the key held by a job that will never start.
-            on_dispatch(Some(&Owned {
-                id: id.clone(),
-                fence_gen,
-            }));
-            let existing = match crate::run::claim(t, host, &id, key) {
-                Ok(crate::run::Claim::Claimed) => break,
-                Ok(crate::run::Claim::Held(existing)) => {
+    let owned = Owned {
+        id,
+        fence_gen,
+        token: Some(token.clone()),
+    };
+    // Three claims at most: another after rolling back a claim proven
+    // abandoned, or after the holder vanished in between; past that the
+    // holder is owned as it is, never rolled back in a loop.
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        // Named for the signal path before the claim can land: a signal from
+        // here on removes the claim (`rm` of this id, if it is ours), rather
+        // than leave it, and the key, held by a job that will never start.
+        on_dispatch(Some(&owned));
+        let existing = match crate::run::claim(t, host, &owned.id, token, key) {
+            Ok(crate::run::Claim::Claimed) => break,
+            Ok(crate::run::Claim::Held(existing)) => {
+                on_unnamed();
+                existing
+            }
+            Err(error) => {
+                if crate::run::claimed_nothing(&error) {
                     on_unnamed();
-                    existing
                 }
-                Err(error) => {
-                    if crate::run::claimed_nothing(&error) {
-                        on_unnamed();
-                    }
-                    return Err(error);
-                }
-            };
-            match crate::run::claim_state(t, host, &existing)? {
-                crate::run::ClaimState::Gone if rounds < 3 => continue,
-                crate::run::ClaimState::Unstarted(Some(claimer))
-                    if rounds < 3 && crate::claimer::proven_gone(&claimer) =>
-                {
+                return Err(error);
+            }
+        };
+        let key = key.expect("only a key is ever held");
+        match crate::run::claim_state(t, host, &existing)? {
+            crate::run::ClaimState::Gone if rounds < 3 => continue,
+            crate::run::ClaimState::Unstarted(Some(claimer))
+                if rounds < 3 && crate::claimer::proven_gone(&claimer) =>
+            {
+                let _ = writeln!(
+                    warnings,
+                    "mule: job {existing} held key {key} but never started, and its \
+                     claimer ({}) is gone; rolling the claim back",
+                    claimer.line()
+                );
+                crate::run::rollback_claim(t, host, &existing, &claimer)?;
+                continue;
+            }
+            state => {
+                if let crate::run::ClaimState::Unstarted(claimer) = &state {
+                    let by = claimer
+                        .as_ref()
+                        .map_or("an unrecorded claimer".to_string(), |c| c.line());
                     let _ = writeln!(
                         warnings,
-                        "mule: job {existing} held key {key} but never started, and its \
-                         claimer ({}) is gone; rolling the claim back",
-                        claimer.line()
-                    );
-                    crate::run::rollback_claim(t, host, &existing, &claimer)?;
-                    continue;
-                }
-                state => {
-                    if let crate::run::ClaimState::Unstarted(claimer) = &state {
-                        let by = claimer
-                            .as_ref()
-                            .map_or("an unrecorded claimer".to_string(), |c| c.line());
-                        let _ = writeln!(
-                            warnings,
-                            "mule: job {existing} holds key {key} but has not started; its \
-                             claimer ({by}) is not proven gone, so this lease holds it as \
-                             unknown. If that claimer is gone: mule rm --host {} {existing}",
-                            host.name
-                        );
-                    }
-                    return own_existing(
-                        t,
-                        host,
-                        &existing,
-                        job_file,
-                        &StopFence::in_dir(fences, &existing),
-                        &|owned| {
-                            on_dispatch(Some(owned));
-                            on_dispatch(None);
-                        },
-                        Require::AnyState,
+                        "mule: job {existing} holds key {key} but has not started; its \
+                         claimer ({by}) is not proven gone, so this lease holds it as \
+                         unknown. If that claimer is gone: mule rm --host {} {existing}",
+                        host.name
                     );
                 }
+                return own_existing(
+                    t,
+                    host,
+                    &existing,
+                    job_file,
+                    &StopFence::in_dir(fences, host, &existing),
+                    &|owned| {
+                        on_dispatch(Some(owned));
+                        on_dispatch(None);
+                    },
+                    Require::AnyState,
+                );
             }
         }
     }
-    if let Err(error) = write_job_file(job_file, &id) {
-        // Nothing names the claim, so take it back rather than leave the key
-        // held by a job that will never start. Best effort: a claim left
-        // behind is still found by its key, and polls `unknown`.
-        if key.is_some() {
-            let _ = crate::jobs::remove(t, host, &crate::jobs::Target::One(id.clone()));
+    if let Err(error) = write_job_file(job_file, &owned.id) {
+        // Nothing names the claim, so take it back rather than leave it, and
+        // the key, held by a job that will never start. Best effort: a claim
+        // left behind polls `unknown`, and a key still finds it.
+        let claim = crate::jobs::Target::of(&owned.id, Some(token));
+        if crate::jobs::remove(t, host, &claim).is_ok() {
+            on_unnamed();
         }
         return Err(error);
     }
-    let owned = Owned { id, fence_gen };
     on_dispatch(Some(&owned));
     let job = Job {
         id: owned.id.clone(),
@@ -273,8 +322,13 @@ pub fn start_keyed(
         metadata: request.metadata.clone(),
         mode: JobMode::Tui,
     };
-    let dispatched = crate::run::dispatch(t, host, job, key, false, warnings);
+    let state = StateDir::Claimed(token);
+    let dispatched = crate::run::dispatch_in(t, host, job, key, false, state, warnings);
     on_dispatch(None);
+    if dispatched.as_ref().is_err_and(crate::run::id_in_use) {
+        on_unnamed();
+        let _ = std::fs::remove_file(job_file);
+    }
     match dispatched? {
         Dispatched::New(_) => Ok(owned),
         // The claim made the key this job's, so only a second client
@@ -304,14 +358,19 @@ enum Require {
 /// 1. No master: [`MuleError::NoMaster`] (exit 3), with nothing written.
 /// 2. Take `fence`'s lock, waiting out a stop attempt in flight: an old
 ///    carrier's detached `rm` holds it for each whole attempt, so after the
-///    wait the probe sees what that attempt left.
+///    wait the probe sees what that attempt left. An older mule's fence is
+///    held with it, made if need be, so none of its stops can start an attempt
+///    before step 5 either.
 /// 3. Probe once, state only. Anything but `Running`, or a probe error, is an
 ///    error (exit 1) with the job file untouched and the generation unchanged
 ///    (taking the lock may create the fence file, empty: generation 0, which
 ///    is what a missing one means).
-/// 4. Publish the job file without replacing anything ([`publish_job_file`]).
-/// 5. Bump the fence, hand the new generation to `on_owned` (the CLI stores
-///    it where its signal path reads it), and only then release the lock.
+/// 4. Bump the fence, then publish the job file without replacing anything
+///    ([`publish_job_file`]): once the file names the job, no older stop can
+///    end it. A publish that is refused takes the bump back, since the stops it
+///    retired are then still wanted.
+/// 5. Hand the new generation to `on_owned` (the CLI stores it where its
+///    signal path reads it), and only then release the lock.
 ///
 /// The bump is what retires an old carrier's stop: its child wakes, locks,
 /// sees a generation that is not its own and exits with no `rm`. The bumped
@@ -339,7 +398,7 @@ fn own_existing(
     require: Require,
 ) -> Result<Owned> {
     crate::errors::require_master(t, host)?;
-    let mut lock = fence.lock()?;
+    let mut lock = fence.lock_for_attach()?;
     // Flattened to text: a probe that fails is exit 1 for an attach whatever
     // the cause (spec step 3), not the code its error would map to elsewhere.
     let state = match probe(t, host, id, Fetch::StateOnly) {
@@ -368,10 +427,12 @@ fn own_existing(
     if let Some(state) = state {
         anyhow::bail!("job {id} is not running ({state})");
     }
-    publish_job_file(job_file, id)?;
+    let fence_gen = lock.bump()?;
+    publish_job_file(job_file, id).inspect_err(|_| lock.take_back())?;
     let owned = Owned {
         id: id.clone(),
-        fence_gen: lock.bump()?,
+        fence_gen,
+        token: None,
     };
     // Before the lock goes: once it is released an old stop child may run its
     // next attempt, and it must already find the new generation.
@@ -783,7 +844,7 @@ impl SignalSteps for RealSignalSteps {
         let retry = stop_retry(&self.owned, &failed_file, cleanup::stop_retry_for());
         let _ = self
             .config
-            .spawn_rm(&self.host.name, &self.owned.id, Some(&retry));
+            .spawn_rm(&self.host.name, &self.owned, Some(&retry));
     }
 
     fn unforward(&mut self) {
@@ -811,13 +872,15 @@ impl StopConfig {
     fn spawn_rm(
         &self,
         host: &str,
-        id: &JobId,
+        owned: &Owned,
         retry: Option<&cleanup::StopRetry<'_>>,
     ) -> std::io::Result<()> {
+        let (id, token) = (&owned.id, owned.token.as_ref());
         match self {
-            Self::Path(path) => cleanup::spawn_rm(path.as_deref(), host, id, retry),
+            Self::Path(path) => cleanup::spawn_rm(path.as_deref(), host, id, token, retry),
             Self::Snapshot(snapshot) => {
-                let mut cmd = cleanup::rm_command(&std::env::current_exe()?, None, host, id, retry);
+                let exe = std::env::current_exe()?;
+                let mut cmd = cleanup::rm_command(&exe, None, host, id, token, retry);
                 cmd.arg("--lease-config-env")
                     .env(crate::config::LEASE_CONFIG_ENV, snapshot);
                 cleanup::spawn_detached(cmd)
@@ -946,7 +1009,7 @@ fn carrier_cli(
             host,
             id,
             job_file,
-            &StopFence::for_job(id),
+            &StopFence::for_job(host, id),
             // Under the mutex the signal thread reads. A signal that took it
             // first holds it to the exit and stops nothing: if that lands
             // after the bump, the job runs on and mu keeps its reservation
@@ -968,17 +1031,17 @@ fn carrier_cli(
                 error.downcast_ref::<MuleError>(),
                 Some(MuleError::NoMaster { .. })
             ) {
-                // The lease's only exit 3. The id in the job file was never
-                // dispatched, so the stop template is a no-op on it. (An
+                // The lease's only exit 3: nothing was dispatched. With no
+                // master for the claim either, there is no job file; one lost
+                // since leaves a claim, which the stop template removes. (An
                 // attach checks the master before touching anything.)
                 let _ = writeln!(stderr, "mule: {error}");
                 return Ok(EXIT_NO_MASTER);
             }
-            // The dispatch may have landed before its reply was lost; the id is
-            // in the job file either way, and `rm` of a never-made job is a
-            // no-op. (A job-file write failure never gets here with an id.)
+            // The claim or the dispatch may have landed before its reply was
+            // lost, and `rm` of a never-made job is a no-op.
             if let Ok(Some(owned)) = named.lock().map(|owned| owned.clone()) {
-                let _ = config.spawn_rm(&host.name, &owned.id, None);
+                let _ = config.spawn_rm(&host.name, &owned, None);
             }
             return Err(error);
         }

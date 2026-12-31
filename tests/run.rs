@@ -113,3 +113,21 @@ fn warns_only_when_the_retrospective_count_exceeds_the_cap() {
     dispatch(&at_cap, "true", &mut warning).unwrap();
     assert!(warning.into_inner().is_empty());
 }
+
+#[test]
+fn a_warning_that_cannot_be_written_does_not_hide_the_job() {
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    isolate_state();
+    let fake = Fake::new();
+    fake.push(Output::ok("5\n"));
+
+    assert!(dispatch(&fake, "true", &mut Closed).is_ok());
+}

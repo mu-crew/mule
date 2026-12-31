@@ -1074,3 +1074,60 @@ fn a_run_of_abandoned_tickets_is_stepped_over_in_one_pass() {
     fs::remove_dir_all(&dir).ok();
     assert!(took < Duration::from_millis(1500), "{took:?}");
 }
+
+#[test]
+fn hosts_that_share_a_control_socket_never_run_at_once() {
+    isolate_state();
+    let _lane = timing_lane();
+    use mule::transport::{MuxOp, Output, Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Overlap {
+        inside: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl Transport for Overlap {
+        fn run_unlocked(&self, _: &mule::config::Host, _: &str) -> anyhow::Result<Output> {
+            let n = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            self.inside.fetch_sub(1, Ordering::SeqCst);
+            Ok(Output::ok(""))
+        }
+        fn mux_op(&self, _: &mule::config::Host, _: MuxOp) -> anyhow::Result<Output> {
+            Ok(Output::ok(""))
+        }
+    }
+
+    // One socket, spelled two ways; it need not exist.
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("mule-shared-sock-{pid}"));
+    std::fs::create_dir_all(dir.join("x")).unwrap();
+    let cfg = mule::config::Config::parse(&format!(
+        "[hosts.shared-a-{pid}]\nsocket = \"{dir}/s\"\n\
+         [hosts.shared-b-{pid}]\nsocket = \"{dir}/x/../s\"\n",
+        dir = dir.display()
+    ))
+    .unwrap();
+    let transport = Overlap::default();
+
+    std::thread::scope(|scope| {
+        for host in cfg.hosts() {
+            for _ in 0..3 {
+                scope.spawn(|| transport.run(host, "true").unwrap());
+            }
+        }
+    });
+
+    assert_eq!(
+        transport.peak.load(Ordering::SeqCst),
+        1,
+        "they share a master, whose one session both would open"
+    );
+    // An older mule takes the host's own lock and nothing else.
+    for host in cfg.hosts() {
+        assert!(mule::lock::lock_path(&host.name).is_dir());
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

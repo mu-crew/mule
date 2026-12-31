@@ -12,9 +12,14 @@ pub const EXIT_DROPPED: i32 = 6;
 /// parses stdout can never mistake a prefix for the whole answer.
 pub const EXIT_TRUNCATED: i32 = 7;
 
+/// The rc of a job its `--max-secs` watchdog stopped.
+pub const EXIT_CAPPED: i32 = 124;
+/// The rc of a job `mule kill` stopped.
+pub const EXIT_KILLED: i32 = 137;
+
 /// Under `--strict-codes` only: a command's own exit 3 comes out as this, so 3
 /// then always means mule's handback (no master: stop and ask a human). 8 is
-/// the lowest code mule produces nowhere else (0-7, 124, 129, 130, 137, 143 are
+/// the lowest code mule produces nowhere else (0-7, 124, 125, 129, 130, 137, 143 are
 /// taken). A command can still exit 8 itself and mule does not touch it, so the
 /// code alone proves little; the first stderr line `mule: command exited 3
 /// (remapped to 8)` is what tells the two apart.
@@ -96,6 +101,11 @@ pub enum MuleError {
     Orphan { id: String },
     #[error("job {id} not found")]
     MissingJob { id: String },
+    /// A dispatch or a claim drew an id that another job has. It started
+    /// nothing and touched nothing of that job's, so its caller draws another
+    /// id, and must never `rm` this one.
+    #[error("job id {id} is already in use")]
+    IdInUse { id: String },
     /// The probe could not prove the job's state: a check that would make it
     /// `missing` or `orphan` failed for a reason other than absence (an
     /// unsearchable parent, a tmux protocol mismatch). `poll --json` reports
@@ -195,6 +205,7 @@ pub fn exit_code(error: &AnyhowError) -> i32 {
         Some(MuleError::Dropped { .. }) => EXIT_DROPPED,
         Some(
             MuleError::MissingJob { .. }
+            | MuleError::IdInUse { .. }
             | MuleError::Unverifiable { .. }
             | MuleError::SessionChannelBusy
             | MuleError::MuxRefusedPreExec
@@ -278,15 +289,37 @@ pub fn master_command(host: &crate::config::Host) -> String {
 
 fn master_command_line(socket: impl std::fmt::Display, target: &str) -> String {
     format!(
-        "run: ssh -MNf -S {socket} -o ControlPersist=8h -o StreamLocalBindUnlink=yes \
-         -o ServerAliveInterval=5 -o ServerAliveCountMax=3 {target}"
+        "run: ssh -MNf -S {} -o ControlPersist=8h -o StreamLocalBindUnlink=yes \
+         -o ServerAliveInterval=5 -o ServerAliveCountMax=3 {}",
+        shell_word(&socket.to_string()),
+        shell_word(target)
     )
+}
+
+/// `value` as one word of a command a human pastes into a shell: unchanged
+/// when it is plainly one already, else quoted. A ControlPath with a space
+/// works for mule, which passes it as one argument, and the printed fix split
+/// it in two.
+fn shell_word(value: &str) -> std::borrow::Cow<'_, str> {
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@%,".contains(&b));
+    if plain {
+        value.into()
+    } else {
+        crate::cli::shell_quote(value).into()
+    }
 }
 
 /// The `ssh -O exit` line that stops this host's master, for the wedge
 /// hand-back: a wedged forward table survives everything but a restart.
 pub fn master_exit_command(host: &crate::config::Host) -> String {
-    format!("ssh -S {} -O exit {}", host.socket.display(), host.target)
+    format!(
+        "ssh -S {} -O exit {}",
+        shell_word(&host.socket.to_string_lossy()),
+        shell_word(&host.target)
+    )
 }
 
 /// Split a formatted error (`{err:#}`, preserving inner causes) into a

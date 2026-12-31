@@ -590,14 +590,26 @@ fn kill_records_rc_before_destroying_the_session() {
     );
 
     let script = &fake.scripts()[0];
-    let rc = script.find("[ -f $d/rc ] || echo 137 > $d/rc").unwrap();
-    let kill = script.find("kill-session").unwrap();
-    assert!(rc < kill);
+    let at = |text: &str| {
+        script
+            .find(text)
+            .unwrap_or_else(|| panic!("no {text}: {script}"))
+    };
+    let order = [
+        at("[ ! -f \"$d\"/rc ]"),
+        at("echo killed >"),
+        at("> \"$d\"/rc.killed"),
+        at("kill-session"),
+    ];
+    assert!(
+        order.is_sorted(),
+        "only if absent, and with its cause first: {script}"
+    );
     // A finished job, a second kill, or a watchdog that already destroyed the
     // session must still return rc. `&& cat` made kill-session's failure hide
     // a successful no-op.
     assert!(
-        !script.contains("&& cat $d/rc"),
+        !script.contains("&& cat \"$d\"/rc"),
         "destroy must not gate reading rc: {script}"
     );
     assert!(

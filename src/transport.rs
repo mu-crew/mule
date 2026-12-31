@@ -157,6 +157,29 @@ pub trait Transport {
         run_within(self, host, script, REFUSAL_RECOVERY)
     }
 
+    /// [`Transport::run`], given up at `deadline`: `None` if the ticket, a
+    /// session or the answer had not come by then.
+    ///
+    /// For a call whose answer is only worth so much waiting. The host may
+    /// still run the script, so it must be one that only reads.
+    fn run_by(&self, host: &Host, script: &str, deadline: Instant) -> Result<Option<Output>> {
+        locked_with_recovery(self, host, REFUSAL_RECOVERY, Some(deadline), || {
+            self.run_unlocked_by(host, script, deadline)
+        })
+    }
+
+    /// The unlocked primitive behind [`Transport::run_by`], under
+    /// [`Transport::run_unlocked`]'s rule. Provided without a bound of its own,
+    /// for the transports that answer at once; [`Ssh`] has one.
+    fn run_unlocked_by(
+        &self,
+        host: &Host,
+        script: &str,
+        _deadline: Instant,
+    ) -> Result<Option<Output>> {
+        self.run_unlocked(host, script).map(Some)
+    }
+
     /// Run a script with a session stdin, WITHOUT the ticket lock: the
     /// unlocked primitive behind [`Transport::run_with_stdin`].
     ///
@@ -179,9 +202,10 @@ pub trait Transport {
     /// written into the refused attempt's stdin would otherwise be lost and
     /// the op run anyway.
     fn run_with_stdin(&self, host: &Host, script: &str, feed: &Feed) -> Result<Output> {
-        locked_with_recovery(self, host, REFUSAL_RECOVERY, || {
-            self.run_with_stdin_unlocked(host, script, feed)
+        locked_with_recovery(self, host, REFUSAL_RECOVERY, None, || {
+            self.run_with_stdin_unlocked(host, script, feed).map(Some)
         })
+        .map(unbounded)
     }
 }
 
@@ -207,21 +231,31 @@ pub fn run_within<T: Transport + ?Sized>(
     script: &str,
     budget: Duration,
 ) -> Result<Output> {
-    locked_with_recovery(t, host, budget, || t.run_unlocked(host, script))
+    locked_with_recovery(t, host, budget, None, || {
+        t.run_unlocked(host, script).map(Some)
+    })
+    .map(unbounded)
+}
+
+fn unbounded(output: Option<Output>) -> Output {
+    output.expect("only a deadline leaves a call without an answer")
 }
 
 /// The lock and the refusal-recovery loop, shared by every locked method so
-/// the stdin path cannot drift from `run`'s.
+/// the stdin path cannot drift from `run`'s. `None` only past `by`.
 fn locked_with_recovery<T: Transport + ?Sized>(
     t: &T,
     host: &Host,
     budget: Duration,
-    mut attempt: impl FnMut() -> Result<Output>,
-) -> Result<Output> {
+    by: Option<Instant>,
+    mut attempt: impl FnMut() -> Result<Option<Output>>,
+) -> Result<Option<Output>> {
     let deadline = Instant::now() + budget;
     let mut backoff = FIRST_BACKOFF;
     loop {
-        let result = crate::lock::with_lock(&host.name, &mut attempt)?;
+        let Some(result) = crate::lock::with_host_lock_by(host, by, &mut attempt)? else {
+            return Ok(None);
+        };
         let refused = matches!(
             result
                 .as_ref()
@@ -232,10 +266,17 @@ fn locked_with_recovery<T: Transport + ?Sized>(
         if !refused {
             return result;
         }
+        let left = |until: Instant| until.saturating_duration_since(Instant::now());
+        // Not even the check fits in a deadline; a master that is gone fails
+        // the next attempt.
+        if let Some(by) = by {
+            if left(by) < backoff {
+                return Ok(None);
+            }
         // Lock-free: `-O check` opens no session. A master that is gone, or
         // too wedged to answer within CHECK_TIMEOUT, will not hand out a
         // session however long we wait.
-        if !t.master_alive(host) || deadline.saturating_duration_since(Instant::now()) < backoff {
+        } else if !t.master_alive(host) || left(deadline) < backoff {
             return Err(MuleError::SessionChannelBusy.into());
         }
         std::thread::sleep(backoff);
@@ -337,54 +378,82 @@ fn ssh_agent_state() -> crate::errors::AgentState {
     }
 }
 
+/// `script` over the master, by an ssh that `run` starts and waits for (or
+/// gives up on, for `None`).
+fn ssh_script(
+    host: &Host,
+    script: &str,
+    run: impl FnOnce(&mut Command) -> std::io::Result<Option<std::process::Output>>,
+) -> Result<Option<Output>> {
+    // ssh's own diagnostics go to a private file (`-E`), apart from the
+    // remote script's stderr: only they may drive a retry. See
+    // `errors::classify_attempt` for the spoof that made this necessary.
+    let log = SshLog::create()?;
+    let mut cmd = crate::helper::SSH
+        .command()
+        .with_context(|| format!("spawning ssh for host {}", host.name))?;
+    // This handoff is local even if the operator has a broad SendEnv rule.
+    cmd.env_remove(crate::config::LEASE_CONFIG_ENV)
+        .arg("-E")
+        .arg(&log.0)
+        .args(run_args(host, script));
+    let Some(out) =
+        run(&mut cmd).with_context(|| format!("spawning ssh for host {}", host.name))?
+    else {
+        return Ok(None);
+    };
+    let ssh_log = std::fs::read_to_string(&log.0).unwrap_or_default();
+    if let Some(error) = crate::errors::classify_attempt(&ssh_log, &out.stdout, ssh_agent_state) {
+        return Err(error.into());
+    }
+    // Callers quote stderr in their failures, and before `-E` it carried
+    // ssh's diagnostics too (a lost master, a dropped connection): keep
+    // them, after the remote's own text.
+    let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    stderr.push_str(&ssh_log);
+    Ok(Some(Output {
+        stdout: out.stdout,
+        stderr,
+        code: out.status.code().unwrap_or(-1),
+    }))
+}
+
 /// The real thing.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Ssh;
 
 impl Transport for Ssh {
     fn run_unlocked(&self, host: &Host, script: &str) -> Result<Output> {
-        // ssh's own diagnostics go to a private file (`-E`), apart from the
-        // remote script's stderr: only they may drive a retry. See
-        // `errors::classify_attempt` for the spoof that made this necessary.
-        let log = SshLog::create()?;
-        let mut cmd = crate::helper::SSH
-            .command()
-            .with_context(|| format!("spawning ssh for host {}", host.name))?;
-        // This handoff is local even if the operator has a broad SendEnv rule.
-        cmd.env_remove(crate::config::LEASE_CONFIG_ENV)
-            .arg("-E")
-            .arg(&log.0)
-            .args(run_args(host, script));
-        let out = cmd
-            .output()
-            .with_context(|| format!("spawning ssh for host {}", host.name))?;
-        let ssh_log = std::fs::read_to_string(&log.0).unwrap_or_default();
-        if let Some(error) = crate::errors::classify_attempt(&ssh_log, &out.stdout, ssh_agent_state)
-        {
-            return Err(error.into());
-        }
-        // Callers quote stderr in their failures, and before `-E` it carried
-        // ssh's diagnostics too (a lost master, a dropped connection): keep
-        // them, after the remote's own text.
-        let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        stderr.push_str(&ssh_log);
-        Ok(Output {
-            stdout: out.stdout,
-            stderr,
-            code: out.status.code().unwrap_or(-1),
+        ssh_script(host, script, |cmd| cmd.output().map(Some)).map(unbounded)
+    }
+
+    fn run_unlocked_by(
+        &self,
+        host: &Host,
+        script: &str,
+        deadline: Instant,
+    ) -> Result<Option<Output>> {
+        ssh_script(host, script, |cmd| {
+            output_within(cmd, deadline.saturating_duration_since(Instant::now()))
         })
     }
 
     fn run_with_stdin_unlocked(&self, host: &Host, script: &str, feed: &Feed) -> Result<Output> {
         use std::os::unix::process::CommandExt;
         let log = SshLog::create()?;
+        // The same ssh as every other call, not whatever PATH names by now.
+        let ssh = crate::helper::SSH
+            .path()
+            .with_context(|| format!("spawning ssh for host {}", host.name))?;
         // Under a watchdog that outlives this process: see [`WATCHDOG`].
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::helper::SH
+            .command()
+            .with_context(|| format!("spawning ssh for host {}", host.name))?;
         cmd.arg("-c")
             .arg(WATCHDOG)
             .arg("mule-watchdog")
             .arg((feed.kill_after + WATCHDOG_SLACK).as_secs().to_string())
-            .arg("ssh")
+            .arg(ssh)
             .arg("-E")
             .arg(&log.0)
             .args(run_args(host, script))
@@ -461,21 +530,36 @@ const WATCHDOG_SLACK: Duration = Duration::from_secs(1);
 
 /// Run `cmd` to completion, or kill it at `limit` and return `None`.
 ///
-/// For replies of a few bytes only: the pipes are drained after exit, so an
-/// output larger than a pipe buffer would stall the child until the limit.
+/// The pipes are read as they fill, each on its own thread, so an output
+/// larger than a pipe buffer cannot stall the child until the limit. A thread
+/// is left behind with a pipe that outlives the child (a mux master holds a
+/// session's, see [`FED_DRAIN`]), so that wait is bounded too.
 fn output_within(
     cmd: &mut Command,
     limit: Duration,
 ) -> std::io::Result<Option<std::process::Output>> {
+    fn read_all(
+        mut pipe: impl std::io::Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(read);
+        });
+        rx
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + limit;
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output().map(Some);
+    let stdout = read_all(child.stdout.take().expect("piped"));
+    let stderr = read_all(child.stderr.take().expect("piped"));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -483,7 +567,17 @@ fn output_within(
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(5));
-    }
+    };
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(left()), stderr.recv_timeout(left()))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(std::process::Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    }))
 }
 
 /// What a session with stdin carries, and the local bounds on it.
@@ -881,8 +975,9 @@ impl<T: Transport> InFlight<T> {
     }
 }
 
-impl<T: Transport> Transport for InFlight<T> {
-    fn run_unlocked(&self, host: &Host, script: &str) -> Result<Output> {
+impl<T: Transport> InFlight<T> {
+    /// Run one locked call through the gate.
+    fn admit<R>(&self, call: impl FnOnce() -> Result<R>) -> Result<R> {
         use std::sync::atomic::Ordering;
         if self
             .state
@@ -891,7 +986,7 @@ impl<T: Transport> Transport for InFlight<T> {
         {
             anyhow::bail!("not started: mule is stopping");
         }
-        let out = self.inner.run_unlocked(host, script);
+        let out = call();
         // BUSY goes back to IDLE; a stop that began meanwhile left STOPPING,
         // which this call's end turns into STOPPED.
         let _ = self
@@ -906,6 +1001,22 @@ impl<T: Transport> Transport for InFlight<T> {
                 )
             });
         out
+    }
+}
+
+impl<T: Transport> Transport for InFlight<T> {
+    fn run_unlocked(&self, host: &Host, script: &str) -> Result<Output> {
+        self.admit(|| self.inner.run_unlocked(host, script))
+    }
+
+    // Not the provided one, which would drop the deadline.
+    fn run_unlocked_by(
+        &self,
+        host: &Host,
+        script: &str,
+        deadline: Instant,
+    ) -> Result<Option<Output>> {
+        self.admit(|| self.inner.run_unlocked_by(host, script, deadline))
     }
 
     fn mux_op(&self, host: &Host, op: MuxOp) -> Result<Output> {

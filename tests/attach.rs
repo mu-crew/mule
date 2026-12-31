@@ -110,7 +110,8 @@ fn a_running_job_is_held_its_job_file_written_and_its_fence_bumped() {
         owned,
         Owned {
             id: id(),
-            fence_gen: 3
+            fence_gen: 3,
+            token: None,
         }
     );
     assert_eq!(seen, vec![owned.clone()], "handed to the signal state once");
@@ -321,8 +322,14 @@ fn the_signal_state_gets_the_bumped_generation_while_the_fence_is_still_held() {
     assert_eq!(*held_while_named.lock().unwrap(), Some(true));
     let failed = stop_failed_path(&file, &owned.id);
     let retry = stop_retry(&owned, &failed, Duration::from_secs(600));
-    let command =
-        mule::cleanup::rm_command(Path::new("/m"), None, "attach", &owned.id, Some(&retry));
+    let command = mule::cleanup::rm_command(
+        Path::new("/m"),
+        None,
+        "attach",
+        &owned.id,
+        None,
+        Some(&retry),
+    );
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
     let at = args
         .iter()

@@ -57,8 +57,8 @@ fn signal_a_queued_dispatch(host: &ShimHost, args: &[&str], marker: &Path, ready
     held_rx.recv().unwrap();
 
     let child = host.command(args).spawn().expect("mule failed to spawn");
-    // Named and queued: `ready` (the lease's job file) is written before the
-    // dispatch takes its ticket.
+    // `ready` exists already, so only the waiter is waited for: a lease's
+    // first call is its claim, and an exec's the dispatch itself.
     wait_until("the dispatch to queue on the ticket", 20, || {
         ready.exists() && waiters(&lock) == 1
     });
@@ -97,6 +97,7 @@ fn a_lease_signalled_while_its_dispatch_queues_never_starts_the_job() {
     let host = ShimHost::new("queued-lease");
     let marker = host.dir.join("started");
     let job_file = host.dir.join("w.job");
+    let config = host.config.clone();
     let cmd = format!("touch '{}'; sleep 60", marker.display());
     signal_a_queued_dispatch(
         &host,
@@ -109,8 +110,9 @@ fn a_lease_signalled_while_its_dispatch_queues_never_starts_the_job() {
             &cmd,
         ],
         &marker,
-        &job_file,
+        &config,
     );
+    assert!(!job_file.exists(), "it named a job it never claimed");
 }
 
 #[test]
@@ -122,8 +124,6 @@ fn a_no_detach_exec_signalled_while_its_dispatch_queues_never_starts_the_job() {
     let host = ShimHost::new("queued-exec");
     let marker = host.dir.join("started");
     let cmd = format!("touch '{}'; sleep 60", marker.display());
-    // exec names its id before dispatch but writes nothing locally: the
-    // config file stands in for "ready", so only the waiter is waited for.
     let config = host.config.clone();
     signal_a_queued_dispatch(
         &host,
