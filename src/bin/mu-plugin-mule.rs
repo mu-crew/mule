@@ -137,10 +137,10 @@ struct Ran {
     timed_out: bool,
 }
 
-/// `ps` rows as (pid, ppid). `ps` rather than /proc: macOS has none.
+/// Live `ps` rows as (pid, ppid). `ps` rather than /proc: macOS has none.
 fn process_table() -> Vec<(i32, i32)> {
     let Ok(out) = mule::helper::PS.command().and_then(|mut cmd| {
-        cmd.args(["-A", "-o", "pid=,ppid="])
+        cmd.args(["-A", "-o", "pid=,ppid=,stat="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -150,8 +150,11 @@ fn process_table() -> Vec<(i32, i32)> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
-            let mut f = l.split_whitespace().map(|n| n.parse::<i32>().ok());
-            Some((f.next()??, f.next()??))
+            let mut f = l.split_whitespace();
+            let pid = f.next()?.parse().ok()?;
+            let parent = f.next()?.parse().ok()?;
+            // PID 1 may take a while to reap a killed orphan.
+            (!f.next()?.starts_with('Z')).then_some((pid, parent))
         })
         .collect()
 }
@@ -264,10 +267,12 @@ fn run_mule(
             }
         } else if let Some(t) = stopping {
             if t.elapsed() >= STOP_GRACE {
+                let kids = descendants(pid);
                 signal(pid, libc::SIGKILL);
-                for k in descendants(pid) {
-                    signal(k, libc::SIGKILL);
+                for k in &kids {
+                    signal(*k, libc::SIGKILL);
                 }
+                tracked.extend(kids);
             } else if last_scan.elapsed() >= Duration::from_millis(100) {
                 last_scan = Instant::now();
                 tracked.extend(descendants(pid));
@@ -275,13 +280,19 @@ fn run_mule(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    // mule is gone; whatever it left behind is an orphan of ours.
-    if !tracked.is_empty() {
+    // Killing an orphan can reparent its own children to PID 1.
+    while !tracked.is_empty() {
+        let mut found_orphan = false;
         for (pid, parent) in process_table() {
             if parent == 1 && tracked.contains(&pid) {
                 signal(pid, libc::SIGKILL);
+                found_orphan = true;
             }
         }
+        if !found_orphan {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
     let (so, cut_o) = so.join().unwrap_or_default();
     let (se, cut_e) = se.join().unwrap_or_default();
@@ -864,6 +875,80 @@ mod tests {
         assert!(!marker.exists());
         assert!(!ctx.spawned.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_kills_nested_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mpm-cancel-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("mule");
+        let pids = dir.join("pid");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+trap 'exit 0' TERM
+sh -c '
+  trap "" TERM
+  sleep 60 &
+  printf "%s\n" "$!" >"$1"
+  wait
+' nested "$4" </dev/null >/dev/null 2>&1 &
+wait
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = Ctx {
+            out: Arc::new(Mutex::new(std::io::stdout())),
+            calls: Arc::default(),
+            mule: Some(bin),
+            config_path: None,
+            snap: Arc::default(),
+            spawned: Arc::default(),
+        };
+        let snap = Snap {
+            instance: String::new(),
+            hosts: None,
+            config: Some(dir.join("c.toml")),
+        };
+        let live = Live::default();
+        let args = [pids.to_str().unwrap().to_owned()];
+        let (leaf, result) = thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| run_mule(&ctx, &snap, &live, &args, Duration::from_secs(10), None));
+            let t = Instant::now();
+            let leaf = loop {
+                if let Some(pid) = std::fs::read_to_string(&pids)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    break Some(pid);
+                }
+                if t.elapsed() >= Duration::from_secs(5) {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            live.cancelled.store(true, Ordering::SeqCst);
+            (leaf, worker.join().unwrap())
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        let leaf = leaf.expect("nested helper never started");
+        let ps = Command::new("ps")
+            .args(["-p", &leaf.to_string(), "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&ps.stdout);
+        let alive = ps.status.success() && !state.trim_start().starts_with('Z');
+        if alive {
+            signal(leaf, libc::SIGKILL);
+        }
+        assert!(matches!(result.unwrap(), Run::Cancelled));
+        assert!(
+            !alive,
+            "nested helper {leaf} survived cancellation ({state})"
+        );
     }
 
     #[test]

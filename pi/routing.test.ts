@@ -235,10 +235,45 @@ test("read-only bash joins continued shell words", () => {
 	assert.equal(readOnlyRefusal('git "sta\\\ntus"'), undefined);
 });
 
+test("read-only bash refuses shell expansions it cannot classify", () => {
+	for (const [command, why] of [
+		["echo {one,two}", /brace expansion/],
+		["echo file{1..3}", /brace expansion/],
+		["echo ${x:-fallback}", /parameter expansion/],
+		["echo ${x:- #}; echo done", /parameter expansion/],
+		['echo "${x:-fallback}"', /parameter expansion/],
+		["echo $[1 + 2]", /arithmetic/],
+		["false && echo $[ 1 # ]; echo done", /arithmetic/],
+		['echo "$[1 + 2]"', /arithmetic/],
+	] as const) assert.match(readOnlyRefusal(command) ?? "allowed", why, command);
+	for (const command of [
+		'echo ${HOME} "${USER}"',
+		"echo $\\\n{HO\\\nME}",
+		"echo '{a,b}' '{1..2}' '${x:-fallback}'",
+		'echo "{a,b}" {","} \\{a,b}',
+		"{ echo ok; }",
+	]) assert.equal(readOnlyRefusal(command), undefined, command);
+});
+
 test("read-only bash distinguishes AWK division and regex literals", () => {
-	assert.equal(readOnlyRefusal("awk 'BEGIN { print 18 / 3 / 2 }'"), undefined);
-	assert.equal(readOnlyRefusal('awk \'/"#|"/ { print $1 }\''), undefined);
-	assert.match(readOnlyRefusal("awk '{ print (8) / 2 }'") ?? "allowed", /ambiguous slash/);
+	for (const program of [
+		"BEGIN { print 18 / 3 / 2 }",
+		"{print ($1+$2)/2}",
+		"{print int($1/1024)/10}",
+		'/"#|"/ { print $1 }',
+		'{ if (($1)) /"#"/; while ($1) /"#"/; for (;;) /"#"/ }',
+		"/[[:alpha:]]/ { print $1 }",
+	]) assert.equal(readOnlyRefusal(`awk '${program}'`), undefined, program);
+});
+
+test("read-only bash refuses ambiguous AWK regex delimiters", () => {
+	assert.match(readOnlyRefusal('awk \'/[/"]/ { print $1 } /"/\'') ?? "allowed", /awk regex/);
+});
+
+test("read-only bash permits fd short options with attached values", () => {
+	for (const command of ["fd -tx", "fd -H -tx", "fd -etxt", "fd -Ex", "fd -Htx"]) {
+		assert.equal(readOnlyRefusal(command), undefined, command);
+	}
 });
 
 test("read-only bash checks command options before dispatch", () => {

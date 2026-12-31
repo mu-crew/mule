@@ -72,10 +72,6 @@ const X_REFUSED: i32 = 48;
 const X_REMOVE_FAILED: i32 = 49;
 const X_POST_CHECK: i32 = 50;
 
-// mu3's default remove deadline is 30 s. Reserve 5 s for exec to collect
-// and 3 s for TERM cleanup before mu3 can kill the whole process group.
-const REMOVE_REMOTE_SECS: u64 = 20;
-
 // ---------------------------------------------------------------------------
 // Errors and replies
 // ---------------------------------------------------------------------------
@@ -634,7 +630,7 @@ g() { command git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
 abs() { (cd -- "$1" 2>/dev/null && pwd -P); }
 path_absent() {
   path_error=$(LC_ALL=C ls -d -- "$1" 2>&1) && return 1
-  case $path_error in *': No such file or directory') return 0 ;; esac
+  case $path_error in *': No such file or directory'|*': Not a directory') return 0 ;; esac
   printf 'cannot inspect %s: %s\n' "$1" "$path_error" >&2
   return 2
 }
@@ -648,12 +644,19 @@ path_absent "$path"
 case $? in 0) exit 41 ;; 1) ;; *) exit 1 ;; esac
 [ ! -f "$path" ] || exit 41
 here=$(abs "$path") || { printf 'cannot enter %s\n' "$path" >&2; exit 1; }
-top=$(LC_ALL=C g -C "$here" rev-parse --show-toplevel 2>&1) || {
-  case $top in
-    'fatal: not a git repository (or any of the parent directories): .git'|'fatal: this operation must be run in a work tree')
+# Git can warn on stderr even when rev-parse returns a valid root.
+git_stderr=$(mktemp) || exit 1
+trap 'rm -f "$git_stderr"' EXIT
+top=$(LC_ALL=C g -C "$here" rev-parse --show-toplevel 2>"$git_stderr") || {
+  git_error=$(cat "$git_stderr") || exit 1
+  case "
+$git_error" in
+    *'
+fatal: not a git repository (or any'*|*'
+fatal: this operation must be run in a work tree')
       path_absent "$here/.git" && exit 41 ;;
   esac
-  printf 'cannot inspect git worktree %s: %s\n' "$here" "$top" >&2
+  printf 'cannot inspect git worktree %s: %s\n' "$here" "$git_error" >&2
   exit 1
 }
 top=$(abs "$top") || exit 1
@@ -1413,7 +1416,7 @@ fn workspace_remove(ctx: &Ctx, p: &Value) -> Res<Reply> {
             REMOVE_BODY,
         )
         .map_err(Remote::Definite)?;
-        let ran = ctx.exec(host, None, &src, REMOVE_REMOTE_SECS, MAX_OUTPUT)?;
+        let ran = ctx.exec(host, None, &src, 60, MAX_OUTPUT)?;
         match ran.code {
             Some(0) if !ran.partial => {}
             Some(X_REFUSED) => {

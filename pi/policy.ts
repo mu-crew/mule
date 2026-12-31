@@ -81,6 +81,18 @@ const GIT_READERS = new Set([
 	"status", "log", "show", "diff", "blame", "grep", "ls-files", "ls-tree", "rev-parse", "describe",
 	"shortlog", "cat-file", "rev-list", "merge-base", "name-rev",
 ]);
+
+function fdExecOption(arg: string): boolean {
+	if (arg.startsWith("--")) return /^--exec(?:-batch)?(?:=|$)/.test(arg);
+	if (!arg.startsWith("-")) return false;
+	for (const option of arg.slice(1)) {
+		if (option === "x" || option === "X") return true;
+		// The rest of this cluster is the option's attached value.
+		if ("dEteSocjC".includes(option) || !/[a-zA-Z0-9]/.test(option)) break;
+	}
+	return false;
+}
+
 function refuseSimple(words: string[]): string | undefined {
 	const [program, ...args] = words;
 	if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(program)) return "an environment assignment";
@@ -97,7 +109,7 @@ function refuseSimple(words: string[]): string | undefined {
 	if (program === "find" && args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a))) {
 		return "find with an action that runs or writes";
 	}
-	if (program === "fd" && args.some((a) => /^-[a-zA-Z0-9]*[xX]|^--exec(?:-batch)?(?:=|$)/.test(a))) return "fd running commands";
+	if (program === "fd" && args.some(fdExecOption)) return "fd running commands";
 	if (program === "git") {
 		let i = 0;
 		// Global options before the subcommand: -C dir, -c k=v, --no-pager, ...
@@ -217,6 +229,31 @@ function sedScriptRefusal(script: string): string | undefined {
 	return undefined;
 }
 
+// Return the length of a slash-delimited literal. AWK implementations
+// disagree on an unescaped slash inside a bracket expression.
+function awkRegexLength(literal: string): number | undefined {
+	let bracket = false;
+	const element = /\[([:.=])[^/\\\n]*?\1\]/y;
+	for (let i = 1; i < literal.length; i++) {
+		const ch = literal[i];
+		if (ch === "\n") return undefined;
+		if (ch === "\\") { i++; continue; }
+		if (ch === "/") return bracket ? undefined : i + 1;
+		if (ch === "[" && !bracket) {
+			bracket = true;
+			if (literal[i + 1] === "^") i++;
+			if (literal[i + 1] === "]") i++;
+		} else if (ch === "]") {
+			bracket = false;
+		} else if (ch === "[" && /[:.=]/.test(literal[i + 1] ?? "")) {
+			element.lastIndex = i;
+			if (!element.test(literal)) return undefined;
+			i = element.lastIndex - 1;
+		}
+	}
+	return undefined;
+}
+
 function refuseAwk(args: string[]): string | undefined {
 	let program: string | undefined;
 	for (let i = 0; i < args.length; i++) {
@@ -232,6 +269,8 @@ function refuseAwk(args: string[]): string | undefined {
 	// Keep the left token when deciding whether a slash starts a regex. A
 	// regex can contain quotes or #, so stripping those in a separate pass
 	// can hide code outside the literal.
+	const controlParens: boolean[] = [];
+	let afterControl = false;
 	let previous = "";
 	let code = "";
 	for (let i = 0; i < program.length;) {
@@ -245,22 +284,25 @@ function refuseAwk(args: string[]): string | undefined {
 			continue;
 		}
 		if (ch === "#") { i += /^#[^\n]*/.exec(rest)![0].length; continue; }
-		if (ch === "/" && /^(?:\)|\+\+|--)$/.test(previous)) {
+		if (ch === "/" && (previous === "++" || previous === "--")) {
 			return "an ambiguous slash in an awk program";
 		}
-		const regex = ch === "/" && (!/^[\w.\]"]/.test(previous)
-			|| /^(?:print|printf|return|exit|case|do|else)$/.test(previous));
+		const regex = ch === "/" && (previous === ")" ? afterControl :
+			!/^[\w.\]"]/.test(previous) || /^(?:print|printf|return|exit|case|do|else)$/.test(previous));
 		if (regex || ch === '"') {
-			const literal = regex ? /^\/(?:[^/\\\n]|\\[\s\S])*\// : /^"(?:[^"\\\n]|\\[\s\S])*"/;
-			const match = literal.exec(rest);
-			if (!match) return "an unterminated awk literal";
+			const length = regex ? awkRegexLength(rest) : /^"(?:[^"\\\n]|\\[\s\S])*"/.exec(rest)?.[0].length;
+			if (length === undefined) return regex ? "an unsupported awk regex literal" : "an unterminated awk string";
 			code += previous = '""';
-			i += match[0].length;
+			i += length;
 			continue;
 		}
 		const token = /^(?:[A-Za-z_]\w*|(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?|\+\+|--|[\s\S])/.exec(rest)![0];
 		code += token;
-		if (!/^[ \t\r]$/.test(token)) previous = token;
+		if (!/^[ \t\r]$/.test(token)) {
+			if (token === "(") controlParens.push(/^(?:if|while|for)$/.test(previous));
+			afterControl = token === ")" && controlParens.pop() === true;
+			previous = token;
+		}
 		i += token.length;
 	}
 	// A newline after these tokens is still part of the same statement.
@@ -287,9 +329,29 @@ function lex(command: string): Lexed {
 		while (command.startsWith("\\\n", index)) index += 2;
 		return command[index];
 	};
+	const parameter = /(?:\\\n)*\{(?:\\\n)*[A-Za-z_](?:\\\n|[A-Za-z0-9_])*\}/y;
+	const dollar = (i: number): { refused: string } | { text: string; end: number } => {
+		switch (nextChar(i + 1)) {
+			case "(": return { refused: "command substitution" };
+			case "[": return { refused: "arithmetic evaluation" };
+			case "{": {
+				parameter.lastIndex = i + 1;
+				const match = parameter.exec(command);
+				if (!match) return { refused: "an unsupported parameter expansion" };
+				return { text: "$" + match[0].replace(/\\\n/g, ""), end: parameter.lastIndex - 1 };
+			}
+			default: return { text: "$", end: i };
+		}
+	};
 	const commands: string[][] = [[]];
+	// Each unquoted opening brace tracks expansion markers in its own word.
+	const braces: boolean[] = [];
 	let word: string | undefined;
-	const end = () => { if (word !== undefined) commands.at(-1)!.push(word); word = undefined; };
+	const end = () => {
+		if (word !== undefined) commands.at(-1)!.push(word);
+		word = undefined;
+		braces.length = 0;
+	};
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
 		if (ch === "#" && word === undefined) {
@@ -308,16 +370,26 @@ function lex(command: string): Lexed {
 			for (; j < command.length && command[j] !== '"'; j++) {
 				if (command[j] === "\\" && command[j + 1] === "\n") j++;
 				else if (command[j] === "\\" && /["\\$`]/.test(command[j + 1] ?? "")) text += command[++j];
-				else if (command[j] === "`" || (command[j] === "$" && nextChar(j + 1) === "(")) return { refused: "command substitution" };
-				else text += command[j];
+				else if (command[j] === "`") return { refused: "command substitution" };
+				else if (command[j] === "$") {
+					const expansion = dollar(j);
+					if ("refused" in expansion) return expansion;
+					text += expansion.text;
+					j = expansion.end;
+				} else text += command[j];
 			}
 			if (j >= command.length) return { refused: "an unterminated quote" };
 			word = (word ?? "") + text;
 			i = j;
 		} else if (ch === "\\") {
 			if (command[++i] !== "\n") word = (word ?? "") + (command[i] ?? "");
-		} else if (ch === "`" || (ch === "$" && nextChar(i + 1) === "(")) {
+		} else if (ch === "`") {
 			return { refused: "command substitution" };
+		} else if (ch === "$") {
+			const expansion = dollar(i);
+			if ("refused" in expansion) return expansion;
+			word = (word ?? "") + expansion.text;
+			i = expansion.end;
 		} else if (ch === "<" && (nextChar(i + 1) === "(" || nextChar(i + 1) === "<")) {
 			return { refused: "process substitution or a heredoc" };
 		} else if (ch === ">") {
@@ -338,6 +410,11 @@ function lex(command: string): Lexed {
 		} else if (/[ \t]/.test(ch)) {
 			end();
 		} else {
+			if (ch === "{") braces.push(false);
+			else if (ch === "}" && braces.pop()) return { refused: "brace expansion" };
+			else if (braces.length && (ch === "," || (ch === "." && nextChar(i + 1) === "."))) {
+				braces[braces.length - 1] = true;
+			}
 			word = (word ?? "") + ch;
 		}
 	}

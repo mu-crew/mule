@@ -40,6 +40,10 @@ case "$verb" in
       --no-detach|--strict-codes) shift ;; --) shift; break ;;
       *) echo "fake mule: unexpected arg $1" >&2; exit 2 ;; esac; done
     [ -z "$cwd" ] || cd "$cwd" || { echo "mule: cannot cd to $cwd" >&2; exit 1; }
+    if [ -x "$HOME/git" ]; then
+      MULE_TEST_GIT=$(command -v git)
+      export MULE_TEST_GIT PATH="$HOME:$PATH"
+    fi
     out=$(mktemp); err=$(mktemp)
     sh -c "$1" >"$out" 2>"$err"; rc=$?
     if [ $rc = 3 ]; then echo "mule: command exited 3 (remapped to 8)" >&2; rc=8; fi
@@ -103,6 +107,24 @@ impl Fx {
 
     fn work(&self) -> PathBuf {
         self.root.join("work")
+    }
+
+    /// Inject a diagnostic from the worktree-root lookup, leaving other git calls real.
+    fn shim_git_top_level(&self, diagnostic: &str) {
+        let shim = self.root.join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *' rev-parse --show-toplevel') {diagnostic} ;;
+esac
+exec "$MULE_TEST_GIT" "$@"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// Run the plugin once with `line` on stdin.
@@ -453,6 +475,38 @@ fn a_missing_worktree_is_worktree_gone() {
     std::fs::create_dir_all(&plain).unwrap();
     let e = fx.err("ok", "workspace.status", json!({"path": plain}));
     assert_eq!(e["code"], -32001);
+}
+
+#[test]
+fn a_path_below_a_regular_file_is_worktree_gone() {
+    let fx = Fx::new();
+    let file = fx.work().join("file");
+    std::fs::write(&file, "").unwrap();
+    let e = fx.err(
+        "ok",
+        "workspace.status",
+        json!({"path": file.join("child")}),
+    );
+    assert_eq!(e["code"], -32001, "{e}");
+}
+
+#[test]
+fn a_git_discovery_boundary_without_a_repo_is_worktree_gone() {
+    let fx = Fx::new();
+    fx.shim_git_top_level(
+        r#"printf '%s\n' 'fatal: not a git repository (or any parent up to mount point /)' 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2; exit 128"#,
+    );
+    let e = fx.err("ok", "workspace.status", json!({"path": fx.work()}));
+    assert_eq!(e["code"], -32001, "{e}");
+}
+
+#[test]
+fn a_git_warning_does_not_change_the_worktree_root() {
+    let fx = Fx::new();
+    let (path, head) = repo(&fx.work(), "proj", &[("a", "1")]);
+    fx.shim_git_top_level("echo 'warning: worktree discovery warning' >&2");
+    let status = fx.ok("workspace.status", json!({"path": path}));
+    assert_eq!(status["head_sha"], head);
 }
 
 #[test]
