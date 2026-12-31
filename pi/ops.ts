@@ -19,7 +19,6 @@ export type JobState = { state: "running" } | { state: "done"; exitCode: number;
 // file (at most MAX_FILE_BYTES), or undefined only for an absent path.
 export interface WorkspaceOps {
 	read(path: string, signal?: AbortSignal): Promise<Buffer | undefined>;
-	stat(path: string, signal?: AbortSignal): Promise<FileKind>;
 	write(path: string, data: Buffer, signal?: AbortSignal): Promise<void>;
 	exec(request: { command: string; cwd: string; key: string; timeout?: number }): Promise<string>;
 	poll(job: string): Promise<JobState>;

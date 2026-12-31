@@ -89,14 +89,15 @@ function refuseSimple(words: string[]): string | undefined {
 	if (program === "awk") return refuseAwk(args);
 	if (program === "tree" && args.some((a) => /^-[a-zA-Z]*o|^--output/.test(a))) return "`tree -o`";
 	if (program === "rg" && args.some((a) => /^--pre(?:=|$)/.test(a))) return "rg running a preprocessor";
+	if (program === "rg" && args.some((a) => /^--hostname-bin(?:=|$)/.test(a))) return "rg running a hostname helper";
 	if ((program === "uniq" || program === "xxd") && operands(args, program === "uniq" ? /^-[fsw]$/ : /^-[cglosnC]$/).length > 1) {
 		return `\`${program}\` with an output file`;
 	}
-	if (program === "sort" && args.some((a) => /^-[a-zA-Z]*o|^--output/.test(a))) return "`sort -o`";
+	if (program === "sort" && args.some((a) => /^-[a-zA-Z]*o|^--(?:o|ou|out|outp|outpu|output)(?:=|$)/.test(a))) return "`sort -o`";
 	if (program === "find" && args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a))) {
 		return "find with an action that runs or writes";
 	}
-	if (program === "fd" && args.some((a) => /^(?:-x|-X|--exec|--exec-batch)$/.test(a))) return "fd running commands";
+	if (program === "fd" && args.some((a) => /^-[a-zA-Z0-9]*[xX]|^--exec(?:-batch)?(?:=|$)/.test(a))) return "fd running commands";
 	if (program === "git") {
 		let i = 0;
 		// Global options before the subcommand: -C dir, -c k=v, --no-pager, ...
@@ -228,17 +229,42 @@ function refuseAwk(args: string[]): string | undefined {
 		break;
 	}
 	if (program === undefined) return "awk without a program";
-	// Strings and regex literals may hold any character (a backslash-newline
-	// too); only code counts. Then join lines the way awk does before it
-	// parses: drop comments and backslash-newlines, and continue a line ending
-	// in `,`, `&&`, `||`, `do` or `else`. Otherwise `print \` and the `>` on
-	// the next line are two statements here and one to awk.
-	const code = program
-		.replace(/"(?:[^"\\\n]|\\[\s\S])*"/g, '""')
-		.replace(/(^|[\s{(,;!~&|])\/(?:[^/\\\n]|\\[\s\S])*\//g, "$1//")
-		.replace(/#[^\n]*/g, "")
-		.replace(/\\\n/g, " ")
-		.replace(/(,|&&|\|\||\bdo|\belse)\s*\n/g, "$1 ");
+	// Keep the left token when deciding whether a slash starts a regex. A
+	// regex can contain quotes or #, so stripping those in a separate pass
+	// can hide code outside the literal.
+	let previous = "";
+	let code = "";
+	for (let i = 0; i < program.length;) {
+		const rest = program.slice(i);
+		const ch = program[i];
+		if (rest.startsWith("\\\n")) {
+			if (i > 0 && /[^ \t\n]/.test(program[i - 1]) && /[^ \t\n]/.test(program[i + 2] ?? "")) {
+				return "an ambiguous continuation in an awk program";
+			}
+			i += 2;
+			continue;
+		}
+		if (ch === "#") { i += /^#[^\n]*/.exec(rest)![0].length; continue; }
+		if (ch === "/" && /^(?:\)|\+\+|--)$/.test(previous)) {
+			return "an ambiguous slash in an awk program";
+		}
+		const regex = ch === "/" && (!/^[\w.\]"]/.test(previous)
+			|| /^(?:print|printf|return|exit|case|do|else)$/.test(previous));
+		if (regex || ch === '"') {
+			const literal = regex ? /^\/(?:[^/\\\n]|\\[\s\S])*\// : /^"(?:[^"\\\n]|\\[\s\S])*"/;
+			const match = literal.exec(rest);
+			if (!match) return "an unterminated awk literal";
+			code += previous = '""';
+			i += match[0].length;
+			continue;
+		}
+		const token = /^(?:[A-Za-z_]\w*|(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?|\+\+|--|[\s\S])/.exec(rest)![0];
+		code += token;
+		if (!/^[ \t\r]$/.test(token)) previous = token;
+		i += token.length;
+	}
+	// A newline after these tokens is still part of the same statement.
+	code = code.replace(/(,|&&|\|\||\bdo|\belse)\s*\n/g, "$1 ");
 	if (/system\s*\(|getline|fflush|close\s*\(/.test(code)) return "awk running commands";
 	if (/(?<!\|)\|(?!\|)/.test(code)) return "awk piping to a command";
 	// In a print statement, > is output redirection: `print $1 > 5` writes
@@ -257,12 +283,21 @@ type Lexed = { commands: string[][] } | { refused: string };
 // Shell words and command boundaries, quotes honoured, so `rg 'a|b'` is one
 // command. Anything this lexer does not model is refused, not skipped.
 function lex(command: string): Lexed {
+	const nextChar = (index: number) => {
+		while (command.startsWith("\\\n", index)) index += 2;
+		return command[index];
+	};
 	const commands: string[][] = [[]];
 	let word: string | undefined;
 	const end = () => { if (word !== undefined) commands.at(-1)!.push(word); word = undefined; };
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
-		if (ch === "'") {
+		if (ch === "#" && word === undefined) {
+			// A comment ends at the physical newline, even if it contains quotes.
+			while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+		} else if (ch === "$" && nextChar(i + 1) === "'") {
+			return { refused: "ANSI-C quoting" };
+		} else if (ch === "'") {
 			const close = command.indexOf("'", i + 1);
 			if (close < 0) return { refused: "an unterminated quote" };
 			word = (word ?? "") + command.slice(i + 1, close);
@@ -271,33 +306,36 @@ function lex(command: string): Lexed {
 			let j = i + 1;
 			let text = "";
 			for (; j < command.length && command[j] !== '"'; j++) {
-				if (command[j] === "\\") text += command[++j] ?? "";
-				else if (command[j] === "`" || (command[j] === "$" && command[j + 1] === "(")) return { refused: "command substitution" };
+				if (command[j] === "\\" && command[j + 1] === "\n") j++;
+				else if (command[j] === "\\" && /["\\$`]/.test(command[j + 1] ?? "")) text += command[++j];
+				else if (command[j] === "`" || (command[j] === "$" && nextChar(j + 1) === "(")) return { refused: "command substitution" };
 				else text += command[j];
 			}
 			if (j >= command.length) return { refused: "an unterminated quote" };
 			word = (word ?? "") + text;
 			i = j;
 		} else if (ch === "\\") {
-			word = (word ?? "") + (command[++i] ?? "");
-		} else if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+			if (command[++i] !== "\n") word = (word ?? "") + (command[i] ?? "");
+		} else if (ch === "`" || (ch === "$" && nextChar(i + 1) === "(")) {
 			return { refused: "command substitution" };
-		} else if (ch === "<" && (command[i + 1] === "(" || command[i + 1] === "<")) {
+		} else if (ch === "<" && (nextChar(i + 1) === "(" || nextChar(i + 1) === "<")) {
 			return { refused: "process substitution or a heredoc" };
 		} else if (ch === ">") {
 			// Only redirections that cannot write a workspace file: 2>&1, >/dev/null.
 			const rest = command.slice(i + 1);
-			const harmless = /^&\d/.exec(rest) ?? /^>?\s*\/dev\/null(?=[\s;&|)]|$)/.exec(rest);
+			const harmless = /^&[ \t]*\d+(?=[ \t\n;&|()<>]|$)/.exec(rest)
+				?? /^>?[ \t]*\/dev\/null(?=[ \t\n;&|()<>]|$)/.exec(rest);
 			if (!harmless) return { refused: "an output redirection" };
 			if (word !== undefined && /^\d$|^&$/.test(word)) word = undefined;
 			end();
 			i += harmless[0].length;
-		} else if (ch === "(" && command[i + 1] === "(") {
+		} else if (ch === "(" && nextChar(i + 1) === "(") {
 			return { refused: "arithmetic evaluation" };
-		} else if (/[|;&\n(){}!]/.test(ch)) {
+		} else if (/[|;&\n()]/.test(ch)
+			|| (word === undefined && /[{}!]/.test(ch) && /^[ \t\n;&|()<>]?$/.test(nextChar(i + 1) ?? ""))) {
 			end();
 			if (commands.at(-1)!.length) commands.push([]);
-		} else if (/\s/.test(ch)) {
+		} else if (/[ \t]/.test(ch)) {
 			end();
 		} else {
 			word = (word ?? "") + ch;

@@ -44,16 +44,15 @@ test("workspace ops work over one capped SSH master", { skip: noFixture, timeout
 	const before = readFileSync(log, "utf8").length;
 	const burst = Promise.allSettled([
 		...all.map((_, i) => ops.read(join(root, `file${i}`))),
-		ops.read(join(root, "not-here")), ops.stat(root), ops.read(root),
+		ops.read(join(root, "not-here")), ops.read(root),
 		ops.read(join(root, "file0"), cancelled.signal),
 	]);
 	cancelled.abort();
 	const replies = await burst;
 	for (const [i, value] of all.entries()) assert.deepEqual(replies[i], { status: "fulfilled", value });
 	assert.deepEqual(replies[5], { status: "fulfilled", value: undefined });
-	assert.deepEqual(replies[6], { status: "fulfilled", value: "directory" });
+	assert.equal(replies[6].status, "rejected");
 	assert.equal(replies[7].status, "rejected");
-	assert.equal(replies[8].status, "rejected");
 	assert.equal(readFileSync(log, "utf8").slice(before), "exec\n");
 
 	// The bash job waits on a file written only after a read returns, so it
@@ -73,7 +72,7 @@ test("workspace ops work over one capped SSH master", { skip: noFixture, timeout
 	const limited = process.env.MULE_PI_TEST_CONFIG!;
 	appendFileSync(limited, "max_log_bytes = 10\n");
 	try {
-		const result = await Promise.allSettled([ops.stat(root), ops.read(join(root, "file0"))]);
+		const result = await Promise.allSettled([ops.read(join(root, "file1")), ops.read(join(root, "file0"))]);
 		for (const member of result) {
 			assert.equal(member.status, "rejected");
 			assert.match(String(member.reason), /incomplete \(exit 7\)/);
@@ -130,7 +129,9 @@ test("policy over one capped master: kill, reattach, key prefix, caps, own exit 
 	assert.deepEqual(await collect({ cwd: root, key: "pi-loopback-own", command: "echo own; exit 3" }), { exitCode: 3, text: "own\n" });
 	assert.deepEqual(await collect({ cwd: root, key: "pi-loopback-seven", command: "echo seven; exit 7" }), { exitCode: 7, text: "seven\n" });
 	for (const code of [3, 7]) {
-		await assert.rejects(ops.command(`exit ${code}`), (error) => !(error instanceof MasterRequired) && !/incomplete/.test(String(error)) && /mule exec failed/.test(String(error)), `exec ${code}`);
+		const muzzle = join(root, `muzzle-exit-${code}`);
+		writeFileSync(muzzle, `#!/bin/sh\nexit ${code}\n`, { mode: 0o700 });
+		await assert.rejects(ops.muzzleStatus(muzzle), (error) => !(error instanceof MasterRequired) && !/incomplete/.test(String(error)) && /mule exec failed/.test(String(error)), `exec ${code}`);
 	}
 
 	// mule's cap on a detached log is a note, beside the command's own code.
@@ -270,7 +271,7 @@ test("no-master is a handback, not an empty successful batch or a retry", { skip
 	const log = process.env.MULE_PI_TEST_CALLS!;
 	const before = readFileSync(log, "utf8").length;
 	const ops = backend();
-	const results = await Promise.allSettled([ops.stat(fixture!), ops.read(join(fixture!, "file0"))]);
+	const results = await Promise.allSettled([ops.read(join(fixture!, "file1")), ops.read(join(fixture!, "file0"))]);
 	for (const member of results) {
 		assert.equal(member.status, "rejected");
 		assert.ok(member.reason instanceof MasterRequired);
@@ -306,17 +307,16 @@ test("serve carries file ops in one child, a burst in shared round trips", { ski
 		const started = performance.now();
 		const burst = Promise.allSettled([
 			...files.map((_, i) => ops.read(join(root, `file${i}`))),
-			ops.read(join(root, "not-here")), ops.stat(root), ops.read(root), ops.stat(join(root, "file0")),
+			ops.read(join(root, "not-here")), ops.read(root),
 			ops.read(join(root, "file0"), cancelled.signal),
 		]);
 		cancelled.abort();
 		const replies = await burst;
 		const elapsed = performance.now() - started;
 		for (const [i, value] of files.entries()) assert.deepEqual(replies[i], { status: "fulfilled", value });
-		assert.deepEqual(replies.slice(20, 22), [{ status: "fulfilled", value: undefined }, { status: "fulfilled", value: "directory" }]);
+		assert.deepEqual(replies[20], { status: "fulfilled", value: undefined });
+		assert.equal(replies[21].status, "rejected");
 		assert.equal(replies[22].status, "rejected");
-		assert.deepEqual(replies[23], { status: "fulfilled", value: "file" });
-		assert.equal(replies[24].status, "rejected");
 		// Loopback has no network: this bounds the batching, not latency.
 		assert.ok(elapsed < 5_000, `burst took ${elapsed}ms`);
 		assert.equal(verbs(before), "serve\n", "no exec, no second child");
@@ -337,15 +337,9 @@ test("serve carries file ops in one child, a burst in shared round trips", { ski
 		// rename left them at 0644 when it failed.
 		writeFileSync(join(root, "secret"), "old\n");
 		chmodSync(join(root, "secret"), 0o600);
-		const command = ops.jobs.command;
-		ops.jobs.command = () => Promise.reject(new MasterRequired("no follow-up may run"));
-		try {
-			const quiet = mark();
-			await ops.write(join(root, "secret"), Buffer.from("new\n"));
-			assert.equal(verbs(quiet), "", "a kept mode is serve's alone");
-		} finally {
-			ops.jobs.command = command;
-		}
+		const quiet = mark();
+		await ops.write(join(root, "secret"), Buffer.from("new\n"));
+		assert.equal(verbs(quiet), "", "a kept mode is serve's alone");
 		assert.equal(readFileSync(join(root, "secret"), "utf8"), "new\n");
 		assert.equal(statSync(join(root, "secret")).mode & 0o777, 0o600);
 
@@ -398,7 +392,7 @@ test("serve without a master is a handback for every queued op", { skip: !proces
 	const before = mark();
 	const ops = new MuleServeBackend(options());
 	const results = await Promise.allSettled([
-		ops.stat(fixture!), ops.read(join(fixture!, "file0")), ops.write(join(fixture!, "absent/child"), Buffer.from("x")),
+		ops.read(join(fixture!, "file1")), ops.read(join(fixture!, "file0")), ops.write(join(fixture!, "absent/child"), Buffer.from("x")),
 	]);
 	for (const member of results) {
 		assert.equal(member.status, "rejected");

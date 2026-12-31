@@ -225,6 +225,11 @@ export default function (pi: ExtensionAPI) {
 				// no UI or stale ctx after session replacement
 			}
 		};
+		const markMasterDown = (context: { ui: typeof ctx.ui }) => {
+			masterDown = true;
+			context.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
+			syncBanner(context);
+		};
 		// Memoizes state.json's updated_ms when `muzzle status --json` found 0
 		// live waiters (all waiters in state.json were dead/unpruned), so we do
 		// not loop `mule exec` every poll until state.json actually changes.
@@ -272,9 +277,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			} catch (error) {
 				if (error instanceof MasterRequired) {
-					masterDown = true;
-					ctx.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
-					syncBanner(ctx);
+					markMasterDown(ctx);
 				}
 				return lastStatus = null;
 			}
@@ -287,9 +290,8 @@ export default function (pi: ExtensionAPI) {
 		handedBack = false;
 		const handBack = (error: MasterRequired, context: { ui: typeof ctx.ui; isIdle?: () => boolean; abort?: () => void }) => {
 			const first = !handedBack;
-			handedBack = masterDown = true;
-			context.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
-			syncBanner(context);
+			handedBack = true;
+			markMasterDown(context);
 			if (first) {
 				context.ui.notify(`mule needs its SSH master for ${host}. Open it, then send a message to continue.\n${error.message}`, "error");
 				// Stop the turn: a model that retries a handback only spins.
@@ -411,9 +413,8 @@ export default function (pi: ExtensionAPI) {
 					if (error instanceof MasterRequired) {
 						// Not a handback: no tool call is waiting on this, so
 						// there is no turn to stop. The job runs on; say so.
-						reattachStalled = masterDown = true;
-						ctx.ui.setStatus("mule", `mule ${host}: SSH master down; open it, then continue`);
-						syncBanner(ctx);
+						reattachStalled = true;
+						markMasterDown(ctx);
 						ctx.ui.notify(`mule lost its SSH master for ${host} while watching ${job ? `job ${job}` : `${id}'s job`}. The job keeps running; its result is reported after the master is open again and a workspace tool runs.\n${error.message}`, "error");
 						return;
 					}

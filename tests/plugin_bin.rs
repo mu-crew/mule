@@ -439,6 +439,61 @@ fn handshake_matches_mu_d15_schema() {
 }
 
 #[test]
+fn exec_honors_the_advertised_dispatch_budget() {
+    let Some(h) = host("pb-budget") else { return };
+    let mut p = Plugin::start_raw(&h);
+    let hello = p.call("initialize", json!({"protocol": {"min": 1, "max": 1}}));
+    let cap = hello["result"]["seams"]["link"]["maxScriptBytes"]
+        .as_u64()
+        .unwrap() as usize;
+    let script = format!("printf ok #{}", "x".repeat(cap - "printf ok #.".len()));
+    let result = p.exec(&script, 20_000);
+    assert_eq!(result["result"]["stdout"], "ok", "{result}");
+    let too_big = p.exec(&(script + "x"), 20_000);
+    assert_eq!(too_big["error"]["data"]["kind"], "permanent", "{too_big}");
+}
+
+#[test]
+fn leftover_partial_marker_does_not_taint_a_new_exec() {
+    let Some(h) = host("pb-stale-partial") else {
+        return;
+    };
+    let mut p = Plugin::start(&h);
+    let marker = std::env::temp_dir().join(format!("mu-plugin-mule-{}-0.partial", p.child.id()));
+    std::fs::write(&marker, "").unwrap();
+    let result = p.exec("printf ok", 20_000);
+    assert_eq!(result["result"]["stdout"], "ok", "{result}");
+    assert_eq!(result["result"]["partial"], false, "{result}");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn non_unicode_config_path_reaches_the_handshake() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = std::env::temp_dir().join(OsString::from_vec(b"missing-mule-\xff.toml".to_vec()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mu-plugin-mule"))
+        .arg("--config")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocol": {"min": 1, "max": 1}}});
+    writeln!(child.stdin.take().unwrap(), "{msg}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["protocol"], 1);
+}
+
+#[test]
 fn exec_maps_codes_and_hands_back_on_strict_3() {
     let Some(h) = host("pb-exec") else { return };
     let mut p = Plugin::start(&h);

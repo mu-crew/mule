@@ -33,7 +33,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use mule::config::{Config, Host};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+
+mod plugin_common;
+
+use plugin_common::{bundled_mule, clip_encoded, drain, signal};
 
 const PROTOCOL: u64 = 1;
 /// mu3 refuses a request line over 1 MiB; so does this.
@@ -68,6 +72,10 @@ const X_REFUSED: i32 = 48;
 const X_REMOVE_FAILED: i32 = 49;
 const X_POST_CHECK: i32 = 50;
 
+// mu3's default remove deadline is 30 s. Reserve 5 s for exec to collect
+// and 3 s for TERM cleanup before mu3 can kill the whole process group.
+const REMOVE_REMOTE_SECS: u64 = 20;
+
 // ---------------------------------------------------------------------------
 // Errors and replies
 // ---------------------------------------------------------------------------
@@ -92,12 +100,7 @@ impl RpcError {
         self
     }
     fn kind(self, kind: &str) -> Self {
-        let mut d = match self.data.clone() {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
-        d.insert("kind".into(), json!(kind));
-        self.data(Value::Object(d))
+        self.data(json!({ "kind": kind }))
     }
     fn invalid(message: impl Into<String>) -> Self {
         Self::new(INVALID_PARAMS, message)
@@ -127,12 +130,6 @@ enum Reply {
     Err(RpcError),
     /// Outcome of a mutation is unknown: print this to stderr, send nothing.
     Crash(String),
-}
-
-impl From<RpcError> for Reply {
-    fn from(e: RpcError) -> Self {
-        Reply::Err(e)
-    }
 }
 
 type Res<T> = Result<T, RpcError>;
@@ -250,24 +247,6 @@ fn first_line(s: &str) -> String {
         .chars()
         .take(300)
         .collect()
-}
-
-/// Keep a prefix of `s` whose JSON encoding is at most `max` bytes (quotes
-/// excluded), cut on a char boundary. Returns whether anything was dropped.
-fn clip_encoded(s: String, max: usize) -> (String, bool) {
-    let mut used = 0;
-    for (i, c) in s.char_indices() {
-        let w = match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
-        if used + w > max {
-            return (s[..i].to_string(), true);
-        }
-        used += w;
-    }
-    (s, false)
 }
 
 /// `key=value` lines of a remote script's reply.
@@ -402,7 +381,6 @@ struct Ctx {
     mule: Option<PathBuf>,
     /// `--config PATH`; else mule's default config location.
     config: Option<PathBuf>,
-    ledger: Option<PathBuf>,
 }
 
 struct Ran {
@@ -413,37 +391,12 @@ struct Ran {
     timed_out: bool,
 }
 
-fn drain(mut r: impl Read + Send + 'static, cap: usize) -> thread::JoinHandle<(Vec<u8>, bool)> {
-    thread::spawn(move || {
-        let (mut kept, mut cut) = (Vec::new(), false);
-        let mut buf = [0u8; 16384];
-        while let Ok(n) = r.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            let room = cap - kept.len();
-            cut |= n > room;
-            kept.extend_from_slice(&buf[..n.min(room)]);
-        }
-        (kept, cut)
-    })
-}
-
-fn signal(pid: i32, sig: i32) {
-    // SAFETY: plain kill(2); a stale pid at worst fails with ESRCH.
-    unsafe { libc::kill(pid, sig) };
-}
-
 impl Ctx {
     fn mule_path(&self) -> std::io::Result<PathBuf> {
         if let Some(p) = &self.mule {
             return Ok(p.clone());
         }
-        let beside = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("mule")))
-            .filter(|p| p.is_file());
-        match beside {
+        match bundled_mule() {
             Some(p) => Ok(p),
             None => mule::helper::MULE.path().map(Path::to_path_buf),
         }
@@ -459,10 +412,7 @@ impl Ctx {
 
     fn ledger(&self) -> Res<Ledger> {
         Ok(Ledger {
-            dir: match &self.ledger {
-                Some(d) => d.clone(),
-                None => Ledger::default_dir()?,
-            },
+            dir: Ledger::default_dir()?,
         })
     }
 
@@ -517,8 +467,8 @@ impl Ctx {
             .spawn()
             .map_err(|e| definite(format!("cannot run {}: {e}", mule.display())))?;
         let pid = child.id() as i32;
-        let so = drain(child.stdout.take().expect("piped"), cap);
-        let se = drain(child.stderr.take().expect("piped"), MAX_OUTPUT);
+        let so = drain::<16384>(child.stdout.take().expect("piped"), cap);
+        let se = drain::<16384>(child.stderr.take().expect("piped"), MAX_OUTPUT);
         let start = Instant::now();
         let mut stopping: Option<Instant> = None;
         let mut timed_out = false;
@@ -682,16 +632,31 @@ export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE
 g() { command git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
 abs() { (cd -- "$1" 2>/dev/null && pwd -P); }
+path_absent() {
+  path_error=$(LC_ALL=C ls -d -- "$1" 2>&1) && return 1
+  case $path_error in *': No such file or directory') return 0 ;; esac
+  printf 'cannot inspect %s: %s\n' "$1" "$path_error" >&2
+  return 2
+}
 gcd() { d=$(g -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 1; case $d in /*) ;; *) d=$1/$d ;; esac; abs "$d"; }
 home() { case "$1" in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
 "#;
 
 const STATUS_BODY: &str = r#"
 path=$(home "$path")
-[ -d "$path" ] || exit 41
-here=$(abs "$path") || exit 41
-top=$(g -C "$path" rev-parse --show-toplevel 2>/dev/null) || exit 41
-top=$(abs "$top") || exit 41
+path_absent "$path"
+case $? in 0) exit 41 ;; 1) ;; *) exit 1 ;; esac
+[ ! -f "$path" ] || exit 41
+here=$(abs "$path") || { printf 'cannot enter %s\n' "$path" >&2; exit 1; }
+top=$(LC_ALL=C g -C "$here" rev-parse --show-toplevel 2>&1) || {
+  case $top in
+    'fatal: not a git repository (or any of the parent directories): .git'|'fatal: this operation must be run in a work tree')
+      path_absent "$here/.git" && exit 41 ;;
+  esac
+  printf 'cannot inspect git worktree %s: %s\n' "$here" "$top" >&2
+  exit 1
+}
+top=$(abs "$top") || exit 1
 [ "$top" = "$here" ] || exit 41
 head=$(g -C "$path" rev-parse --verify HEAD 2>/dev/null) || { echo "mule: cannot read HEAD of $here" >&2; exit 1; }
 branch=$(g -C "$path" symbolic-ref -q --short HEAD 2>/dev/null) || branch=
@@ -734,7 +699,8 @@ printf 'exists=1\npath=%s\nbranch=%s\nhead=%s\n' "$here" "$branch" "$head"
 
 const REMOVE_BODY: &str = r#"
 path=$(home "$path")
-if [ ! -e "$path" ]; then printf 'exists=0\n'; exit 0; fi
+path_absent "$path"
+case $? in 0) printf 'exists=0\n'; exit 0 ;; 1) ;; *) exit 48 ;; esac
 here=$(abs "$path") || exit 48
 case "$here" in */.mu3-worktrees/*/*) ;; *) echo "mule: refusing to remove $here: not created by mu3" >&2; exit 48 ;; esac
 top=$(g -C "$path" rev-parse --show-toplevel 2>/dev/null) || { echo "mule: $here is not a git worktree" >&2; exit 48; }
@@ -750,6 +716,7 @@ if [ "$mode" = check ]; then printf 'exists=1\n'; exit 0; fi
 if [ "$force" = 1 ]; then ff=--force; else ff=; fi
 cd -- "$(dirname -- "$common")" || exit 1
 g worktree remove $ff -- "$here" >&2 || exit 49
+path_absent "$here" || exit 50
 printf 'exists=0\n'
 "#;
 
@@ -801,33 +768,18 @@ fn require_effect_id(p: &Value) -> Res<&str> {
     }
 }
 
-fn reconcile(ctx: &Ctx, p: &Value) -> Reply {
-    let id = match require_effect_id(p) {
-        Ok(id) => id,
-        Err(e) => return e.into(),
-    };
-    let ledger = match ctx.ledger() {
-        Ok(l) => l,
-        Err(e) => return e.into(),
-    };
-    let rec = match ledger.read(id) {
-        Ok(r) => r,
-        Err(e) => return e.into(),
-    };
+fn reconcile(ctx: &Ctx, p: &Value) -> Res<Value> {
+    let id = require_effect_id(p)?;
+    let ledger = ctx.ledger()?;
     // Every mutation records `pending` BEFORE it touches the remote, so no
     // record means it never started.
-    let Some(rec) = rec else {
-        return Reply::Ok(
-            json!({ "state": "not_applied", "result": { "reason": "no ledger record" } }),
-        );
+    let Some(rec) = ledger.read(id)? else {
+        return Ok(json!({ "state": "not_applied", "result": { "reason": "no ledger record" } }));
     };
-    match rec.state.as_str() {
-        "applied" => return Reply::Ok(json!({ "state": "applied", "result": rec.result })),
-        "not_applied" => return Reply::Ok(json!({ "state": "not_applied", "result": rec.result })),
-        _ => {}
+    if matches!(rec.state.as_str(), "applied" | "not_applied") {
+        return Ok(json!({ "state": rec.state, "result": rec.result }));
     }
-    // pending / unknown: look at the remote.
-    let unknown = |why: &str| Reply::Ok(json!({ "state": "unknown", "result": { "reason": why } }));
+    let unknown = |why: &str| Ok(json!({ "state": "unknown", "result": { "reason": why } }));
     let host = match ctx.host(Some(rec.host.as_str()).filter(|h| !h.is_empty())) {
         Ok(h) => h,
         Err(e) => return unknown(&e.message),
@@ -837,19 +789,22 @@ fn reconcile(ctx: &Ctx, p: &Value) -> Reply {
         "workspace.remove" => probe_remove(ctx, &host, &rec.params),
         _ => return unknown("effect method has no remote probe"),
     };
-    let (state, result) = match probed {
-        Ok(v) => v,
+    let result = match probed {
+        Ok(Some(result)) => result,
+        // A detached job can still be working after the RPC process exited.
+        // A snapshot of its original state does not prove it will stay there.
+        Ok(None) => return unknown("remote effect is not visible and may still be running"),
         Err(e) => return unknown(&e.into_error().message),
     };
     let settled = Record {
-        state: state.to_string(),
+        state: "applied".to_string(),
         result: result.clone(),
         ..rec
     };
     if let Err(e) = ledger.write(id, &settled) {
         eprintln!("mu3-plugin-mule: {}", e.message);
     }
-    Reply::Ok(json!({ "state": state, "result": result }))
+    Ok(json!({ "state": "applied", "result": result }))
 }
 
 // ---------------------------------------------------------------------------
@@ -890,11 +845,8 @@ fn host_info(ctx: &Ctx, host: &Host) -> Result<(Value, Duration), Remote> {
     Ok((row, elapsed))
 }
 
-fn host_status(ctx: &Ctx, p: &Value) -> Reply {
-    let host = match req_str(p, "host_ref").and_then(|h| ctx.host(Some(h))) {
-        Ok(h) => h,
-        Err(e) => return e.into(),
-    };
+fn host_status(ctx: &Ctx, p: &Value) -> Res<Value> {
+    let host = ctx.host(Some(req_str(p, "host_ref")?))?;
     let meta = |row: &Value| {
         json!({
             "host": host.name,
@@ -922,38 +874,35 @@ fn host_status(ctx: &Ctx, p: &Value) -> Reply {
                 (Some(_), _, _) => "degraded",
                 _ => "unknown",
             };
-            Reply::Ok(json!({ "state": state, "meta": meta(&row) }))
+            Ok(json!({ "state": state, "meta": meta(&row) }))
         }
         Err(Remote::Definite(e) | Remote::Uncertain(e)) if e.code != SERVER_ERROR => {
             // Could not even ask: a network or auth failure is the host's state.
-            Reply::Ok(json!({
+            Ok(json!({
                 "state": "degraded",
                 "meta": { "host": host.name, "target": host.target, "error": e.message, "kind": e.data["kind"] },
             }))
         }
-        Err(e) => Reply::Ok(json!({
+        Err(e) => Ok(json!({
             "state": "unknown",
             "meta": { "host": host.name, "target": host.target, "error": e.into_error().message },
         })),
     }
 }
 
-fn link_check(ctx: &Ctx, p: &Value) -> Reply {
-    let host = match req_str(p, "host_ref").and_then(|h| ctx.host(Some(h))) {
-        Ok(h) => h,
-        Err(e) => return e.into(),
-    };
+fn link_check(ctx: &Ctx, p: &Value) -> Res<Value> {
+    let host = ctx.host(Some(req_str(p, "host_ref")?))?;
     match host_info(ctx, &host) {
         Ok((row, elapsed)) => {
             let ms = elapsed.as_secs_f64() * 1000.0;
             match row["master"].as_bool() {
-                Some(true) => Reply::Ok(json!({
+                Some(true) => Ok(json!({
                     "ok": true,
                     "latency_ms": ms,
                     "detail": format!("mule {}: master up, tmux {}", host.name,
                         match row["tmux"].as_bool() { Some(true) => "runs", Some(false) => "NOT runnable", None => "unchecked" }),
                 })),
-                _ => Reply::Ok(json!({
+                _ => Ok(json!({
                     "ok": false,
                     "latency_ms": ms,
                     "detail": row["remedy"].as_str().filter(|r| !r.is_empty())
@@ -963,7 +912,7 @@ fn link_check(ctx: &Ctx, p: &Value) -> Reply {
         }
         Err(e) => {
             let e = e.into_error();
-            Reply::Ok(json!({ "ok": false, "latency_ms": null, "detail": e.message }))
+            Ok(json!({ "ok": false, "latency_ms": null, "detail": e.message }))
         }
     }
 }
@@ -1026,228 +975,220 @@ fn local_git_error(what: &str, e: impl std::fmt::Display) -> RpcError {
     RpcError::new(SERVER_ERROR, format!("{what}: {e}")).kind("local_git")
 }
 
-fn link_fetch(ctx: &Ctx, p: &Value) -> Reply {
-    let go = || -> Res<Value> {
-        let host = ctx.host(Some(req_str(p, "host_ref")?))?;
-        let remote_repo = req_str(p, "remote_repo")?;
-        let local_repo = req_str(p, "local_repo")?;
-        let rev = req_str(p, "rev")?;
-        let target_ref = req_str(p, "target_ref")?;
-        let expected = req_str(p, "expected_sha")?;
-        if !valid_sha(expected) {
-            return Err(RpcError::invalid(
-                "'expected_sha' must be a full lowercase hex object id",
-            ));
+fn link_fetch(ctx: &Ctx, p: &Value) -> Res<Value> {
+    let host = ctx.host(Some(req_str(p, "host_ref")?))?;
+    let remote_repo = req_str(p, "remote_repo")?;
+    let local_repo = req_str(p, "local_repo")?;
+    let rev = req_str(p, "rev")?;
+    let target_ref = req_str(p, "target_ref")?;
+    let expected = req_str(p, "expected_sha")?;
+    if !valid_sha(expected) {
+        return Err(RpcError::invalid(
+            "'expected_sha' must be a full lowercase hex object id",
+        ));
+    }
+    // mu3 pins fetched work under refs/mu3/<run_id>; refuse to write
+    // anywhere else (a branch, a tag, HEAD).
+    let ref_ok = target_ref
+        .strip_prefix("refs/mu3/")
+        .is_some_and(valid_branch);
+    if !ref_ok {
+        return Err(RpcError::invalid("'target_ref' must be refs/mu3/<name>"));
+    }
+    if rev.starts_with('-') || rev.contains(['\0', '\n']) {
+        return Err(RpcError::invalid("'rev' must be a revision, not an option"));
+    }
+    let lg = |args: &[&str], stdin| {
+        lgit(local_repo, args, stdin).map_err(|e| local_git_error("cannot run git", e))
+    };
+    let (code, _, _) = lg(&["rev-parse", "--git-dir"], None)?;
+    if code != 0 {
+        return Err(RpcError::new(
+            NOT_FOUND,
+            format!("local repo {local_repo} is not a git repository"),
+        )
+        .kind("local_repo"));
+    }
+    let probe = format!("{expected}^{{commit}}");
+    let have_local = lg(&["cat-file", "-e", &probe], None)?.0 == 0;
+    let tips = {
+        let (_, out, _) = lg(
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(objecttype)",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+                "refs/mu3",
+            ],
+            None,
+        )?;
+        let mut seen = std::collections::BTreeSet::new();
+        String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| l.strip_suffix(" commit"))
+            .filter(|s| valid_sha(s))
+            .filter(|s| seen.insert(s.to_string()))
+            .take(MAX_HAVES)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let src = script(
+        &[
+            ("repo", remote_repo),
+            ("rev", rev),
+            ("expected", expected),
+            ("have_local", if have_local { "1" } else { "0" }),
+            ("haves", &tips),
+        ],
+        FETCH_BODY,
+    )?;
+    let ran = ctx
+        .exec(&host, None, &src, 240, MAX_PACK_OUTPUT)
+        .map_err(Remote::into_error)?;
+    let text_end = ran.stdout.windows(5).position(|w| w == b"b64:\n");
+    let head_bytes = &ran.stdout[..text_end.unwrap_or(ran.stdout.len())];
+    let kv = parse_kv(&String::from_utf8_lossy(head_bytes));
+    match ran.code {
+        Some(0) if !ran.partial => {}
+        Some(0 | 7) if ran.partial => {
+            return Err(RpcError::new(
+                SERVER_ERROR,
+                "the pack exceeded mule's max_log_bytes; fetch an older commit first or raise it",
+            )
+            .kind("too_large"));
         }
-        // mu3 pins fetched work under refs/mu3/<run_id>; refuse to write
-        // anywhere else (a branch, a tag, HEAD).
-        let ref_ok = target_ref
-            .strip_prefix("refs/mu3/")
-            .is_some_and(|rest| !rest.is_empty() && valid_branch(rest) && !rest.ends_with(".lock"));
-        if !ref_ok {
-            return Err(RpcError::invalid("'target_ref' must be refs/mu3/<name>"));
-        }
-        if rev.starts_with('-') || rev.contains(['\0', '\n']) {
-            return Err(RpcError::invalid("'rev' must be a revision, not an option"));
-        }
-        let lg = |args: &[&str], stdin| {
-            lgit(local_repo, args, stdin).map_err(|e| local_git_error("cannot run git", e))
-        };
-        let (code, _, _) = lg(&["rev-parse", "--git-dir"], None)?;
-        if code != 0 {
+        Some(X_NO_REPO) => {
             return Err(RpcError::new(
                 NOT_FOUND,
-                format!("local repo {local_repo} is not a git repository"),
+                format!("remote repo {remote_repo} not found on {}", host.name),
             )
-            .kind("local_repo"));
+            .kind("remote_repo"));
         }
-        let probe = format!("{expected}^{{commit}}");
-        let have_local = lg(&["cat-file", "-e", &probe], None)?.0 == 0;
-        let tips = {
-            let (_, out, _) = lg(
-                &[
-                    "for-each-ref",
-                    "--format=%(objectname) %(objecttype)",
-                    "refs/heads",
-                    "refs/remotes",
-                    "refs/tags",
-                    "refs/mu3",
-                ],
-                None,
-            )?;
-            let mut seen = std::collections::BTreeSet::new();
-            String::from_utf8_lossy(&out)
-                .lines()
-                .filter_map(|l| l.strip_suffix(" commit"))
-                .filter(|s| valid_sha(s))
-                .filter(|s| seen.insert(s.to_string()))
-                .take(MAX_HAVES)
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let src = script(
-            &[
-                ("repo", remote_repo),
-                ("rev", rev),
-                ("expected", expected),
-                ("have_local", if have_local { "1" } else { "0" }),
-                ("haves", &tips),
-            ],
-            FETCH_BODY,
-        )?;
-        let ran = ctx
-            .exec(&host, None, &src, 240, MAX_PACK_OUTPUT)
-            .map_err(Remote::into_error)?;
-        let text_end = ran.stdout.windows(5).position(|w| w == b"b64:\n");
-        let head_bytes = &ran.stdout[..text_end.unwrap_or(ran.stdout.len())];
-        let kv = parse_kv(&String::from_utf8_lossy(head_bytes));
-        match ran.code {
-            Some(0) if !ran.partial => {}
-            Some(0 | 7) if ran.partial => {
-                return Err(RpcError::new(
-                    SERVER_ERROR,
-                    "the pack exceeded mule's max_log_bytes; fetch an older commit first or raise it",
-                )
-                .kind("too_large"));
-            }
-            Some(X_NO_REPO) => {
-                return Err(RpcError::new(
-                    NOT_FOUND,
-                    format!("remote repo {remote_repo} not found on {}", host.name),
-                )
-                .kind("remote_repo"));
-            }
-            Some(X_NO_REV) => {
-                return Err(RpcError::new(
-                    NOT_FOUND,
-                    format!("rev {rev} not found in {remote_repo} on {}", host.name),
-                )
-                .kind("rev"));
-            }
-            Some(X_MISMATCH) => {
-                return Err(RpcError::new(
-                    SERVER_ERROR,
-                    format!(
-                        "rev {rev} resolves to {} on {}, expected {expected}",
-                        kv.get("resolved").map_or("?", String::as_str),
-                        host.name
-                    ),
-                )
-                .data(json!({ "kind": "sha_mismatch", "resolved": kv.get("resolved"), "expected": expected })));
-            }
-            _ => return Err(exit_error("remote fetch", &ran).into_error()),
+        Some(X_NO_REV) => {
+            return Err(RpcError::new(
+                NOT_FOUND,
+                format!("rev {rev} not found in {remote_repo} on {}", host.name),
+            )
+            .kind("rev"));
         }
-        if kv.get("sha").map(String::as_str) != Some(expected) {
-            return Err(
-                RpcError::new(SERVER_ERROR, "remote reply did not carry the expected sha")
-                    .kind("bad_reply"),
-            );
+        Some(X_MISMATCH) => {
+            return Err(RpcError::new(
+                SERVER_ERROR,
+                format!(
+                    "rev {rev} resolves to {} on {}, expected {expected}",
+                    kv.get("resolved").map_or("?", String::as_str),
+                    host.name
+                ),
+            )
+            .data(json!({ "kind": "sha_mismatch", "resolved": kv.get("resolved"), "expected": expected })));
         }
-        if let Some(start) =
-            text_end.filter(|_| kv.get("pack").map(String::as_str) == Some("base64"))
-        {
-            let b64: Vec<u8> = ran.stdout[start + 5..]
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            let pack = base64::engine::general_purpose::STANDARD
-                .decode(&b64)
-                .map_err(|e| {
-                    RpcError::new(SERVER_ERROR, format!("bad pack encoding: {e}")).kind("bad_pack")
-                })?;
-            let (code, _, err) = lg(&["index-pack", "--stdin"], Some(pack))?;
-            if code != 0 {
-                return Err(RpcError::new(
-                    SERVER_ERROR,
-                    format!("git index-pack failed: {}", first_line(&err)),
-                )
-                .kind("bad_pack"));
-            }
-        }
-        // Connectivity: everything `expected` needs must now be present.
-        let mut walk = vec!["rev-list", "--objects", "--quiet", expected];
-        let local_tips: Vec<&str> = tips.split(' ').filter(|s| !s.is_empty()).collect();
-        if !local_tips.is_empty() {
-            walk.push("--not");
-            walk.extend(local_tips.iter().copied());
-        }
-        let (code, _, err) = lg(&walk, None)?;
+        _ => return Err(exit_error("remote fetch", &ran).into_error()),
+    }
+    if kv.get("sha").map(String::as_str) != Some(expected) {
+        return Err(
+            RpcError::new(SERVER_ERROR, "remote reply did not carry the expected sha")
+                .kind("bad_reply"),
+        );
+    }
+    if let Some(start) = text_end.filter(|_| kv.get("pack").map(String::as_str) == Some("base64")) {
+        let b64: Vec<u8> = ran.stdout[start + 5..]
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let pack = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .map_err(|e| {
+                RpcError::new(SERVER_ERROR, format!("bad pack encoding: {e}")).kind("bad_pack")
+            })?;
+        let (code, _, err) = lg(&["index-pack", "--stdin"], Some(pack))?;
         if code != 0 {
             return Err(RpcError::new(
                 SERVER_ERROR,
-                format!("fetched history is incomplete: {}", first_line(&err)),
+                format!("git index-pack failed: {}", first_line(&err)),
             )
-            .kind("incomplete"));
+            .kind("bad_pack"));
         }
-        let (code, _, err) = lg(&["update-ref", target_ref, expected], None)?;
-        if code != 0 {
-            return Err(local_git_error("git update-ref failed", first_line(&err)));
-        }
-        let verify = format!("{target_ref}^{{commit}}");
-        let (code, out, _) = lg(&["rev-parse", "--verify", &verify], None)?;
-        let got = String::from_utf8_lossy(&out).trim().to_string();
-        if code != 0 || got != expected {
-            return Err(RpcError::new(
-                SERVER_ERROR,
-                format!("{target_ref} is {got}, expected {expected}"),
-            )
-            .kind("sha_mismatch"));
-        }
-        Ok(json!({ "fetched_sha": got }))
-    };
-    go().map_or_else(Reply::Err, Reply::Ok)
+    }
+    // Connectivity: everything `expected` needs must now be present.
+    let mut walk = vec!["rev-list", "--objects", "--quiet", expected];
+    let local_tips: Vec<&str> = tips.split(' ').filter(|s| !s.is_empty()).collect();
+    if !local_tips.is_empty() {
+        walk.push("--not");
+        walk.extend(local_tips.iter().copied());
+    }
+    let (code, _, err) = lg(&walk, None)?;
+    if code != 0 {
+        return Err(RpcError::new(
+            SERVER_ERROR,
+            format!("fetched history is incomplete: {}", first_line(&err)),
+        )
+        .kind("incomplete"));
+    }
+    let (code, _, err) = lg(&["update-ref", target_ref, expected], None)?;
+    if code != 0 {
+        return Err(local_git_error("git update-ref failed", first_line(&err)));
+    }
+    let verify = format!("{target_ref}^{{commit}}");
+    let (code, out, _) = lg(&["rev-parse", "--verify", &verify], None)?;
+    let got = String::from_utf8_lossy(&out).trim().to_string();
+    if code != 0 || got != expected {
+        return Err(RpcError::new(
+            SERVER_ERROR,
+            format!("{target_ref} is {got}, expected {expected}"),
+        )
+        .kind("sha_mismatch"));
+    }
+    Ok(json!({ "fetched_sha": got }))
 }
 
 // ---------------------------------------------------------------------------
 // Methods: workspace
 // ---------------------------------------------------------------------------
 
-fn workspace_status(ctx: &Ctx, p: &Value) -> Reply {
-    let go = || -> Res<Value> {
-        let host = ctx.host(opt_str(p, "host_ref")?)?;
-        let path = req_str(p, "path")?;
-        let src = script(&[("path", path)], STATUS_BODY)?;
-        let ran = ctx
-            .exec(&host, None, &src, 20, MAX_OUTPUT)
-            .map_err(Remote::into_error)?;
-        match ran.code {
-            Some(0) if !ran.partial => {}
-            Some(X_GONE) => {
-                return Err(RpcError::new(
-                    WORKTREE_GONE,
-                    format!("no worktree at {path} on {}", host.name),
-                )
-                .data(json!({ "path": path, "host_ref": host.name })));
-            }
-            _ => return Err(exit_error("workspace status", &ran).into_error()),
+fn workspace_status(ctx: &Ctx, p: &Value) -> Res<Value> {
+    let host = ctx.host(opt_str(p, "host_ref")?)?;
+    let path = req_str(p, "path")?;
+    let src = script(&[("path", path)], STATUS_BODY)?;
+    let ran = ctx
+        .exec(&host, None, &src, 20, MAX_OUTPUT)
+        .map_err(Remote::into_error)?;
+    match ran.code {
+        Some(0) if !ran.partial => {}
+        Some(X_GONE) => {
+            return Err(RpcError::new(
+                WORKTREE_GONE,
+                format!("no worktree at {path} on {}", host.name),
+            )
+            .data(json!({ "path": path, "host_ref": host.name })));
         }
-        let kv = parse_kv(&String::from_utf8_lossy(&ran.stdout));
-        let bad =
-            || RpcError::new(SERVER_ERROR, "workspace status reply is malformed").kind("bad_reply");
-        let head = kv.get("head").filter(|h| valid_sha(h)).ok_or_else(bad)?;
-        let branch = kv.get("branch").filter(|b| !b.is_empty());
-        // `dirty` is always an explicit boolean: an omitted value must never
-        // read as clean.
-        let dirty = match kv.get("dirty").map(String::as_str) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => return Err(bad()),
-        };
-        let untracked: u64 = kv
-            .get("untracked")
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(bad)?;
-        Ok(json!({
-            "head_sha": head,
-            "branch": branch,
-            "detached": branch.is_none(),
-            "dirty": dirty,
-            "untracked_count": untracked,
-            "observed_at": kv.get("observed_at").cloned().unwrap_or_else(now_iso),
-        }))
+        _ => return Err(exit_error("workspace status", &ran).into_error()),
+    }
+    let kv = parse_kv(&String::from_utf8_lossy(&ran.stdout));
+    let bad =
+        || RpcError::new(SERVER_ERROR, "workspace status reply is malformed").kind("bad_reply");
+    let head = kv.get("head").filter(|h| valid_sha(h)).ok_or_else(bad)?;
+    let branch = kv.get("branch").filter(|b| !b.is_empty());
+    // `dirty` is always an explicit boolean: an omitted value must never
+    // read as clean.
+    let dirty = match kv.get("dirty").map(String::as_str) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => return Err(bad()),
     };
-    go().map_or_else(Reply::Err, Reply::Ok)
+    let untracked: u64 = kv
+        .get("untracked")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(bad)?;
+    Ok(json!({
+        "head_sha": head,
+        "branch": branch,
+        "detached": branch.is_none(),
+        "dirty": dirty,
+        "untracked_count": untracked,
+        "observed_at": kv.get("observed_at").cloned().unwrap_or_else(now_iso),
+    }))
 }
 
 struct PrepareInputs {
@@ -1293,25 +1234,23 @@ fn probe_prepare(
     host: &Host,
     effect_id: &str,
     params: &Value,
-) -> Result<(&'static str, Value), Remote> {
+) -> Result<Option<Value>, Remote> {
     let inputs = prepare_inputs(params, effect_id).map_err(Remote::Definite)?;
     let src = prepare_script(&inputs, effect_id, "check").map_err(Remote::Definite)?;
     let ran = ctx.exec(host, None, &src, 20, MAX_OUTPUT)?;
-    if ran.code != Some(0) {
+    if ran.code != Some(0) || ran.partial {
         return Err(exit_error("prepare probe", &ran));
     }
     let kv = parse_kv(&String::from_utf8_lossy(&ran.stdout));
-    Ok(match kv.get("exists").map(String::as_str) {
-        Some("1") => ("applied", prepare_result(&kv, &inputs.base)),
-        _ => ("not_applied", json!({})),
-    })
+    Ok((kv.get("exists").map(String::as_str) == Some("1"))
+        .then(|| prepare_result(&kv, &inputs.base)))
 }
 
 fn prepare_result(kv: &HashMap<String, String>, base: &str) -> Value {
     json!({ "path": kv.get("path"), "branch": kv.get("branch"), "base_sha": base })
 }
 
-fn probe_remove(ctx: &Ctx, host: &Host, params: &Value) -> Result<(&'static str, Value), Remote> {
+fn probe_remove(ctx: &Ctx, host: &Host, params: &Value) -> Result<Option<Value>, Remote> {
     let path = req_str(params, "path").map_err(Remote::Definite)?;
     let src = script(
         &[("path", path), ("mode", "check"), ("force", "0")],
@@ -1319,14 +1258,11 @@ fn probe_remove(ctx: &Ctx, host: &Host, params: &Value) -> Result<(&'static str,
     )
     .map_err(Remote::Definite)?;
     let ran = ctx.exec(host, None, &src, 20, MAX_OUTPUT)?;
-    if ran.code != Some(0) {
+    if ran.code != Some(0) || ran.partial {
         return Err(exit_error("remove probe", &ran));
     }
     let kv = parse_kv(&String::from_utf8_lossy(&ran.stdout));
-    Ok(match kv.get("exists").map(String::as_str) {
-        Some("0") => ("applied", json!({ "removed": true })),
-        _ => ("not_applied", json!({})),
-    })
+    Ok((kv.get("exists").map(String::as_str) == Some("0")).then(|| json!({ "removed": true })))
 }
 
 /// The idempotency envelope of a mutating method: validate, consult the
@@ -1336,76 +1272,66 @@ fn mutate(
     method: &str,
     p: &Value,
     step: impl FnOnce(&Host, &str) -> Result<Value, Remote>,
-) -> Reply {
-    let go = || -> Result<Reply, RpcError> {
-        let effect_id = require_effect_id(p)?;
-        let host = ctx.host(opt_str(p, "host_ref")?)?;
-        let mut params = p.as_object().cloned().unwrap_or_default();
-        params.remove("effect_id");
-        let params = Value::Object(params);
-        let ledger = ctx.ledger()?;
-        if let Some(prev) = ledger.read(effect_id)? {
-            // A definite failure changed nothing, so a retry may differ (e.g.
-            // add `force`); any other record may describe real remote state.
-            if prev.method != method || (prev.params != params && prev.state != "not_applied") {
-                return Err(RpcError::invalid(format!(
-                    "effect_id {effect_id} was already used for a different {} request",
-                    prev.method
-                ))
-                .kind("effect_id_reused"));
-            }
-            if prev.state == "applied" {
-                return Ok(Reply::Ok(prev.result));
-            }
+) -> Res<Reply> {
+    let effect_id = require_effect_id(p)?;
+    let host = ctx.host(opt_str(p, "host_ref")?)?;
+    let mut params = p.as_object().cloned().unwrap_or_default();
+    params.remove("effect_id");
+    let params = Value::Object(params);
+    let ledger = ctx.ledger()?;
+    if let Some(prev) = ledger.read(effect_id)? {
+        // A definite failure changed nothing, so a retry may differ (e.g.
+        // add `force`); any other record may describe real remote state.
+        if prev.method != method || (prev.params != params && prev.state != "not_applied") {
+            return Err(RpcError::invalid(format!(
+                "effect_id {effect_id} was already used for a different {} request",
+                prev.method
+            ))
+            .kind("effect_id_reused"));
         }
-        let mut rec = Record {
-            method: method.to_string(),
-            state: "pending".into(),
-            host: host.name.clone(),
-            params,
-            result: Value::Null,
-        };
-        ledger.write(effect_id, &rec)?; // write-ahead: before any remote change
-        Ok(match step(&host, effect_id) {
-            Ok(result) => {
-                rec.state = "applied".into();
-                rec.result = result.clone();
-                if let Err(e) = ledger.write(effect_id, &rec) {
-                    // It happened; `effect.reconcile` can still prove it.
-                    eprintln!("mu3-plugin-mule: {}", e.message);
-                }
-                Reply::Ok(result)
-            }
-            Err(Remote::Definite(e)) => {
-                rec.state = "not_applied".into();
-                rec.result = json!({ "error": e.message });
-                let _ = ledger.write(effect_id, &rec);
-                Reply::Err(e)
-            }
-            Err(Remote::Uncertain(e)) => {
-                rec.state = "unknown".into();
-                rec.result = json!({ "error": e.message });
-                let _ = ledger.write(effect_id, &rec);
-                Reply::Crash(format!(
-                    "{method} outcome unknown for effect {effect_id}: {} (code {}); run `mu3 effect reconcile`",
-                    e.message, e.code
-                ))
-            }
-        })
+        if prev.state == "applied" {
+            return Ok(Reply::Ok(prev.result));
+        }
+    }
+    let mut rec = Record {
+        method: method.to_string(),
+        state: "pending".into(),
+        host: host.name.clone(),
+        params,
+        result: Value::Null,
     };
-    go().unwrap_or_else(Reply::Err)
+    ledger.write(effect_id, &rec)?; // write-ahead: before any remote change
+    match step(&host, effect_id) {
+        Ok(result) => {
+            rec.state = "applied".into();
+            rec.result = result.clone();
+            if let Err(e) = ledger.write(effect_id, &rec) {
+                // It happened; `effect.reconcile` can still prove it.
+                eprintln!("mu3-plugin-mule: {}", e.message);
+            }
+            Ok(Reply::Ok(result))
+        }
+        Err(Remote::Definite(e)) => {
+            rec.state = "not_applied".into();
+            rec.result = json!({ "error": e.message });
+            let _ = ledger.write(effect_id, &rec);
+            Err(e)
+        }
+        Err(Remote::Uncertain(e)) => {
+            rec.state = "unknown".into();
+            rec.result = json!({ "error": e.message });
+            let _ = ledger.write(effect_id, &rec);
+            Ok(Reply::Crash(format!(
+                "{method} outcome unknown for effect {effect_id}: {} (code {}); run `mu3 effect reconcile`",
+                e.message, e.code
+            )))
+        }
+    }
 }
 
-fn workspace_prepare(ctx: &Ctx, p: &Value) -> Reply {
+fn workspace_prepare(ctx: &Ctx, p: &Value) -> Res<Reply> {
     // Validate before the ledger sees it: a malformed request is no effect.
-    let id = match require_effect_id(p) {
-        Ok(id) => id,
-        Err(e) => return e.into(),
-    };
-    let inputs = match prepare_inputs(p, id) {
-        Ok(i) => i,
-        Err(e) => return e.into(),
-    };
+    let inputs = prepare_inputs(p, require_effect_id(p)?)?;
     mutate(ctx, "workspace.prepare", p, |host, effect_id| {
         let src = prepare_script(&inputs, effect_id, "create").map_err(Remote::Definite)?;
         let ran = ctx.exec(host, None, &src, 240, MAX_OUTPUT)?;
@@ -1470,15 +1396,12 @@ fn workspace_prepare(ctx: &Ctx, p: &Value) -> Reply {
     })
 }
 
-fn workspace_remove(ctx: &Ctx, p: &Value) -> Reply {
-    let path = match req_str(p, "path") {
-        Ok(p) => p,
-        Err(e) => return e.into(),
-    };
+fn workspace_remove(ctx: &Ctx, p: &Value) -> Res<Reply> {
+    let path = req_str(p, "path")?;
     let force = match p.get("force") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return RpcError::invalid("'force' must be a boolean").into(),
+        Some(_) => return Err(RpcError::invalid("'force' must be a boolean")),
     };
     mutate(ctx, "workspace.remove", p, |host, _| {
         let src = script(
@@ -1490,7 +1413,7 @@ fn workspace_remove(ctx: &Ctx, p: &Value) -> Reply {
             REMOVE_BODY,
         )
         .map_err(Remote::Definite)?;
-        let ran = ctx.exec(host, None, &src, 60, MAX_OUTPUT)?;
+        let ran = ctx.exec(host, None, &src, REMOVE_REMOTE_SECS, MAX_OUTPUT)?;
         match ran.code {
             Some(0) if !ran.partial => {}
             Some(X_REFUSED) => {
@@ -1514,7 +1437,11 @@ fn workspace_remove(ctx: &Ctx, p: &Value) -> Reply {
                     .kind("remove_failed"),
                 ));
             }
-            _ => return Err(exit_error("workspace remove", &ran)),
+            _ => {
+                return Err(Remote::Uncertain(
+                    exit_error("workspace remove", &ran).into_error(),
+                ));
+            }
         }
         let kv = parse_kv(&String::from_utf8_lossy(&ran.stdout));
         if kv.get("exists").map(String::as_str) != Some("0") {
@@ -1532,21 +1459,21 @@ fn workspace_remove(ctx: &Ctx, p: &Value) -> Reply {
 // ---------------------------------------------------------------------------
 
 fn handle(ctx: &Ctx, method: &str, params: &Value) -> Reply {
-    match method {
-        "plugin.hello" => Reply::Ok(hello()),
-        "effect.reconcile" => reconcile(ctx, params),
-        "host.status" => host_status(ctx, params),
-        "link.check" => link_check(ctx, params),
-        "link.fetch" => link_fetch(ctx, params),
+    let result = match method {
+        "plugin.hello" => Ok(Reply::Ok(hello())),
+        "effect.reconcile" => reconcile(ctx, params).map(Reply::Ok),
+        "host.status" => host_status(ctx, params).map(Reply::Ok),
+        "link.check" => link_check(ctx, params).map(Reply::Ok),
+        "link.fetch" => link_fetch(ctx, params).map(Reply::Ok),
         "workspace.prepare" => workspace_prepare(ctx, params),
-        "workspace.status" => workspace_status(ctx, params),
+        "workspace.status" => workspace_status(ctx, params).map(Reply::Ok),
         "workspace.remove" => workspace_remove(ctx, params),
-        m => RpcError::new(
+        m => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("mu3-plugin-mule has no method {m}"),
-        )
-        .into(),
-    }
+        )),
+    };
+    result.unwrap_or_else(Reply::Err)
 }
 
 fn error_line(id: &Value, e: &RpcError) -> Value {
@@ -1605,7 +1532,6 @@ fn main() {
     let mut ctx = Ctx {
         mule: None,
         config: None,
-        ledger: None,
     };
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
@@ -1653,7 +1579,6 @@ mod tests {
         Ctx {
             mule: None,
             config: Some(dir.join("none.toml")),
-            ledger: Some(dir.join("fx")),
         }
     }
 

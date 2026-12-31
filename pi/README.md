@@ -48,7 +48,7 @@ Direct `mu` commands in `bash` or `!` are refused before dispatch; use
 does not parse shell programs or extract and run parts of them locally.
 A session marked `MU_ORCHESTRATOR` cannot use remote workspace mode.
 
-The `WorkspaceOps` seam (bounded read, stat and write; detached exec and
+The `WorkspaceOps` seam (bounded reads and writes, plus detached exec and
 poll) lets a different link implement it without changing tool placement.
 The serve backend keeps one `mule serve --stdio` child per session and
 sends each file op as it comes; serve batches whatever arrives while a
@@ -65,8 +65,8 @@ mode itself, set before the rename, so a 0600 file is never published
 wider. A serve write replaces the inode, so a
 hard link to the old file keeps the old content.
 
-The exec backend groups bounded file reads/stats within a 5 ms window. Members run concurrently; one bounded batch result
-is collected and checked before decoding results. A transport failure or
+The exec backend groups bounded file reads within a 5 ms window. Members run
+concurrently. The backend checks the batch result before decoding each reply. A transport failure or
 incomplete frame fails affected calls without replay. Cancelling a queued
 read removes it; cancelling an in-flight read discards its reply without
 stopping peers. Only read-only operations can be in such a batch. Writes

@@ -167,7 +167,6 @@ export class MuleServeBackend implements WorkspaceOps {
 			if (reply.kind === "timeout" || reply.kind === "bad_request") return undefined;
 			if (reply.kind || reply.rc !== 0) throw new Error(`Cannot read remote file: ${path}${detail(reply)}`);
 			const data = Buffer.from(reply.stdout_b64, "base64");
-			if (size + data.length > MAX_FILE_BYTES) break;
 			if (typeof reply.eof !== "boolean" || reply.truncated || data.length > RANGE_BYTES || (!reply.eof && data.length !== RANGE_BYTES)) throw new Error(`Incomplete remote read: ${path}`);
 			// The reply before this one saw a byte here: the file was cut since,
 			// and what was read so far is not its content.
@@ -189,12 +188,6 @@ export class MuleServeBackend implements WorkspaceOps {
 		if (reply.kind || reply.rc !== 0 || !mode) throw new Error(`Cannot stat remote path: ${path}${detail(reply)}`);
 		const type = parseInt(mode[1], 16) & 0o170000;
 		return type === 0o100000 ? "file" : type === 0o040000 ? "directory" : type === 0o120000 ? "symlink" : "other";
-	}
-
-	async stat(path: string, signal?: AbortSignal): Promise<FileKind> {
-		const kind = await this.#lstat(path, signal);
-		if (kind === "symlink" || kind === "unknown") return this.jobs.stat(path, signal);
-		return kind === "not_directory" ? "missing" : kind;
 	}
 
 	async write(path: string, data: Buffer, signal?: AbortSignal) {

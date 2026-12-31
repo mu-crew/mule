@@ -245,7 +245,6 @@ fn run(
     let answer = match run_mule(ctx, snap, live, &args, Duration::from_secs(20), deadline) {
         Ok(Run::Cancelled) => return,
         Ok(Run::Expired) => return expired(&ctx.out, id),
-        Ok(Run::Done(r)) if r.cancelled => return,
         Ok(Run::Done(r)) if r.code == Some(3) && !r.timed_out => {
             // Every Check's args are `[verb, --host, name, ..]`.
             let host = &args[2];
