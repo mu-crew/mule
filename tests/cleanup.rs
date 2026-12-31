@@ -23,6 +23,7 @@ fn the_cleanup_child_gets_the_effective_config_quiet_host_and_the_id() {
         "dev",
         &id,
         None,
+        None,
     );
 
     assert_eq!(command.get_program(), "/opt/mule");
@@ -49,6 +50,7 @@ fn a_relative_config_is_made_absolute_so_the_child_reads_the_same_file() {
         "dev",
         &id,
         None,
+        None,
     );
 
     let config = Path::new(args(&command)[1]);
@@ -59,7 +61,7 @@ fn a_relative_config_is_made_absolute_so_the_child_reads_the_same_file() {
 #[test]
 fn no_config_flag_means_the_child_is_not_given_one() {
     let id: JobId = "abc123".parse().unwrap();
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None);
+    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, None);
 
     assert_eq!(
         args(&command),
@@ -78,7 +80,7 @@ fn a_lease_stop_retries_is_fenced_and_names_its_own_record() {
         failed_file: Some(record),
     };
 
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, Some(&retry));
+    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
 
     assert_eq!(
         args(&command),
@@ -107,7 +109,7 @@ fn an_exec_stop_retries_but_has_no_failed_file_and_no_fence() {
         failed_file: None,
     };
 
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, Some(&retry));
+    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
 
     assert_eq!(
         args(&command),
@@ -132,7 +134,7 @@ fn a_relative_failed_file_is_made_absolute() {
         failed_file: Some(Path::new("w.job.abc123.stop-failed")),
     };
 
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, Some(&retry));
+    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
 
     let path = Path::new(*args(&command).last().unwrap());
     assert!(path.is_absolute(), "{path:?}");
@@ -143,7 +145,7 @@ fn the_program_is_this_executable_and_never_a_path_lookup() {
     let id: JobId = "abc123".parse().unwrap();
     let exe = std::env::current_exe().unwrap();
 
-    let command = rm_command(&exe, None, "dev", &id, None);
+    let command = rm_command(&exe, None, "dev", &id, None, None);
 
     assert!(Path::new(command.get_program()).is_absolute());
     assert_ne!(command.get_program(), "mule");

@@ -2684,8 +2684,13 @@ impl Drop for Lease {
     }
 }
 
-fn record_dir(sshd: &Sshd) -> PathBuf {
-    sshd.state_root.join("mule/forwards/live")
+/// The one master's forward records, once it has any.
+fn record_dir(sshd: &Sshd) -> Option<PathBuf> {
+    std::fs::read_dir(sshd.state_root.join("mule/sockets"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "forwards"))
 }
 
 /// Wait for a lease's first forward: its record written and LOCAL accepting.
@@ -2704,7 +2709,8 @@ fn wait_forwarded(sshd: &Sshd, local: &std::path::Path) {
 }
 
 fn records(sshd: &Sshd) -> usize {
-    std::fs::read_dir(record_dir(sshd))
+    record_dir(sshd)
+        .and_then(|dir| std::fs::read_dir(dir).ok())
         .map(|dir| {
             dir.filter_map(Result::ok)
                 .filter(|e| e.path().extension().is_none())
@@ -2842,14 +2848,9 @@ fn a_lease_exits_three_only_at_startup_without_a_master() {
     assert_eq!(code, Some(3), "{stderr}");
     assert!(stderr.contains("ssh -MNf"), "{stderr}");
     assert!(std::fs::read_to_string(out).unwrap().is_empty());
-    // Named before the dispatch was refused; `rm` of it is a no-op.
-    let id = std::fs::read_to_string(&job_file).unwrap();
+    // No host claimed an id for it, so there is none to hand anyone.
+    assert!(!job_file.exists());
     assert!(job_ids(&sshd).is_empty());
-    let _master = sshd.open_master(&sshd.socket);
-    assert_eq!(
-        sshd.mule(&config, &["rm", id.trim()]).status.code(),
-        Some(0)
-    );
 }
 
 #[test]

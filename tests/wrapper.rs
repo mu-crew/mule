@@ -214,7 +214,7 @@ fn watchdog_writes_124_only_when_rc_is_absent() {
         },
     );
     let watch = script
-        .split_once("watch-abc123")
+        .split_once("new-session -d -s watch-abc123")
         .expect("capped jobs start a watch session")
         .1;
     let rest = watch

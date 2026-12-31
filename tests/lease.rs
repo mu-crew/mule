@@ -124,16 +124,18 @@ fn request() -> Request<'static> {
 
 // -- the job file ---------------------------------------------------------------
 
-/// Reads the job file at the instant the dispatch script runs.
+/// Reads the job file at the instant each script runs.
 struct SeesJobFile {
     fake: Fake,
     file: PathBuf,
-    seen: Mutex<Option<String>>,
+    /// One entry per call: the file as that call found it.
+    seen: Mutex<Vec<Option<String>>>,
 }
 
 impl Transport for SeesJobFile {
     fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
-        *self.seen.lock().unwrap() = std::fs::read_to_string(&self.file).ok();
+        let seen = std::fs::read_to_string(&self.file).ok();
+        self.seen.lock().unwrap().push(seen);
         self.fake.run_unlocked(host, script)
     }
     fn mux_op(&self, host: &Host, op: MuxOp) -> anyhow::Result<Output> {
@@ -142,7 +144,7 @@ impl Transport for SeesJobFile {
 }
 
 #[test]
-fn the_job_file_names_the_job_before_the_dispatch_runs() {
+fn the_job_file_names_the_job_after_its_claim_and_before_its_dispatch() {
     let dir = scratch();
     let file = dir.join("job");
     let t = SeesJobFile {
@@ -150,7 +152,7 @@ fn the_job_file_names_the_job_before_the_dispatch_runs() {
         file: file.clone(),
         seen: Mutex::default(),
     };
-    t.fake.push(Output::ok("1\n"));
+    t.fake.push(Output::ok("")).push(Output::ok("1\n"));
 
     let id = start(
         &t,
@@ -166,15 +168,19 @@ fn the_job_file_names_the_job_before_the_dispatch_runs() {
 
     let seen = t.seen.lock().unwrap().clone();
     assert_eq!(
-        seen.as_deref(),
-        Some(format!("{id}\n").as_str()),
-        "the id was on disk when the dispatch ran"
+        seen,
+        [None, Some(format!("{id}\n"))],
+        "not while the id may be another job's, but by when the dispatch ran"
     );
     let scripts = t.fake.scripts();
-    assert_eq!(scripts.len(), 1);
-    assert!(scripts[0].contains(&format!("mule-{id}")));
+    assert_eq!(scripts.len(), 2);
     assert!(
-        scripts[0].contains("echo tui >"),
+        scripts[0].contains("mkdir") && !scripts[0].contains("new-session"),
+        "the claim starts nothing"
+    );
+    assert!(scripts[1].contains(&format!("mule-{id}")));
+    assert!(
+        scripts[1].contains("echo tui >"),
         "dispatched exactly as run --tui"
     );
     use std::os::unix::fs::PermissionsExt;
@@ -195,19 +201,21 @@ fn a_job_file_that_cannot_be_written_dispatches_nothing() {
         &file,
         &scratch(),
         &request(),
-        &|_| panic!("nothing may be dispatched"),
+        &|_| {},
         &mut std::io::sink(),
     )
     .unwrap_err();
 
     assert!(format!("{error:#}").contains("job file"), "{error:#}");
     assert_eq!(mule::errors::exit_code(&error), 1);
-    assert!(fake.scripts().is_empty(), "no dispatch");
-    assert!(fake.mux_ops().is_empty(), "not even a master check");
+    let scripts = fake.scripts();
+    assert_eq!(scripts.len(), 2, "the claim, and its removal");
+    assert!(scripts.iter().all(|s| !s.contains("new-session")));
+    assert!(scripts[1].contains("rm -rf"), "{}", scripts[1]);
 }
 
 #[test]
-fn no_master_at_startup_is_exit_three_with_the_job_named_but_never_dispatched() {
+fn no_master_at_startup_is_exit_three_with_nothing_named() {
     let fake = Fake::no_master();
     let file = scratch().join("job");
 
@@ -228,10 +236,8 @@ fn no_master_at_startup_is_exit_three_with_the_job_named_but_never_dispatched() 
     ));
     assert_eq!(mule::errors::exit_code(&error), 3);
     assert!(fake.scripts().is_empty());
-    // Named anyway: `mule rm` of a never-dispatched id is a no-op, so the
-    // stop template stays safe to run.
-    let named = std::fs::read_to_string(&file).unwrap();
-    assert!(named.trim().parse::<JobId>().is_ok(), "{named:?}");
+    // No host has said the id is ours, so nobody may be told to stop it.
+    assert!(!file.exists());
 }
 
 #[test]

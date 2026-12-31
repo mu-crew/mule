@@ -31,9 +31,15 @@
 //! their forward: the wedge, made by mule itself (reproduced against a loopback
 //! sshd: 5 of 40 racing pairs both exited 0, and all 40 left the master wedged).
 //! So every mutation of one LOCAL -- `forward` and `unforward` -- runs under an
-//! exclusive per-(host, LOCAL) file lock ([`lock_local`]). It is deliberately
+//! exclusive per-(master, LOCAL) file lock ([`lock_local`]). It is deliberately
 //! *not* the session ticket lock: forwards are not sessions, and queueing them
 //! behind a held session would break the property they exist for.
+//!
+//! The table is the master's, so the record and the lock are kept under its
+//! control socket, not under the host's name. Two host entries that name one
+//! socket share a master; with a record each, neither saw the other's
+//! forward, which was the wedge again, and a rollback under one name cancelled
+//! the listener the other had been told was up.
 //!
 //! One LOCAL is one socket, however it is spelled: `/d/x/../s` and `/d/s` share
 //! the record and the lock ([`record_path`]). ssh still gets the caller's
@@ -116,6 +122,14 @@ impl Spec {
 
     fn mux(&self) -> (PathBuf, String) {
         (self.local.clone(), self.remote.clone())
+    }
+
+    /// Would cancelling this spec cancel `old`? The master compares the two
+    /// strings byte for byte, and `Path`'s `==` does not: it takes `/d/./s`
+    /// and `/d/s` for one path, and the forward under the other spelling then
+    /// stayed in the table.
+    fn cancels(&self, old: &Record) -> bool {
+        old.remote == self.remote && old.local.as_os_str() == self.local.as_os_str()
     }
 }
 
@@ -202,28 +216,32 @@ fn same_socket(a: &Path, b: &Path) -> bool {
     crate::lock::resolve_parent(a) == crate::lock::resolve_parent(b)
 }
 
-/// `~/.local/state/mule/forwards/<host>/<hash of LOCAL>`, one for all the
-/// spellings of LOCAL.
+/// `~/.local/state/mule/sockets/<hash of the control socket>.forwards/<hash of
+/// LOCAL>`: one for all the spellings of LOCAL, and for all the hosts that
+/// share the master.
 pub fn record_path(host: &Host, local: &Path) -> PathBuf {
-    hashed_path(host, &crate::lock::resolve_parent(local))
+    let dir = crate::lock::socket_state_path(&host.socket, "forwards")
+        // No socket names no master, so nothing is shared.
+        .unwrap_or_else(|| host_records(host));
+    dir.join(hashed_name(&crate::lock::resolve_parent(local)))
 }
 
-/// Where a mule from before [`record_path`] resolved LOCAL kept its record, if
-/// that is elsewhere: on macOS every `/tmp` and `$TMPDIR` path is one. Read
-/// until the next `forward`, since a live forward it alone names would
-/// otherwise wedge a changed REMOTE.
-fn legacy_record_path(host: &Host, local: &Path) -> Option<PathBuf> {
-    Some(hashed_path(host, local)).filter(|path| *path != record_path(host, local))
+/// Where a mule from before that kept every record of `host`.
+fn host_records(host: &Host) -> PathBuf {
+    crate::lock::state_dir().join("forwards").join(&host.name)
 }
 
-fn hashed_path(host: &Host, local: &Path) -> PathBuf {
-    crate::lock::state_dir()
-        .join("forwards")
-        .join(&host.name)
-        .join(format!(
-            "{:016x}",
-            fnv1a(local.as_os_str().as_encoded_bytes())
-        ))
+/// Where an older mule may have left LOCAL's record: under the host's name, by
+/// the spelling it was given, which may have been the resolved one. Read until
+/// the next `forward`, since a live forward it alone names would otherwise
+/// wedge a changed REMOTE.
+fn legacy_record_paths(host: &Host, local: &Path) -> [PathBuf; 2] {
+    let dir = host_records(host);
+    [local, &crate::lock::resolve_parent(local)].map(|local| dir.join(hashed_name(local)))
+}
+
+fn hashed_name(local: &Path) -> String {
+    format!("{:016x}", fnv1a(local.as_os_str().as_encoded_bytes()))
 }
 
 pub fn read_record(host: &Host, local: &Path) -> Option<Record> {
@@ -232,11 +250,12 @@ pub fn read_record(host: &Host, local: &Path) -> Option<Record> {
             hook(host, local);
         }
     });
-    let read = |path: PathBuf| {
+    let read = |path: &PathBuf| {
         let text = std::fs::read_to_string(path).ok()?;
         Record::parse(&text).filter(|record| same_socket(&record.local, local))
     };
-    read(record_path(host, local)).or_else(|| read(legacy_record_path(host, local)?))
+    read(&record_path(host, local))
+        .or_else(|| legacy_record_paths(host, local).iter().find_map(read))
 }
 
 type Hook = Box<dyn Fn(&Host, &Path)>;
@@ -302,18 +321,23 @@ fn write_record(host: &Host, record: &Record) -> Result<()> {
     file.sync_all()?;
     std::fs::rename(&tmp, &path)
         .with_context(|| format!("cannot write forward record {}", path.display()))?;
-    match legacy_record_path(host, &record.local) {
-        Some(legacy) => delete_file(&legacy),
-        None => Ok(()),
-    }
+    delete_legacy(host, &record.local, &path)
+}
+
+/// Delete what an older mule recorded for LOCAL, but for `current`: with no
+/// control socket the two are one file.
+fn delete_legacy(host: &Host, local: &Path, current: &Path) -> Result<()> {
+    legacy_record_paths(host, local)
+        .iter()
+        .filter(|path| *path != current)
+        .try_for_each(|path| delete_file(path))
 }
 
 /// Delete the record. Already gone is success: that is what idempotent means.
 fn delete_record(host: &Host, local: &Path) -> Result<()> {
-    if let Some(legacy) = legacy_record_path(host, local) {
-        delete_file(&legacy)?;
-    }
-    delete_file(&record_path(host, local))
+    let path = record_path(host, local);
+    delete_legacy(host, local, &path)?;
+    delete_file(&path)
 }
 
 fn delete_file(path: &Path) -> Result<()> {
@@ -325,7 +349,7 @@ fn delete_file(path: &Path) -> Result<()> {
     }
 }
 
-/// Exclusive hold on one LOCAL of one host; released on drop.
+/// Exclusive hold on one LOCAL of one master; released on drop.
 ///
 /// `flock` rather than a sentinel file: the kernel releases it when the holder
 /// dies, so a `kill -9` mid-forward cannot leave a LOCAL locked forever. The
@@ -333,10 +357,18 @@ fn delete_file(path: &Path) -> Result<()> {
 /// caller lock a new inode while the first still holds the old one.
 #[derive(Debug)]
 pub struct LocalLock {
-    _file: std::fs::File,
+    /// Dropped last-taken first, so that a waiter let in by the one it queued
+    /// on finds the other free too.
+    _files: [std::fs::File; 2],
 }
 
-/// Block until this process holds the exclusive lock for `(host, local)`.
+/// Block until this process holds the exclusive lock for `local` on `host`'s
+/// master.
+///
+/// Two files, always in this order, as for the ticket lock
+/// ([`crate::lock::with_host_lock`]): the one an older mule takes, by host
+/// name and spelling, for as long as one may still be holding a lease; then the
+/// master's own, which is what excludes everyone else.
 ///
 /// Never a timeout, for the reason the ticket lock has none: the holder is
 /// inside a few sub-second mux ops, and giving up would just run the race.
@@ -352,7 +384,29 @@ pub fn try_lock_local(host: &Host, local: &Path) -> Result<Option<LocalLock>> {
 }
 
 fn flock_local(host: &Host, local: &Path, wait: bool) -> Result<Option<LocalLock>> {
-    let path = record_path(host, local).with_extension("lock");
+    let [older, _] = legacy_record_paths(host, local);
+    let current = record_path(host, local);
+    let Some(first) = flock_file(host, local, &older, wait)? else {
+        return Ok(None);
+    };
+    // One file, with no control socket: a second handle on it would wait for
+    // the first forever.
+    let second = if older == current {
+        first.try_clone().context("cannot hold forward lock")?
+    } else {
+        match flock_file(host, local, &current, wait)? {
+            Some(file) => file,
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(LocalLock {
+        _files: [second, first],
+    }))
+}
+
+/// Take the lock beside the record at `path`.
+fn flock_file(host: &Host, local: &Path, path: &Path, wait: bool) -> Result<Option<std::fs::File>> {
+    let path = path.with_extension("lock");
     let dir = path.parent().expect("lock paths have a parent");
     std::fs::create_dir_all(dir)
         .with_context(|| format!("cannot create forward state {}", dir.display()))?;
@@ -382,7 +436,7 @@ fn flock_local(host: &Host, local: &Path, wait: bool) -> Result<Option<LocalLock
         });
         lock(true)?;
     }
-    Ok(Some(LocalLock { _file: file }))
+    Ok(Some(file))
 }
 
 /// The master pid from `-O check`'s `Master running (pid=N)`. ssh prints it on
@@ -482,7 +536,7 @@ fn forward_one(t: &dyn Transport, host: &Host, spec: &Spec, pid: Option<u32>) ->
     //    forward is still in that master's table. Cancel it first or the new
     //    one wedges it.
     if let Some(old) = read_record(host, &spec.local)
-        && (old.remote != spec.remote || old.local != spec.local)
+        && !spec.cancels(&old)
         && old.master_pid.is_some()
         && old.master_pid == pid
     {
@@ -547,7 +601,7 @@ fn undo(t: &dyn Transport, host: &Host, spec: &Spec) -> Result<()> {
     // master, and a cancel the master does not know is `port not found`, exit
     // 0, harmless. Read under the caller's lock, like every record read.
     if let Some(old) = read_record(host, &spec.local)
-        && (old.remote != spec.remote || old.local != spec.local)
+        && !spec.cancels(&old)
     {
         cancel(t, host, old.local, old.remote);
     }

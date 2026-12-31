@@ -209,7 +209,7 @@ fn create_temp(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<(PathBuf, 
 /// `RandomState` is seeded from the OS per process and per instance. Not a
 /// secret -- `O_EXCL|O_NOFOLLOW` are what make a planted name harmless; the
 /// randomness only keeps a planter from forcing every retry to collide.
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(

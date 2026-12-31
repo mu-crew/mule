@@ -16,10 +16,10 @@ use common::local::{
 use mule::config::{Config, Host};
 use mule::errors::MuleError;
 use mule::jobs::{Target, kill, remove};
-use mule::probe::{Fetch, Probe, State, probe};
+use mule::probe::{Cause, Fetch, Probe, State, probe};
 use mule::run::{Dispatched, dispatch, dispatch_new};
 use mule::tail::{Selection, follow, once, once_mode_aware};
-use mule::wrapper::{Job, JobId, JobMetadata, JobMode};
+use mule::wrapper::{Job, JobId, JobMetadata, JobMode, Token};
 
 macro_rules! require_tmux {
     () => {
@@ -58,7 +58,17 @@ fn ended(local: &Local, tmux: &LocalTmux, host: &Host, job: &str) -> Probe {
 }
 
 fn on_path(tool: &str) -> bool {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap()).any(|dir| dir.join(tool).is_file())
+    find(tool).is_some()
+}
+
+fn find(tool: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(tool))
+        .find(|path| path.is_file())
+}
+
+fn which(tool: &str) -> PathBuf {
+    find(tool).unwrap_or_else(|| panic!("no {tool} on PATH"))
 }
 
 /// A directory with one executable `name` in it, to put first on `PATH`.
@@ -98,18 +108,56 @@ fn every_verb_works_under_a_state_root_with_a_space_in_every_shell() {
         once(&local, &host, &id("aaaa01"), Selection::All, &mut log).unwrap();
         assert_eq!(log, b"from-the-job\n", "{shell}");
 
+        let go = local.state.join("go");
         let tui = Job {
             mode: JobMode::Tui,
-            ..job("aaaa02", "echo from-the-pane; sleep 60")
+            ..job(
+                "aaaa02",
+                &format!(
+                    "echo from-the-pane; until [ -e '{}' ]; do sleep 0.1; done; exit 3",
+                    go.display()
+                ),
+            )
         };
         start(&local, &host, tui).unwrap_or_else(|e| panic!("{shell}: {e:#}"));
-        wait_until("the pane's screen", 20, || {
+        let screen = || {
             let mut screen = Vec::new();
             once_mode_aware(&local, &host, &id("aaaa02"), Selection::All, &mut screen).unwrap();
-            String::from_utf8_lossy(&screen).contains("from-the-pane")
-        });
-        assert_eq!(kill(&local, &host, &id("aaaa02")).unwrap(), 137, "{shell}");
-        for job in ["aaaa01", "aaaa02"] {
+            String::from_utf8(screen).unwrap()
+        };
+        wait_until("the live screen", 20, || screen().contains("from-the-pane"));
+        std::fs::write(&go, "").unwrap();
+        let done = ended(&local, &tmux, &host, "aaaa02");
+        assert_eq!(
+            (done.state, done.drained),
+            (State::Done(3), true),
+            "{shell}"
+        );
+        assert_eq!(screen().trim_end(), "from-the-pane", "{shell}: saved");
+        let mut transcript = Vec::new();
+        once(
+            &local,
+            &host,
+            &id("aaaa02"),
+            Selection::All,
+            &mut transcript,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&transcript),
+            "from-the-pane\r\n",
+            "{shell}"
+        );
+
+        start(&local, &host, job("aaaa03", "sleep 60")).unwrap();
+        assert_eq!(kill(&local, &host, &id("aaaa03")).unwrap(), 137, "{shell}");
+        let killed = probe(&local, &host, &id("aaaa03"), Fetch::StateOnly).unwrap();
+        assert_eq!(
+            (killed.state, killed.cause),
+            (State::Done(137), Some(Cause::Killed)),
+            "{shell}"
+        );
+        for job in ["aaaa01", "aaaa02", "aaaa03"] {
             remove(&local, &host, &Target::One(id(job))).unwrap();
             assert!(!local.jobs().join(job).exists(), "{shell}");
         }
@@ -197,6 +245,16 @@ fn a_key_held_under_the_id_just_drawn_is_that_job_not_this_ones_claim() {
     );
 }
 
+fn claim(
+    local: &Local,
+    host: &Host,
+    job: &str,
+    key: Option<&str>,
+) -> anyhow::Result<mule::run::Claim> {
+    let key = key.map(|key| key.parse().unwrap());
+    mule::run::claim(local, host, &id(job), &Token::new(), key.as_ref())
+}
+
 #[test]
 fn a_keyed_claim_never_takes_another_jobs_dir() {
     require_tmux!();
@@ -205,7 +263,7 @@ fn a_keyed_claim_never_takes_another_jobs_dir() {
     start(&local, &host, job("bbbb04", "true")).unwrap();
     ended(&local, &tmux, &host, "bbbb04");
 
-    let error = mule::run::claim(&local, &host, &id("bbbb04"), &"k2".parse().unwrap()).unwrap_err();
+    let error = claim(&local, &host, "bbbb04", Some("k2")).unwrap_err();
 
     assert!(
         matches!(
@@ -224,16 +282,17 @@ fn a_job_whose_watchdog_cannot_start_does_not_run() {
     for mode in [JobMode::Pipe, JobMode::Exec, JobMode::Tui] {
         let tmux = LocalTmux::new("nowatch");
         let (host, dir) = (tmux.host(), scratch("core-nowatch"));
-        let local = Local::new(&dir);
-        // The name the watchdog needs is taken.
-        assert!(
-            tmux.command(&["-f", "/dev/null", "new-session", "-d", "-s", "watch-cccc01"])
-                // A job's pane has the environment its server started with.
-                .env("XDG_STATE_HOME", &dir)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let mut local = Local::new(&dir);
+        // A tmux that starts every session but the watchdog's. A job's pane
+        // has the `PATH` its server started with.
+        local.path_prefix = Some(tool(
+            &dir,
+            "tmux",
+            &format!(
+                "#!/bin/sh\nfor arg; do [ \"$arg\" = watch-cccc01 ] && exit 1; done\nexec '{}' \"$@\"\n",
+                which("tmux").display()
+            ),
+        ));
         let ran = dir.join("ran");
         let capped = Job {
             max_secs: 60,
@@ -256,11 +315,265 @@ fn a_job_whose_watchdog_cannot_start_does_not_run() {
             "{mode:?}: {}",
             String::from_utf8_lossy(&said)
         );
+    }
+}
+
+#[test]
+fn an_id_whose_old_watchdog_still_sleeps_is_in_use() {
+    require_tmux!();
+    let tmux = LocalTmux::new("dupwatch");
+    let (host, local) = (tmux.host(), Local::new(&scratch("core-dupwatch")));
+    assert!(
+        tmux.command(&["-f", "/dev/null", "new-session", "-d", "-s", "watch-cccc02"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for mode in [JobMode::Pipe, JobMode::Exec, JobMode::Tui] {
+        // Uncapped, so it would make no `watch-` session of its own.
+        let new = Job {
+            mode,
+            ..job("cccc02", "true")
+        };
+        let error = start(&local, &host, new).unwrap_err();
+        assert!(mule::run::id_in_use(&error), "{mode:?}: {error:#}");
+        assert!(!local.jobs().join("cccc02").exists(), "{mode:?}");
+    }
+    let error = claim(&local, &host, "cccc02", None).unwrap_err();
+    assert!(mule::run::id_in_use(&error), "{error:#}");
+    assert!(mule::run::claimed_nothing(&error));
+    assert!(!local.jobs().join("cccc02").exists());
+    assert!(tmux.has_session("watch-cccc02"), "not ours to kill");
+}
+
+/// Put another caller's running job in `job`'s place, as when the first was
+/// removed and its id drawn again.
+fn replace(local: &Local, tmux: &LocalTmux, job: &str) {
+    let dir = local.jobs().join(job);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("owner"), format!("{}\n", Token::new())).unwrap();
+    std::fs::write(dir.join("cmd"), "replacement").unwrap();
+    let session = format!("mule-{job}");
+    if !tmux.has_session(&session) {
         assert!(
-            tmux.has_session("watch-cccc01"),
-            "{mode:?}: the session is not this job's to kill"
+            tmux.command(&["-f", "/dev/null", "new-session", "-d", "-s", &session])
+                .status()
+                .unwrap()
+                .success()
         );
     }
+}
+
+/// The job [`replace`] made is as it was made.
+fn assert_untouched(local: &Local, tmux: &LocalTmux, job: &str) {
+    let dir = local.jobs().join(job);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["cmd", "owner"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("cmd")).unwrap(),
+        "replacement"
+    );
+    assert!(tmux.has_session(&format!("mule-{job}")));
+}
+
+#[test]
+fn a_watchdog_leaves_a_job_that_has_its_ids_place() {
+    require_tmux!();
+    let tmux = LocalTmux::new("oldwatch");
+    let (host, local) = (tmux.host(), Local::new(&scratch("core-oldwatch")));
+    let capped = Job {
+        max_secs: 2,
+        ..job("cccc03", "sleep 60")
+    };
+    start(&local, &host, capped).unwrap();
+    wait_until("the watchdog", 20, || tmux.has_session("watch-cccc03"));
+    // Ended from outside, so the watchdog sleeps on.
+    tmux.command(&["kill-session", "-t", "mule-cccc03"])
+        .status()
+        .unwrap();
+    replace(&local, &tmux, "cccc03");
+
+    wait_until("the watchdog to wake and go", 20, || {
+        !tmux.has_session("watch-cccc03")
+    });
+
+    assert_untouched(&local, &tmux, "cccc03");
+}
+
+#[test]
+fn a_capped_job_says_mule_ended_it() {
+    require_tmux!();
+    let tmux = LocalTmux::new("cause");
+    let (host, local) = (tmux.host(), Local::new(&scratch("core-cause")));
+    for (name, max_secs, cmd, cause) in [
+        ("cccc04", 1, "sleep 60", Some(Cause::TimedOut)),
+        ("cccc05", 60, "exit 124", None),
+        ("cccc06", 0, "exit 137", None),
+    ] {
+        let capped = Job {
+            max_secs,
+            ..job(name, cmd)
+        };
+        start(&local, &host, capped).unwrap();
+        let done = ended(&local, &tmux, &host, name);
+        assert_eq!(done.cause, cause, "{cmd}");
+    }
+    // Too late to be why.
+    kill(&local, &host, &id("cccc06")).unwrap();
+    let done = probe(&local, &host, &id("cccc06"), Fetch::StateOnly).unwrap();
+    assert_eq!((done.state, done.cause), (State::Done(137), None));
+}
+
+#[test]
+fn a_command_that_exits_137_with_its_log_cut_is_reported_as_cut() {
+    require_tmux!();
+    // Its session is ended from outside while a child still holds the log.
+    let cut = |args: &[&str]| {
+        let host = ShimHost::new("own137");
+        let child = host.command(args).spawn().unwrap();
+        let job = || {
+            let dir = std::fs::read_dir(host.jobs()).ok()?.next()?.ok()?;
+            dir.path().join("rc").exists().then(|| dir.file_name())
+        };
+        wait_until("the command to exit", 20, || job().is_some());
+        let session = format!("mule-{}", job().unwrap().to_str().unwrap());
+        host.tmux
+            .command(&["kill-session", "-t", &session])
+            .status()
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let cmd = "echo part; (sleep 30) & exit 137";
+
+    let out = cut(&["exec", "--", cmd]);
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+
+    let out = cut(&["run", "--wait", cmd]);
+    assert_eq!(out.status.code(), Some(137));
+    assert!(stderr(&out).contains("not finalized"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_lease_that_stalled_after_its_claim_leaves_the_job_now_there() {
+    require_tmux!();
+    for key in [None, Some("k5")] {
+        let tmux = LocalTmux::new("stalled");
+        let (host, dir) = (tmux.host(), scratch("core-stalled"));
+        let local = Local::new(&dir);
+        let file = dir.join("w.job");
+        let claimed = std::cell::RefCell::new(None);
+
+        let owned = mule::lease::start_keyed(
+            &local,
+            &host,
+            &file,
+            &dir.join("stopping"),
+            &lease_request(),
+            key.map(|key| key.parse().unwrap()).as_ref(),
+            &|owned| {
+                // The stall: past the claim and the job file, before the
+                // dispatch, of the first id only.
+                if let Some(owned) = owned
+                    && file.exists()
+                    && claimed.borrow().is_none()
+                {
+                    replace(&local, &tmux, owned.id.as_str());
+                    *claimed.borrow_mut() = Some(owned.id.clone());
+                    if let Some(key) = key {
+                        let held = local.jobs().join(owned.id.as_str()).join("key");
+                        std::fs::write(held, format!("{key}\n")).unwrap();
+                    }
+                }
+            },
+            &|| {},
+            &mut std::io::sink(),
+        )
+        .unwrap();
+
+        let claimed = claimed.into_inner().unwrap();
+        let named = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(named, format!("{}\n", owned.id), "{key:?}");
+        if key.is_some() {
+            // The key is that job's now, and the lease holds whatever has it.
+            assert_eq!(owned.id, claimed);
+            std::fs::remove_file(local.jobs().join(claimed.as_str()).join("key")).unwrap();
+        } else {
+            assert_ne!(owned.id, claimed);
+            assert!(tmux.has_session(&format!("mule-{}", owned.id)));
+        }
+        assert_untouched(&local, &tmux, claimed.as_str());
+    }
+}
+
+#[test]
+fn a_lease_whose_claim_was_removed_starts_nothing() {
+    require_tmux!();
+    // Whoever ran that `rm` was told the job is gone.
+    let tmux = LocalTmux::new("unclaimed");
+    let (host, dir) = (tmux.host(), scratch("core-unclaimed"));
+    let local = Local::new(&dir);
+    let file = dir.join("w.job");
+
+    let error = mule::lease::start(
+        &local,
+        &host,
+        &file,
+        &dir.join("stopping"),
+        &lease_request(),
+        &|owned| {
+            if let Some(owned) = owned
+                && file.exists()
+            {
+                remove(&local, &host, &Target::One(owned.id.clone())).unwrap();
+            }
+        },
+        &mut std::io::sink(),
+    )
+    .unwrap_err();
+
+    assert!(format!("{error:#}").contains("was removed"), "{error:#}");
+    assert_eq!(std::fs::read_dir(local.jobs()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_dispatch_overtaken_while_it_runs_neither_writes_nor_rolls_back() {
+    require_tmux!();
+    let tmux = LocalTmux::new("overtaken");
+    let (host, dir) = (tmux.host(), scratch("core-overtaken"));
+    let mut local = Local::new(&dir);
+    replace(&local, &tmux, "dddd02");
+    let theirs = local.jobs().join("dddd02");
+    let aside = dir.join("theirs");
+    std::fs::rename(&theirs, &aside).unwrap();
+    // The dispatch's own dir is swapped for theirs just before its `cmd`.
+    local.path_prefix = Some(tool(
+        &dir,
+        "base64",
+        &format!(
+            "#!/bin/sh\nif [ -d '{aside}' ]; then rm -rf '{theirs}'; mv '{aside}' '{theirs}'; fi\nexec '{real}' \"$@\"\n",
+            aside = aside.display(),
+            theirs = theirs.display(),
+            real = which("base64").display(),
+        ),
+    ));
+    // Its session is under a name of its own until then, or the id is in use.
+    tmux.command(&["rename-session", "-t", "mule-dddd02", "aside"])
+        .status()
+        .unwrap();
+
+    start(&local, &host, job("dddd02", "true")).unwrap_err();
+
+    tmux.command(&["rename-session", "-t", "aside", "mule-dddd02"])
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(theirs.join("cmd.tmp"));
+    assert_untouched(&local, &tmux, "dddd02");
 }
 
 #[test]
@@ -426,6 +739,15 @@ fn a_run_with_a_path_that_is_not_utf8_does_not_panic() {
     assert!(err.contains("cannot write job file"), "{err}");
 }
 
+fn lease_request() -> mule::lease::Request<'static> {
+    mule::lease::Request {
+        cmd: "sleep 60",
+        cwd: None,
+        max_secs: None,
+        metadata: JobMetadata::Human,
+    }
+}
+
 /// Make the first session call of `host` find its id taken.
 fn first_id_is_taken(host: &ShimHost) {
     let ssh = host.dir.join("ssh");
@@ -478,6 +800,7 @@ fn a_lease_whose_id_is_taken_names_the_job_it_started() {
     let (dir, fake) = (scratch("core-leasedup"), mule::transport::Fake::new());
     let host = LocalTmux::new("leasedup").host();
     fake.push(mule::transport::Output::fail(85, "in use"));
+    fake.push(mule::transport::Output::ok(""));
     fake.push(mule::transport::Output::ok("1\n"));
     let file = dir.join("w.job");
     let named = std::cell::RefCell::new(Vec::new());
@@ -488,21 +811,20 @@ fn a_lease_whose_id_is_taken_names_the_job_it_started() {
         &host,
         &file,
         &dir.join("stopping"),
-        &mule::lease::Request {
-            cmd: "true",
-            cwd: None,
-            max_secs: None,
-            metadata: JobMetadata::Human,
-        },
+        &lease_request(),
         None,
         &|owned| {
             if let Some(owned) = owned {
-                named.borrow_mut().push(owned.id.clone());
+                let mut named = named.borrow_mut();
+                if named.last() != Some(&owned.id) {
+                    named.push(owned.id.clone());
+                }
             }
         },
         &|| {
             unnamed.set(unnamed.get() + 1);
             assert_eq!(named.borrow().len(), 1, "before the next is named");
+            assert!(!file.exists(), "nor was anyone else told of it");
         },
         &mut std::io::sink(),
     )
@@ -517,4 +839,163 @@ fn a_lease_whose_id_is_taken_names_the_job_it_started() {
         std::fs::read_to_string(&file).unwrap(),
         format!("{}\n", owned.id)
     );
+}
+
+/// Give the id in `host`'s first session call to another caller's running job
+/// just before the call runs, and signal mule while it does. The call outlasts
+/// the signal path's grace, so the stop is for that id, not for the next.
+fn collide_and_signal(host: &ShimHost) {
+    let ssh = host.dir.join("ssh");
+    let real = host.dir.join("ssh.real");
+    std::fs::rename(&ssh, &real).unwrap();
+    common::local::write_exec(
+        &ssh,
+        format!(
+            "#!/bin/sh\n\
+             for arg; do [ \"$arg\" = -O ] && exec '{real}' \"$@\"; done\n\
+             for last; do :; done\n\
+             if mkdir '{first}' 2>/dev/null; then\n\
+               id=$(printf '%s' \"$last\" | sed -n 's/.*mule: job id \\([0-9a-f]*\\) is already in use.*/\\1/p' | head -n 1)\n\
+               mkdir -p '{jobs}/'$id; echo sleep > '{jobs}/'$id/cmd; echo another > '{jobs}/'$id/owner\n\
+               tmux -L {socket} -f /dev/null new-session -d -s mule-$id 'sleep 60'\n\
+               printf '%s' \"$id\" > '{first}/id'\n\
+               kill -TERM $PPID; sleep 4\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            real = real.display(),
+            first = host.dir.join("collided").display(),
+            jobs = host.jobs().display(),
+            socket = host.tmux.socket,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new(&ssh).arg("-O").output();
+}
+
+#[test]
+fn a_signal_during_an_id_collision_never_stops_the_job_that_has_the_id() {
+    require_tmux!();
+    std::thread::scope(|scope| {
+        for verb in ["exec", "exec --no-detach", "lease"] {
+            scope.spawn(move || signalled_in_a_collision(verb));
+        }
+    });
+}
+
+fn signalled_in_a_collision(verb: &str) {
+    let host = ShimHost::new("sigdup");
+    collide_and_signal(&host);
+    let file = host.dir.join("w.job");
+    let mut args: Vec<&str> = match verb {
+        "lease" => vec!["run", "--lease", "--job-file", file.to_str().unwrap()],
+        exec => exec.split(' ').collect(),
+    };
+    args.extend(["--", "sleep 60"]);
+
+    let out = host.mule(&args);
+
+    assert_eq!(out.status.code(), Some(143), "{verb}: {}", stderr(&out));
+    // The stop is sent, in the process or from the child it left, and may
+    // overtake the call it interrupted.
+    wait_until("the stop", 30, || {
+        let calls = host.ssh_calls();
+        calls
+            .iter()
+            .any(|call| call.contains("e=$(tmux") && call.contains(" kill-session -t mule-"))
+    });
+    wait_until("the stop to end", 30, || {
+        let ps = Command::new("ps").args(["-axo", "args="]).output().unwrap();
+        let config = host.config.display().to_string();
+        !String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .any(|line| line.contains(&config) && line.contains(" rm "))
+    });
+    let taken = std::fs::read_to_string(host.dir.join("collided/id")).unwrap();
+    assert!(taken.parse::<JobId>().is_ok(), "{verb}: {taken:?}");
+    let stops = host.ssh_calls().concat();
+    assert!(
+        stops.contains(&format!(" kill-session -t mule-{taken} ")),
+        "{verb}: the stop was for another id, so this proves nothing"
+    );
+    assert!(
+        host.tmux.has_session(&format!("mule-{taken}")),
+        "{verb}: another caller's job was stopped"
+    );
+    let cmd = std::fs::read_to_string(host.jobs().join(&taken).join("cmd")).unwrap();
+    assert_eq!(cmd, "sleep\n", "{verb}");
+    assert!(
+        !file.exists(),
+        "{verb}: its reader would stop the job it names"
+    );
+}
+
+#[test]
+fn an_owned_removal_needs_its_token() {
+    require_tmux!();
+    let tmux = LocalTmux::new("owned");
+    let (host, local) = (tmux.host(), Local::new(&scratch("core-owned")));
+    start(&local, &host, job("dddd03", "sleep 60")).unwrap();
+    let owner = local.jobs().join("dddd03/owner");
+    let token: Token = std::fs::read_to_string(&owner)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let by = |token: &Token| remove(&local, &host, &Target::Owned(id("dddd03"), token.clone()));
+
+    assert_eq!(by(&Token::new()).unwrap(), Vec::<String>::new());
+    assert!(tmux.has_session("mule-dddd03"));
+
+    // One it cannot read proves nothing, so it is a failure to retry.
+    let aside = local.jobs().join("dddd03/aside");
+    std::fs::rename(&owner, &aside).unwrap();
+    symlink(&aside, &owner).unwrap();
+    by(&token).unwrap_err();
+    assert!(tmux.has_session("mule-dddd03"));
+    std::fs::rename(&aside, &owner).unwrap();
+
+    assert_eq!(by(&token).unwrap(), ["dddd03"]);
+    assert!(!tmux.has_session("mule-dddd03"));
+    // Gone, whatever a session of the name elsewhere may be.
+    assert_eq!(by(&token).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_finished_jobs_code_does_not_wait_for_a_host_that_stopped_answering() {
+    require_tmux!();
+    let host = ShimHost::new("mute");
+    let ssh = host.dir.join("ssh");
+    let real = host.dir.join("ssh.real");
+    std::fs::rename(&ssh, &real).unwrap();
+    // The first probe to see an `rc` is the last one answered.
+    common::local::write_exec(
+        &ssh,
+        format!(
+            "#!/bin/sh\n\
+             for arg; do [ \"$arg\" = -O ] && exec '{real}' \"$@\"; done\n\
+             [ -e '{mute}' ] && exec sleep 60\n\
+             out=$('{real}' \"$@\"; echo \"code=$?\")\n\
+             case $out in *'rc=3'*) : > '{mute}';; esac\n\
+             printf '%s\\n' \"${{out%code=*}}\"; exit \"${{out##*code=}}\"\n",
+            real = real.display(),
+            mute = host.dir.join("mute").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new(&ssh).arg("-O").output();
+    let started = std::time::Instant::now();
+
+    let out = host.mule(&["run", "--wait", "(sleep 60) & exit 3"]);
+
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("may be incomplete"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(host.dir.join("mute").exists());
+    let took = started.elapsed().as_secs();
+    assert!((5..30).contains(&took), "{took}s");
 }

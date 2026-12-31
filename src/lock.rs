@@ -93,16 +93,35 @@ pub fn with_lock<T>(host: &str, f: impl FnOnce() -> T) -> Result<T> {
 /// name before socket, so two callers can never hold one each and wait. FIFO
 /// holds per name, and between names for the callers at the head of theirs.
 pub fn with_host_lock<T>(host: &Host, f: impl FnOnce() -> T) -> Result<T> {
-    with_lock(&host.name, || match socket_lock_path(&host.socket) {
-        Some(path) => with_lock_at(&path, f),
-        None => Ok(f()),
-    })?
+    with_host_lock_by(host, None, f).map(|done| done.expect("no deadline, so a turn"))
+}
+
+/// [`with_host_lock`], given up at `deadline`: `None` if the turn had not come
+/// by then, and `f` never ran.
+pub(crate) fn with_host_lock_by<T>(
+    host: &Host,
+    deadline: Option<Instant>,
+    f: impl FnOnce() -> T,
+) -> Result<Option<T>> {
+    let done = with_lock_by(&lock_path(&host.name), deadline, || match socket_lock_path(
+        &host.socket,
+    ) {
+        Some(path) => with_lock_by(&path, deadline, f),
+        None => Ok(Some(f())),
+    })?;
+    done.unwrap_or(Ok(None))
 }
 
 /// The ticket lock of one control socket, `sockets/<hash>.lock`: hashed,
 /// because a path is not a file name. `None` for the empty path, which names
 /// no socket and so nothing two hosts could share.
 pub fn socket_lock_path(socket: &Path) -> Option<PathBuf> {
+    socket_state_path(socket, "lock")
+}
+
+/// `sockets/<hash>.<kind>`: where state that belongs to a master, not to a
+/// host entry, is kept.
+pub(crate) fn socket_state_path(socket: &Path, kind: &str) -> Option<PathBuf> {
     if socket.as_os_str().is_empty() {
         return None;
     }
@@ -110,13 +129,27 @@ pub fn socket_lock_path(socket: &Path) -> Option<PathBuf> {
     Some(
         state_dir()
             .join("sockets")
-            .join(format!("{hash:016x}.lock")),
+            .join(format!("{hash:016x}.{kind}")),
     )
 }
 
-/// The one name of a control socket, however its config entry spells it.
+/// The one name of a control socket, however its config entry spells it, and
+/// whether or not a master has it bound: a symlink to a socket that is not
+/// there yet is followed by hand, so that it does not change its name, and
+/// with it its locks, when the master comes up.
 pub(crate) fn resolve_socket(socket: &Path) -> PathBuf {
-    fs::canonicalize(socket).unwrap_or_else(|_| resolve_parent(socket))
+    if let Ok(path) = fs::canonicalize(socket) {
+        return path;
+    }
+    let mut path = socket.to_path_buf();
+    // As many links as Linux follows. A loop names no socket at all.
+    for _ in 0..40 {
+        match (fs::read_link(&path), path.parent()) {
+            (Ok(target), Some(dir)) => path = dir.join(target),
+            _ => break,
+        }
+    }
+    resolve_parent(&path)
 }
 
 /// `path` with its directory made canonical and its last component as it is:
@@ -141,6 +174,14 @@ pub(crate) fn resolve_parent(path: &Path) -> PathBuf {
 /// the environment of a multi-threaded test binary is a race.
 #[doc(hidden)]
 pub fn with_lock_at<T>(path: &Path, f: impl FnOnce() -> T) -> Result<T> {
+    with_lock_by(path, None, f).map(|done| done.expect("no deadline, so a turn"))
+}
+
+fn with_lock_by<T>(
+    path: &Path,
+    deadline: Option<Instant>,
+    f: impl FnOnce() -> T,
+) -> Result<Option<T>> {
     fs::create_dir_all(path)
         .with_context(|| format!("cannot create lock directory {}", path.display()))?;
 
@@ -157,13 +198,15 @@ pub fn with_lock_at<T>(path: &Path, f: impl FnOnce() -> T) -> Result<T> {
         Ok(next)
     })?;
 
-    wait_for_turn(path, ticket)?;
+    if !wait_for_turn(path, ticket, deadline)? {
+        return Ok(None);
+    }
     let guard = HeldLock {
         path: path.to_path_buf(),
     };
     let result = f();
     drop(guard);
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn waiter_name(ticket: u64) -> String {
@@ -174,13 +217,22 @@ fn waiter_file(path: &Path, ticket: u64) -> PathBuf {
     path.join(waiter_name(ticket))
 }
 
-fn wait_for_turn(path: &Path, ticket: u64) -> Result<()> {
+/// What one look at the queue finds for a ticket.
+enum Turn {
+    Ours,
+    GivenUp,
+    /// This many tickets are ahead.
+    Behind(u64),
+}
+
+/// Wait until `ticket` is served: true, and this process is the holder. False
+/// if that had not happened by `deadline`, and the ticket is given up.
+fn wait_for_turn(path: &Path, ticket: u64, deadline: Option<Instant>) -> Result<bool> {
     let started = Instant::now();
     let mut warned = false;
 
     loop {
-        // `None` once the ticket is ours, else how many tickets are ahead.
-        let ahead = with_counter_lock(path, || {
+        let turn = with_counter_lock(path, || {
             let read = read_counters(path)?.serving;
             // Step over every consecutive dead ticket in this one pass, not
             // one per poll: after a SIGKILL storm `serving` can trail by
@@ -198,13 +250,23 @@ fn wait_for_turn(path: &Path, ticket: u64) -> Result<()> {
                 publish(path, "holder", std::process::id()).context("cannot record lock holder")?;
                 // Our turn: we are the holder now, not a waiter.
                 fs::remove_file(waiter_file(path, ticket)).ok();
-                return Ok(None);
+                return Ok(Turn::Ours);
             }
-            Ok(Some(ticket.saturating_sub(serving)))
+            if deadline.is_some_and(|by| Instant::now() >= by) {
+                // A ticket with no waiter is abandoned, and stepped over when
+                // its turn comes. Removed under the counter lock, so nobody
+                // can be serving it now.
+                fs::remove_file(waiter_file(path, ticket))
+                    .context("cannot give up a lock ticket")?;
+                return Ok(Turn::GivenUp);
+            }
+            Ok(Turn::Behind(ticket.saturating_sub(serving)))
         })?;
 
-        let Some(ahead) = ahead else {
-            return Ok(());
+        let ahead = match turn {
+            Turn::Ours => return Ok(true),
+            Turn::GivenUp => return Ok(false),
+            Turn::Behind(ahead) => ahead,
         };
 
         if !warned
@@ -225,7 +287,10 @@ fn wait_for_turn(path: &Path, ticket: u64) -> Result<()> {
             );
             warned = true;
         }
-        thread::sleep(poll_delay(ahead));
+        let left = deadline.map_or(MAX_POLL_INTERVAL, |by| {
+            by.saturating_duration_since(Instant::now())
+        });
+        thread::sleep(poll_delay(ahead).min(left));
     }
 }
 

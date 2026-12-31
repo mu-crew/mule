@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -15,9 +15,69 @@ pub enum State {
     Missing,
 }
 
+/// Why mule ended a job, from the `cause` file `kill` and the watchdog write
+/// before their `rc`.
+///
+/// The code alone cannot say: a command may exit 124 or 137 by itself (a
+/// nested `timeout`, an OOM kill), and its cut-off log then passed for one
+/// mule had cut off and already reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Killed,
+    TimedOut,
+}
+
+impl Cause {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Killed => "killed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    /// The code mule records for it.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Killed => crate::errors::EXIT_KILLED,
+            Self::TimedOut => crate::errors::EXIT_CAPPED,
+        }
+    }
+
+    /// The shell command that records it in `dir` (quoted), to run just before
+    /// the `rc` it explains. Renamed into place, so a reader sees all or none;
+    /// a temp per writer, as `kill` and the watchdog can overlap.
+    pub(crate) fn record(self, dir: &str) -> String {
+        let name = self.name();
+        format!("echo {name} > {dir}/cause.{name} && mv -f {dir}/cause.{name} {dir}/cause")
+    }
+
+    /// A script's `cause=` value, empty for none.
+    pub(crate) fn parse(value: &str) -> Result<Option<Self>> {
+        Ok(match value {
+            "" => None,
+            "killed" => Some(Self::Killed),
+            "timed_out" => Some(Self::TimedOut),
+            other => bail!("invalid cause in reply: {other:?}"),
+        })
+    }
+
+    /// Did mule cut off a job that ended with `code`? A cause beside another
+    /// code lost its race: the command ended first and recorded its own.
+    pub fn explains(cause: Option<Self>, code: i32) -> bool {
+        cause.is_some_and(|cause| cause.code() == code)
+    }
+}
+
+/// Sets `$cause` from `$d/cause`, for a snippet on [`crate::remote::PRELUDE`].
+pub(crate) const READ_CAUSE: &str = "cause=; \
+    if mule_regular \"$d\"/cause cause; then mule_read \"$d\"/cause cause; cause=$REPLY; fi; \
+    case $cause in ''|killed|timed_out) ;; *) mule_u \"unknown cause in $d/cause: $cause\";; esac";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     pub state: State,
+    /// Set if mule ended the job, or tried to: see [`Cause::explains`].
+    pub cause: Option<Cause>,
     pub runtime_secs: Option<u64>,
     /// Whether the job's tmux session still exists. Independent of `state`: a
     /// job with `rc` is `Done` while its session lives on until the whole log
@@ -95,6 +155,20 @@ pub fn probe(t: &dyn Transport, host: &Host, id: &JobId, from: impl Into<Fetch>)
     parse_probe(id, t.run(host, &probe_script(host, Some(id), from.into()))?)
 }
 
+/// [`probe`], given up at `deadline`: `None` if the host's queue or the host
+/// itself did not answer by then.
+pub fn probe_by(
+    t: &dyn Transport,
+    host: &Host,
+    id: &JobId,
+    from: impl Into<Fetch>,
+    deadline: Instant,
+) -> Result<Option<Probe>> {
+    t.run_by(host, &probe_script(host, Some(id), from.into()), deadline)?
+        .map(|output| parse_probe(id, output))
+        .transpose()
+}
+
 pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> String {
     // With no fixed ID, the batch passes a validated ID as $1.
     let id = id.map_or("$1", JobId::as_str);
@@ -113,8 +187,7 @@ pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> Stri
     // absence. `missing` is `rm`'s proof -- the state dir seen not to exist,
     // and neither `mule-<id>` nor `watch-<id>` in a session list tmux gave.
     // `orphan` is a dir, no session, an `rc` seen not to exist, a `cmd`
-    // that does (a dir with no `cmd` is a keyed lease's claim not yet
-    // started) and no `pending`. `running` is a session, no `rc` and no
+    // that does (a dir with no `cmd` is a lease's claim not yet started) and no `pending`. `running` is a session, no `rc` and no
     // `pending`: a dispatch that did not complete may have left a session
     // that never runs the command (a TUI one hung on `wait-for` whose
     // rollback could not kill it), so with `pending` there is no state to
@@ -146,7 +219,7 @@ pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> Stri
          elif mule_regular \"$d\"/pending pending; then \
            mule_u \"the job's dispatch did not complete (pending); if it is not still dispatching: mule rm {id}\"; \
          elif [ $alive = 0 ]; then \
-           mule_regular \"$d\"/cmd cmd || mule_u \"the job is claimed by its key but has not started (no cmd); if its claimer is gone: mule rm {id}\"; \
+           mule_regular \"$d\"/cmd cmd || mule_u \"the job is reserved but has not started (no cmd); if its lease is gone: mule rm {id}\"; \
          fi; \
          printf 'rc=%s\\nalive=%s\\nwatch=%s\\n' \"$rc\" $alive $watch; \
          runtime=; \
@@ -159,6 +232,7 @@ pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> Stri
          printf 'runtime=%s\\n' \"$runtime\"; \
          drained=0; if mule_regular \"$d\"/drained drained; then drained=1; fi; \
          printf 'drained=%s\\n' $drained; \
+         if [ -n \"$rc\" ]; then {READ_CAUSE}; printf 'cause=%s\\n' \"$cause\"; fi; \
          mule_size \"$d\"/log log; printf 'size=%s\\n' $REPLY; \
          printf 'bytes:\\n'; {bytes}",
         prelude = crate::remote::PRELUDE,
@@ -202,6 +276,7 @@ pub(crate) fn parse_probe(id: &JobId, mut output: Output) -> Result<Probe> {
     let mut runtime_secs = None;
     let mut log_size = None;
     let mut drained = false;
+    let mut cause = None;
     for line in output.text().lines() {
         if let Some(value) = line.strip_prefix("exists=") {
             exists = Some(probe_flag("exists", value)?);
@@ -219,6 +294,8 @@ pub(crate) fn parse_probe(id: &JobId, mut output: Output) -> Result<Probe> {
             }
         } else if let Some(value) = line.strip_prefix("drained=") {
             drained = probe_flag("drained", value)?;
+        } else if let Some(value) = line.strip_prefix("cause=") {
+            cause = Cause::parse(value)?;
         } else if let Some(value) = line.strip_prefix("size=") {
             log_size = Some(
                 value
@@ -240,6 +317,7 @@ pub(crate) fn parse_probe(id: &JobId, mut output: Output) -> Result<Probe> {
     };
     Ok(Probe {
         state,
+        cause,
         runtime_secs,
         alive,
         drained,

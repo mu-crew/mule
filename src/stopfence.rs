@@ -30,6 +30,13 @@
 //! A job is a host and an id. An id alone is 24 bits drawn on each host, and
 //! one fence per id let an attach on host B retire the pending stop of host
 //! A's job of the same id, which then ran on with nobody told.
+//!
+//! A mule from before that fences by id alone, and its stop children run on
+//! through an upgrade. So while a fence of that kind exists it is locked and
+//! bumped along with the job's own, always after it: an old child knows no
+//! other, and killed the job an attach had just taken over. That attach may
+//! then retire an old child's stop on another host, as the old mule would
+//! have; no newer child ever reads it once its own fence has a generation.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -48,6 +55,8 @@ pub struct StopFence {
     /// while `path` has none. A carrier outlives an upgrade: the stop it
     /// spawns is then this binary, told a generation the old one bumped to,
     /// and reading 0 instead would stand it down with the job still running.
+    /// Or that stop is still the old binary's, which looks nowhere else: see
+    /// [`FenceLock::bump`]. Never created here.
     legacy: Option<PathBuf>,
 }
 
@@ -121,21 +130,64 @@ impl StopFence {
         let dir = self.path.parent().expect("fence paths have a parent");
         std::fs::create_dir_all(dir)
             .with_context(|| format!("cannot create stop fence directory {}", dir.display()))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| format!("cannot open stop fence {}", self.path.display()))?;
-        let taken = crate::lock::flock_exclusive(&file, wait)
-            .with_context(|| format!("cannot lock stop fence {}", self.path.display()))?;
-        Ok(taken.then(|| FenceLock {
+        let Some(file) = open_locked(&self.path, true, wait)?.taken() else {
+            return Ok(None);
+        };
+        // Second, always: an old mule takes only this one, so nobody holds it
+        // while waiting for the first.
+        let legacy = match &self.legacy {
+            Some(path) => match open_locked(path, false, wait)? {
+                Opened::Missing => None,
+                Opened::Busy => return Ok(None),
+                Opened::Locked(file) => Some(file),
+            },
+            None => None,
+        };
+        Ok(Some(FenceLock {
             file,
             path: self.path.clone(),
+            legacy_file: legacy,
             legacy: self.legacy.clone(),
         }))
     }
+}
+
+enum Opened {
+    Missing,
+    Busy,
+    Locked(File),
+}
+
+impl Opened {
+    fn taken(self) -> Option<File> {
+        match self {
+            Self::Locked(file) => Some(file),
+            Self::Missing | Self::Busy => None,
+        }
+    }
+}
+
+/// Open the fence at `path`, making it if `create`, and lock it.
+fn open_locked(path: &Path, create: bool, wait: bool) -> Result<Opened> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path);
+    let file = match file {
+        Err(error) if !create && error.kind() == ErrorKind::NotFound => {
+            return Ok(Opened::Missing);
+        }
+        file => file.with_context(|| format!("cannot open stop fence {}", path.display()))?,
+    };
+    let taken = crate::lock::flock_exclusive(&file, wait)
+        .with_context(|| format!("cannot lock stop fence {}", path.display()))?;
+    Ok(if taken {
+        Opened::Locked(file)
+    } else {
+        Opened::Busy
+    })
 }
 
 /// The fence, held; released on drop (or by the kernel when the holder dies).
@@ -143,6 +195,8 @@ impl StopFence {
 pub struct FenceLock {
     file: File,
     path: PathBuf,
+    /// The older mule's fence, held too if there was one.
+    legacy_file: Option<File>,
     legacy: Option<PathBuf>,
 }
 
@@ -158,21 +212,29 @@ impl FenceLock {
     /// path, and a waiter blocked on the old one would then lock a file nobody
     /// else sees. The number only grows, so the new digits are never shorter
     /// than the old and an unlocked reader cannot see an empty file.
+    ///
+    /// The older mule's fence, if there is one, moves first: the job is not
+    /// this carrier's until every stop that could end it stands down. One that
+    /// appeared since the lock was taken is an old child on its first attempt;
+    /// it is waited out here like any other.
     pub fn bump(&mut self) -> Result<u64> {
         let next = self.generation()? + 1;
-        let text = next.to_string();
-        (|| -> std::io::Result<()> {
-            self.file.write_all_at(text.as_bytes(), 0)?;
-            self.file.set_len(text.len() as u64)?;
-            self.file.sync_data()
-        })()
-        .with_context(|| format!("cannot write stop fence {}", self.path.display()))?;
+        if let Some(path) = &self.legacy {
+            if self.legacy_file.is_none() {
+                self.legacy_file = open_locked(path, false, true)?.taken();
+            }
+            if let Some(file) = &mut self.legacy_file {
+                let old = read_generation(file, path)?.unwrap_or(0);
+                write_generation(file, path, old + 1)?;
+            }
+        }
+        write_generation(&self.file, &self.path, next)?;
         Ok(next)
     }
 
     /// Remove the fence file while still holding it. Only after an `rm` proved
     /// the job gone: a waiter on the old inode then probes Missing, which is
-    /// harmless.
+    /// harmless. An older mule's stays: it may fence another host's job.
     pub fn unlink(self) -> Result<()> {
         match std::fs::remove_file(&self.path) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error)
@@ -190,6 +252,16 @@ fn settle_generation(own: Option<u64>, legacy: Option<&Path>) -> Result<u64> {
         (None, Some(legacy)) => Ok(read_fence_at(legacy)?.unwrap_or(0)),
         (None, None) => Ok(0),
     }
+}
+
+fn write_generation(file: &File, path: &Path, generation: u64) -> Result<()> {
+    let text = generation.to_string();
+    (|| -> std::io::Result<()> {
+        file.write_all_at(text.as_bytes(), 0)?;
+        file.set_len(text.len() as u64)?;
+        file.sync_data()
+    })()
+    .with_context(|| format!("cannot write stop fence {}", path.display()))
 }
 
 /// [`read_generation`] of the file at `path`; a missing file has none.

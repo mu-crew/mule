@@ -6,6 +6,7 @@
 //! against a real sshd (layer 3 covers that).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -55,10 +56,16 @@ fn scratch() -> PathBuf {
     dir
 }
 
-type Listeners = Arc<Mutex<HashMap<PathBuf, UnixListener>>>;
+/// The master's table, by the `(LOCAL, REMOTE)` it was given, to the byte: that
+/// is how it matches a cancel, and `PathBuf`'s `==` would forgive a mismatch.
+type Listeners = Arc<Mutex<HashMap<(OsString, String), UnixListener>>>;
 
-/// A master that binds on forward and drops the listener (not the file) on
-/// cancel.
+fn wire(local: &Path, remote: &str) -> (OsString, String) {
+    (local.as_os_str().to_owned(), remote.to_owned())
+}
+
+/// A master that binds on forward and drops the listener (not the file) on a
+/// cancel of the very same pair.
 fn master(fake: &Fake) -> Listeners {
     master_and(fake, |_| {})
 }
@@ -75,13 +82,13 @@ fn master_on(fake: &Fake, held: Listeners, also: impl Fn(&MuxOp) + Send + Sync +
     fake.on_mux(move |op| {
         also(op);
         match op {
-            MuxOp::ForwardUnix(local, _) => {
+            MuxOp::ForwardUnix(local, remote) => {
                 if let Ok(listener) = UnixListener::bind(local) {
-                    held.lock().unwrap().insert(local.clone(), listener);
+                    held.lock().unwrap().insert(wire(local, remote), listener);
                 }
             }
-            MuxOp::CancelUnix(local, _) => {
-                held.lock().unwrap().remove(local);
+            MuxOp::CancelUnix(local, remote) => {
+                held.lock().unwrap().remove(&wire(local, remote));
             }
             MuxOp::Check => {}
         }
@@ -232,13 +239,13 @@ fn a_wedge_does_not_roll_back_forwards_that_did_verify() {
     let bad_path = bad.clone();
     let inner = Arc::clone(&held);
     fake.on_mux(move |op| {
-        if let MuxOp::ForwardUnix(local, _) = op
+        if let MuxOp::ForwardUnix(local, remote) = op
             && *local != bad_path
         {
             inner
                 .lock()
                 .unwrap()
-                .insert(local.clone(), UnixListener::bind(local).unwrap());
+                .insert(wire(local, remote), UnixListener::bind(local).unwrap());
         }
     });
 
@@ -642,8 +649,8 @@ fn a_record_an_older_mule_kept_under_the_raw_spelling_is_still_cancelled() {
     let dir = scratch();
     std::fs::create_dir(dir.join("x")).unwrap();
     let alias = dir.join("x/../old");
-    let old = mule::forward::record_path(&host(), &dir.join("old")).with_file_name(format!(
-        "{:016x}",
+    let old = mule::lock::state_dir().join(format!(
+        "forwards/fwd/{:016x}",
         mule::forward::fnv1a(alias.as_os_str().as_encoded_bytes())
     ));
     std::fs::create_dir_all(old.parent().unwrap()).unwrap();
@@ -696,5 +703,104 @@ fn a_rollback_leaves_a_forward_another_call_made_since() {
             "{remote}: B was told this forward is up"
         );
         assert_eq!(read_record(&host(), &first).unwrap().remote, remote);
+    }
+}
+
+/// Two config entries for one master, the second naming its socket through a
+/// symlinked directory.
+fn aliases() -> [Host; 2] {
+    let dir = scratch();
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let config = Config::parse(&format!(
+        "[hosts.one]\ntarget = \"h\"\nsocket = \"{d}/real/m\"\n\
+         [hosts.two]\ntarget = \"h\"\nsocket = \"{d}/link/m\"\n",
+        d = dir.display()
+    ))
+    .unwrap();
+    ["one", "two"].map(|name| config.host(Some(name)).unwrap().clone())
+}
+
+#[test]
+fn hosts_that_share_a_master_share_its_forwards() {
+    isolate_state();
+    let ([one, two], local) = (aliases(), scratch().join("s"));
+    let fake = Fake::new();
+    let held = master(&fake);
+
+    forward(&fake, &one, &[spec(&local, "/r1")]).unwrap();
+    assert_eq!(read_record(&two, &local), read_record(&one, &local));
+    // Under a record each, this left /r1 in the table beside /r2: the wedge.
+    forward(&fake, &two, &[spec(&local, "/r2")]).unwrap();
+
+    let table: Vec<_> = held.lock().unwrap().keys().cloned().collect();
+    assert_eq!(table, [wire(&local, "/r2")]);
+    assert_eq!(read_record(&one, &local).unwrap().remote, "/r2");
+
+    let lock = lock_local(&one, &local).unwrap();
+    assert!(try_lock_local(&two, &local).unwrap().is_none());
+    drop(lock);
+    // Another master's forwards are its own.
+    assert!(read_record(&host(), &local).is_none());
+
+    unforward(&fake, &one, &[spec(&local, "/r2")]).unwrap();
+    assert!(held.lock().unwrap().is_empty());
+    assert!(read_record(&two, &local).is_none());
+}
+
+#[test]
+fn a_rollback_leaves_a_forward_made_since_under_another_name_of_the_host() {
+    isolate_state();
+    let ([one, two], dir) = (aliases(), scratch());
+    let (first, second) = (dir.join("1"), dir.join("2"));
+    let table: Listeners = Arc::default();
+    let a = Fake::new();
+    let (b_first, b_table, blocker) = (first.clone(), Arc::clone(&table), second.clone());
+    master_on(&a, Arc::clone(&table), move |op| {
+        // A's first act on its second LOCAL, which then fails.
+        if matches!(op, MuxOp::CancelUnix(local, _) if *local == blocker) && !blocker.exists() {
+            let b = Fake::new();
+            master_on(&b, Arc::clone(&b_table), |_| {});
+            forward(&b, &two, &[spec(&b_first, "/a")]).unwrap();
+            std::fs::write(&blocker, "not a socket").unwrap();
+        }
+    });
+
+    forward(&a, &one, &[spec(&first, "/a"), spec(&second, "/x")]).unwrap_err();
+
+    assert!(
+        mule::forward::listening(&first),
+        "the other caller was told this forward is up"
+    );
+    assert!(read_record(&one, &first).is_some());
+}
+
+#[test]
+fn a_spelling_only_a_path_comparison_forgives_is_still_cancelled() {
+    isolate_state();
+    let dir = scratch();
+    let plain = dir.join("s");
+    // `Path` calls each of these equal to `plain`. The master does not.
+    for alias in [
+        format!("{}/./s", dir.display()),
+        format!("{}//s", dir.display()),
+    ] {
+        assert_eq!(Path::new(&alias), plain, "or this proves nothing");
+        for undo in [false, true] {
+            let fake = Fake::new();
+            let held = master(&fake);
+            let aliased = Spec::parse(&format!("{alias}:/r")).unwrap();
+            forward(&fake, &host(), &[aliased]).unwrap();
+
+            if undo {
+                unforward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
+                assert!(held.lock().unwrap().is_empty(), "{alias}");
+            } else {
+                forward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
+                let table: Vec<_> = held.lock().unwrap().keys().cloned().collect();
+                assert_eq!(table, [wire(&plain, "/r")], "{alias}");
+                unforward(&fake, &host(), &[spec(&plain, "/r")]).unwrap();
+            }
+        }
     }
 }

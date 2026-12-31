@@ -324,3 +324,67 @@ fn a_log_still_held_open_ends_the_follow_at_the_bound() {
     assert!(started.elapsed() >= std::time::Duration::from_secs(5));
     assert!(fake.scripts().len() < 200, "bounded by the clock");
 }
+
+/// Another caller, queued from the first call on: the next one waits behind it.
+struct Overtaken {
+    fake: Fake,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl mule::transport::Transport for Overtaken {
+    fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
+        if let Some(release) = self.release.lock().unwrap().take() {
+            let lock = mule::lock::lock_path(&host.name);
+            let queue = lock.clone();
+            std::thread::spawn(move || {
+                mule::lock::with_lock_at(&queue, || {
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+                })
+            });
+            let queued = || {
+                std::fs::read_dir(&lock)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().starts_with("waiter."))
+            };
+            while !queued() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.fake.run_unlocked(host, script)
+    }
+
+    fn mux_op(&self, host: &Host, op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        self.fake.mux_op(host, op)
+    }
+}
+
+#[test]
+fn the_wait_for_a_finished_log_is_bounded_in_the_queue_too() {
+    isolate_state();
+    let busy = Host {
+        name: "busy".into(),
+        socket: "/tmp/mule-busy.sock".into(),
+        ..host()
+    };
+    let id = "abc123".parse().unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    let t = Overtaken {
+        fake: Fake::new(),
+        release: std::sync::Mutex::new(Some(held)),
+    };
+    t.fake.push(reply("rc=4\nalive=1\ndrained=0", 0, b""));
+    let started = std::time::Instant::now();
+
+    let code = follow(&t, &busy, &id, 0, &mut Vec::new()).unwrap();
+
+    assert_eq!(code, 4);
+    let took = started.elapsed().as_secs();
+    assert!((5..30).contains(&took), "{took}s");
+    assert_eq!(t.fake.scripts().len(), 1, "its turn never came");
+
+    // The ticket it gave up holds nobody back.
+    release.send(()).unwrap();
+    t.fake.push(reply("rc=4\nalive=0\ndrained=1", 0, b""));
+    assert_eq!(follow(&t, &busy, &id, 0, &mut Vec::new()).unwrap(), 4);
+}

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::wrapper::JobId;
+use crate::wrapper::{JobId, Token};
 
 /// The signals a foreground waiter treats as "stop the job and go".
 pub const STOP_SIGNALS: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
@@ -180,11 +180,14 @@ pub struct StopRetry<'a> {
 ///   is why a signal-path stop retries and records (`retry`): a single
 ///   attempt once failed on a down master into `/dev/null`, and six jobs ran
 ///   on unseen.
+/// - `owner`: the token the caller dispatched under. The child then ends only
+///   a job that token made, never another one that has the same id.
 pub fn rm_command(
     exe: &Path,
     config: Option<&Path>,
     host: &str,
     id: &JobId,
+    owner: Option<&Token>,
     retry: Option<&StopRetry>,
 ) -> Command {
     let mut command = Command::new(exe);
@@ -197,6 +200,9 @@ pub fn rm_command(
     command
         .args(["--quiet", "rm", "--host", host])
         .arg(id.as_str());
+    if let Some(owner) = owner {
+        command.arg("--owner").arg(owner.as_str());
+    }
     if let Some(retry) = retry {
         command
             .arg("--retry-for")
@@ -242,6 +248,7 @@ pub fn spawn_rm(
     config: Option<&Path>,
     host: &str,
     id: &JobId,
+    owner: Option<&Token>,
     retry: Option<&StopRetry>,
 ) -> io::Result<()> {
     spawn_detached(rm_command(
@@ -249,6 +256,7 @@ pub fn spawn_rm(
         config,
         host,
         id,
+        owner,
         retry,
     ))
 }

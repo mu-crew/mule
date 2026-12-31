@@ -6,9 +6,9 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 
 use crate::config::{Config, Host};
-use crate::probe::State;
+use crate::probe::{Cause, State};
 use crate::transport::{Output, Transport};
-use crate::wrapper::{JOBS_ROOT, JobId, state_dir};
+use crate::wrapper::{JOBS_ROOT, JobId, Token, state_dir};
 
 /// How far back `ls` reaches for finished jobs, absent `--all`.
 ///
@@ -309,7 +309,7 @@ fn list_script(host: &Host, all: bool) -> String {
                    close(dir \"/key\"); \
                  }} \
                  if (bad == \"\" && rc == \"\" && !(id in cmd_mtime) && !(id in alive)) \
-                   bad = \"no cmd: claimed by its key but not started\"; \
+                   bad = \"no cmd: reserved but not started\"; \
                  if (bad == \"\" && rc == \"\" && (id in pending)) \
                    bad = \"pending: the dispatch did not complete\"; \
                  age = now - dir_mtime[id]; if (age < 0) age = 0; \
@@ -532,10 +532,12 @@ pub fn kill(transport: &dyn Transport, host: &Host, id: &JobId) -> Result<i32> {
     // kill-session's failure hide that no-op. Cancel watch-{id} too, or a
     // capped job's sleeper lives until max_secs and can overwrite rc with 124.
     let script = format!(
-        "d={dir}; [ -f \"$d\"/rc ] || echo 137 > \"$d\"/rc; \
+        "d={dir}; [ -f \"$d\"/rc ] || {{ [ ! -d \"$d\" ] || {{ {cause}; }}; echo {killed} > \"$d\"/rc; }}; \
          tmux -L {socket} kill-session -t mule-{id} 2>/dev/null; \
          tmux -L {socket} kill-session -t watch-{id} 2>/dev/null; \
          cat \"$d\"/rc",
+        cause = Cause::Killed.record("\"$d\""),
+        killed = Cause::Killed.code(),
         socket = host.tmux_socket
     );
     let output = transport.run(host, &script)?;
@@ -553,6 +555,8 @@ pub fn kill(transport: &dyn Transport, host: &Host, id: &JobId) -> Result<i32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     One(JobId),
+    /// The job only if its state dir is still the one this token made.
+    Owned(JobId, Token),
     /// Every finished job, ignoring `keep_days`.
     ///
     /// Deliberately NOT "everything": `--all` never stops work. A running job
@@ -566,6 +570,16 @@ pub enum Target {
     /// Best-effort like `AllDone`, scoped to a caller's list: anything it
     /// cannot prove finished is skipped, never killed.
     Done(Vec<JobId>),
+}
+
+impl Target {
+    /// `id`, or only `owner`'s job of that id.
+    pub fn of(id: &JobId, owner: Option<&Token>) -> Self {
+        match owner {
+            Some(owner) => Self::Owned(id.clone(), owner.clone()),
+            None => Self::One(id.clone()),
+        }
+    }
 }
 
 /// The remote script behind `rm --done <id>...`.
@@ -682,6 +696,18 @@ done"#,
 /// directory behind an unsearchable parent, so it cannot tell "missing" from
 /// "cannot look". `ls -d` can, by its error (`LC_ALL=C` pins the text).
 pub fn remove_one_script(host: &Host, id: &JobId) -> String {
+    remove_script(host, id, None)
+}
+
+/// [`remove_one_script`], for `owner`'s job only when one is given.
+///
+/// For a stop nobody named the job to: a signal can land while a dispatch is
+/// finding that its id is another job's, and that job is not ours to end.
+/// `owner` goes into a state dir as it is made, before anything can run in it,
+/// so no dir, no `owner` in it, or another one all mean the caller has no job
+/// under this id: exit 0, touching nothing. One that cannot be read proves
+/// nothing, and is exit 1 like every other failed check.
+fn remove_script(host: &Host, id: &JobId, owner: Option<&Token>) -> String {
     let dir = state_dir(id);
     let socket = &host.tmux_socket;
     // On the fail-closed prelude ([`crate::remote`]), with its stop status
@@ -692,7 +718,7 @@ pub fn remove_one_script(host: &Host, id: &JobId) -> String {
     // after `rm -rf`.
     format!(
         "{prelude}mule_u_code=1; mule_socket={socket}; d={dir}; \
-         {kill_mule}{kill_watch}\
+         {ours}{kill_mule}{kill_watch}\
          mule_sessions; alive=; \
          if mule_has mule-{id}; then alive=\"$alive mule-{id}\"; fi; \
          if mule_has watch-{id}; then alive=\"$alive watch-{id}\"; fi; \
@@ -704,6 +730,11 @@ pub fn remove_one_script(host: &Host, id: &JobId) -> String {
          if mule_absent \"$d\" \"state dir\"; then echo {id}; exit 0; fi; \
          echo \"state dir $d could not be removed (kept)\" >&2; exit 1",
         prelude = crate::remote::PRELUDE,
+        ours = owner.map_or(String::new(), |owner| format!(
+            "if mule_absent \"$d\" \"state dir\"; then exit 0; fi; \
+             mule_regular \"$d/owner\" owner || exit 0; \
+             mule_read \"$d/owner\" owner; [ \"$REPLY\" = {owner} ] || exit 0; "
+        )),
         kill_mule = kill_session_proven(socket, &format!("mule-{id}")),
         kill_watch = kill_session_proven(socket, &format!("watch-{id}")),
     )
@@ -735,6 +766,7 @@ pub fn remove(transport: &dyn Transport, host: &Host, target: &Target) -> Result
 
     let script = match target {
         Target::One(id) => remove_one_script(host, id),
+        Target::Owned(id, owner) => remove_script(host, id, Some(owner)),
         // Presence of `rc` IS the definition of finished, the same test prune
         // uses -- so this is "prune now, ignoring the horizon".
         Target::Done(ids) => remove_done_script(host, ids),
@@ -795,8 +827,9 @@ pub fn prune(host: &Host) -> String {
     // a proof and anything less stops the whole prune, deleting nothing more
     // ([`crate::remote`]): in the ordinary passes a dir goes only with its
     // `key` seen not to exist, and either an `rc` read as a regular file
-    // (done) or, for an orphan, `rc` seen absent,
-    // `cmd` present and neither session in a list tmux gave. A `find -exec
+    // (done) or, for an orphan, `rc` seen absent, `cmd` present (or `owner`:
+    // a lease that died before its dispatch) and neither session in a list
+    // tmux gave. A `find -exec
     // test` that failed used to read as "no key" and delete a keyed job. Runs
     // in a subshell, so a stop ends the prune and never the dispatch it rides
     // in. Silenced on stdout as well: the dispatch's reply is its key hits and
@@ -864,7 +897,7 @@ pub fn prune(host: &Host) -> String {
              id=\"${{d##*/}}\"; \
              mule_absent \"$d/key\" key || continue; \
              mule_regular \"$d/rc\" rc && continue; \
-             mule_regular \"$d/cmd\" cmd || continue; \
+             mule_regular \"$d/cmd\" cmd || mule_regular \"$d/owner\" owner || continue; \
              mule_regular \"$d/pending\" pending && continue; \
              if mule_has \"mule-$id\" || mule_has \"watch-$id\"; then continue; fi; \
              rm -rf \"$d\" || mule_u \"cannot remove $d\"; \
@@ -910,6 +943,8 @@ pub struct RetryPolicy {
     /// read when signalled). `None` (exec's stop) is unfenced: nothing
     /// reattaches to an exec job.
     pub fence_gen: Option<u64>,
+    /// Stop the job only if this token made it ([`Target::Owned`]).
+    pub owner: Option<Token>,
     /// Where to write the stop-failure record on giving up, and what to remove
     /// on success.
     pub failed_file: Option<PathBuf>,
@@ -999,6 +1034,7 @@ pub fn remove_with_retry(
     clock: &dyn Clock,
     fence: &crate::stopfence::StopFence,
 ) -> Result<StopOutcome> {
+    let target = Target::of(id, policy.owner.as_ref());
     let started = clock.now();
     let deadline = started + policy.retry_for;
     let mut attempts = 0u32;
@@ -1022,7 +1058,7 @@ pub fn remove_with_retry(
             MASTER_POLL
         } else {
             attempts += 1;
-            match remove(t, host, &Target::One(id.clone())) {
+            match remove(t, host, &target) {
                 Ok(removed) => {
                     // Proven gone, so the fence can go: a waiter on the old
                     // inode then probes Missing, which is harmless.

@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use crate::config::Host;
-use crate::errors::{EXIT_CAPPED, EXIT_KILLED, MuleError};
+use crate::errors::MuleError;
 use crate::exec::{SESSION_END_WAIT, SETTLE_INTERVAL};
-use crate::probe::{Fetch, State, next_interval, probe};
+use crate::probe::{Cause, Fetch, State, next_interval, probe, probe_by};
 use crate::transport::{Output, Transport};
 use crate::wrapper::{JobId, state_dir};
 
@@ -203,12 +203,24 @@ fn wait_loop(
 ) -> Result<i32> {
     let started = Instant::now();
     let mut interval = Duration::from_secs(1);
-    // The job's code, and when it was first seen. Not when that probe began, as
-    // in `exec`: a probe queued past the bound would then allow no other.
-    let mut finished: Option<(i32, Instant)> = None;
+    // The job as first seen ended, and until when to wait for its log. From
+    // when it was seen, not when that probe began, as in `exec`: a probe
+    // queued past the bound would then allow no other.
+    let mut finished: Option<Finished> = None;
     loop {
-        let result = probe(transport, host, id, from)
-            .map_err(|error| error.context(MuleError::Dropped { id: id.to_string() }))?;
+        // Once the code is known the wait is for the log's last bytes only, so
+        // the bound covers the probe too, its place in the host's queue
+        // included: one stuck behind another caller, or on a host that had
+        // stopped answering, held back a code already in hand.
+        let result = match &finished {
+            None => probe(transport, host, id, from).map(Some),
+            Some(job) => probe_by(transport, host, id, from, job.until),
+        }
+        .map_err(|error| error.context(MuleError::Dropped { id: id.to_string() }))?;
+        let Some(result) = result else {
+            let job = finished.expect("only a finished job's probe has a deadline");
+            return Ok(job.unfinished(id, false));
+        };
         let new_bytes = !result.bytes.is_empty();
         if let Some(writer) = out.as_deref_mut() {
             writer.write_all(&result.bytes)?;
@@ -237,15 +249,21 @@ fn wait_loop(
             // own bytes are then the last. Bounded, as in `exec`: a job may
             // leave a server running for good.
             State::Done(code) => {
-                let (_, since) = *finished.get_or_insert_with(|| (code, Instant::now()));
                 if !settle || result.drained {
                     return Ok(code);
                 }
-                if !result.alive || since.elapsed() >= SESSION_END_WAIT {
-                    note_unfinished(id, code, result.alive);
-                    return Ok(code);
+                let job = finished.get_or_insert_with(|| Finished {
+                    code,
+                    cause: result.cause,
+                    until: Instant::now() + SESSION_END_WAIT,
+                });
+                if !result.alive {
+                    return Ok(job.unfinished(id, true));
                 }
                 std::thread::sleep(SETTLE_INTERVAL);
+                if Instant::now() >= job.until {
+                    return Ok(job.unfinished(id, false));
+                }
                 continue;
             }
             State::Orphan => {
@@ -253,9 +271,8 @@ fn wait_loop(
             }
             State::Missing => {
                 // Removed while its log settled: the code is known all the same.
-                if let Some((code, _)) = finished {
-                    note_unfinished(id, code, false);
-                    return Ok(code);
+                if let Some(job) = finished {
+                    return Ok(job.unfinished(id, true));
                 }
                 return Err(MuleError::MissingJob { id: id.to_string() }.into());
             }
@@ -272,22 +289,35 @@ fn wait_loop(
     }
 }
 
-/// Say that a finished job's log was not seen to end, so what was printed may
-/// lack its last bytes. Silent for a job mule itself cut off, whose code
-/// already says so. Fallible: the code still has to come out over a dead tty.
-fn note_unfinished(id: &JobId, code: i32, alive: bool) {
-    let mut err = std::io::stderr();
-    let _ = if alive {
-        writeln!(
-            err,
-            "mule: a process job {id} left behind still holds its output; what was printed may be incomplete\n  later: mule tail {id}"
-        )
-    } else if [EXIT_CAPPED, EXIT_KILLED].contains(&code) {
-        Ok(())
-    } else {
-        writeln!(
-            err,
-            "mule: the log of job {id} was not finalized; what was printed may be incomplete"
-        )
-    };
+/// A job that has ended, whose log has not been seen to.
+struct Finished {
+    code: i32,
+    cause: Option<Cause>,
+    until: Instant,
+}
+
+impl Finished {
+    /// The job's code, after saying that what was printed may lack its last
+    /// bytes: its session went without finalizing the log (`gone`), or the log
+    /// was still open at the bound. Silent for a log that ended because mule
+    /// cut the job off, which the code already says. Fallible: the code still
+    /// has to come out over a dead tty.
+    fn unfinished(&self, id: &JobId, gone: bool) -> i32 {
+        let mut err = std::io::stderr();
+        let _ = if !gone {
+            writeln!(
+                err,
+                "mule: job {id} ended but its log was not seen to within {}s: a process it left behind may still hold it; what was printed may be incomplete\n  later: mule tail {id}",
+                SESSION_END_WAIT.as_secs()
+            )
+        } else if Cause::explains(self.cause, self.code) {
+            Ok(())
+        } else {
+            writeln!(
+                err,
+                "mule: the log of job {id} was not finalized; what was printed may be incomplete"
+            )
+        };
+        self.code
+    }
 }

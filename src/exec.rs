@@ -29,12 +29,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::cleanup::{self, Signals};
 use crate::config::Host;
-use crate::errors::{
-    EXIT_CAPPED, EXIT_KILLED, EXIT_NO_MASTER, EXIT_TRUNCATED, MuleError, strict_code, strict_note,
-};
-use crate::probe::{Fetch, State, probe};
+use crate::errors::{EXIT_NO_MASTER, EXIT_TRUNCATED, MuleError, strict_code, strict_note};
+use crate::probe::{Cause, Fetch, READ_CAUSE, State, probe};
 use crate::transport::{InFlight, Ssh, Transport};
-use crate::wrapper::{Job, JobId, JobMetadata, JobMode, state_dir};
+use crate::wrapper::{Job, JobId, JobMetadata, JobMode, StateDir, Token, state_dir};
 
 const FIRST_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_INTERVAL: Duration = Duration::from_secs(1);
@@ -101,8 +99,8 @@ pub fn preflight(host: &Host, id: &JobId, request: &Request) -> Result<()> {
 }
 
 fn check_size(host: &Host, job: &Job) -> Result<()> {
-    let size =
-        crate::run::dispatch_script(host, job, None, false, crate::run::StateDir::Fresh).len();
+    let token = Token::new(); // Any: they are all one length.
+    let size = crate::run::dispatch_script(host, job, None, false, StateDir::Fresh(&token)).len();
     if size > MAX_DISPATCH_BYTES {
         bail!(
             "command too large for one dispatch ({size} bytes of remote script, limit \
@@ -124,11 +122,27 @@ fn exec_job(host: &Host, id: JobId, request: &Request) -> Job {
     }
 }
 
-/// Start the job under `id`. Silent: warnings go nowhere.
-pub fn start(transport: &dyn Transport, host: &Host, id: JobId, request: &Request) -> Result<()> {
+/// Start the job under `id`, as `token`'s. Silent: warnings go nowhere.
+pub fn start(
+    transport: &dyn Transport,
+    host: &Host,
+    id: JobId,
+    token: &Token,
+    request: &Request,
+) -> Result<()> {
     let job = exec_job(host, id, request);
     check_size(host, &job)?;
-    crate::run::dispatch(transport, host, job, None, false, &mut std::io::sink()).map(drop)
+    let state = StateDir::Fresh(token);
+    crate::run::dispatch_in(
+        transport,
+        host,
+        job,
+        None,
+        false,
+        state,
+        &mut std::io::sink(),
+    )
+    .map(drop)
 }
 
 /// Wait for the job, print its output, remove it, and return the exit code.
@@ -231,9 +245,11 @@ pub fn finish_coded(
 /// stdout. A session gone means something ended it with bytes still in the
 /// pipe: `mule kill` during the settle wait left a 10-byte prefix under exit 0.
 ///
-/// The codes a cut-off job ends with stand, since neither can pass for a whole
-/// answer: 124 from the `--max-secs` watchdog and 137 from `mule kill`. The
-/// partial output is still named on stderr and in [`PARTIAL_FILE_ENV`].
+/// The codes mule itself cut a job off with stand, since neither can pass for
+/// a whole answer: 124 from the `--max-secs` watchdog and 137 from `mule kill`,
+/// each known by the [`Cause`] it recorded. The same number from the command
+/// itself says nothing of the kind, and is 7 like any other. The partial
+/// output is still named on stderr and in [`PARTIAL_FILE_ENV`].
 ///
 /// Removal is proved, not hoped for: it is `rm <id>`'s own script
 /// ([`crate::jobs::remove_one_script`]), so exit 0 means both sessions and the
@@ -261,10 +277,11 @@ fn collect(
          mule_sessions; live=0; if mule_has mule-{id}; then live=1; fi; \
          dr=0; if mule_regular \"$d\"/drained drained; then dr=1; fi; \
          t=0; if mule_regular \"$d\"/truncated truncated; then t=1; fi; \
+         {READ_CAUSE}; \
          mule_size \"$d\"/log log; ls=$REPLY; \
          mule_size \"$d\"/err err; es=$REPLY; \
          if [ $es -gt {max} ]; then es={max}; t=1; fi; \
-         printf 'trunc=%s\\nlive=%s\\ndrained=%s\\nlog=%s\\nerr=%s\\nbytes:\\n' $t $live $dr $ls $es; \
+         printf 'trunc=%s\\nlive=%s\\ndrained=%s\\ncause=%s\\nlog=%s\\nerr=%s\\nbytes:\\n' $t $live $dr \"$cause\" $ls $es; \
          if [ $ls -gt 0 ]; then head -c $ls \"$d\"/log || mule_u \"cannot read $d/log\"; fi; \
          if [ $es -gt 0 ]; then head -c $es \"$d\"/err || mule_u \"cannot read $d/err\"; fi; \
          ( {remove} ) >/dev/null || exit {REMOVAL_FAILED}; exit 0",
@@ -285,7 +302,7 @@ fn collect(
         .windows(MARKER.len())
         .position(|window| window == MARKER)
         .context("invalid exec reply: missing bytes marker")?;
-    let (mut truncated, mut live, mut drained) = (false, None, None);
+    let (mut truncated, mut live, mut drained, mut cause) = (false, None, None, None);
     let (mut log_len, mut err_len) = (0usize, 0usize);
     for line in String::from_utf8_lossy(&output.stdout[..marker]).lines() {
         if let Some(value) = line.strip_prefix("trunc=") {
@@ -294,6 +311,8 @@ fn collect(
             live = Some(value == "1");
         } else if let Some(value) = line.strip_prefix("drained=") {
             drained = Some(value == "1");
+        } else if let Some(value) = line.strip_prefix("cause=") {
+            cause = Cause::parse(value)?;
         } else if let Some(value) = line.strip_prefix("log=") {
             log_len = value.parse().context("invalid log size in exec reply")?;
         } else if let Some(value) = line.strip_prefix("err=") {
@@ -303,7 +322,7 @@ fn collect(
     let live = live.context("invalid exec reply: missing live")?;
     let cut = !drained.context("invalid exec reply: missing drained")?;
     let partial = truncated || cut;
-    let kept = !partial || (!truncated && !live && [EXIT_CAPPED, EXIT_KILLED].contains(&code));
+    let kept = !partial || (!truncated && !live && Cause::explains(cause, code));
     let bytes = &output.stdout[marker + MARKER.len()..];
     if bytes.len() < log_len + err_len {
         bail!("exec reply is shorter than its header says");
@@ -414,10 +433,18 @@ pub enum Cancel {
     InProcess,
 }
 
-/// Stop `id` the way `cancel` says. Errors are dropped: on the signal path
-/// stdio is already `/dev/null`, and on the others the caller is returning
-/// its own error.
-fn stop(cancel: Cancel, config: Option<&std::path::Path>, host: &Host, id: &JobId, retry: bool) {
+/// Stop `id` the way `cancel` says, if it is the job `token` made: a signal
+/// can land while the dispatch is still finding that the id is another job's.
+/// Errors are dropped: on the signal path stdio is already `/dev/null`, and on
+/// the others the caller is returning its own error.
+fn stop(
+    cancel: Cancel,
+    config: Option<&std::path::Path>,
+    host: &Host,
+    id: &JobId,
+    token: &Token,
+    retry: bool,
+) {
     match cancel {
         Cancel::Detach => {
             // Retried like a lease's stop, but unfenced and unrecorded:
@@ -428,12 +455,13 @@ fn stop(cancel: Cancel, config: Option<&std::path::Path>, host: &Host, id: &JobI
                 fence_gen: None,
                 failed_file: None,
             });
-            let _ = cleanup::spawn_rm(config, &host.name, id, retry.as_ref());
+            let _ = cleanup::spawn_rm(config, &host.name, id, Some(token), retry.as_ref());
         }
         // A fresh `Ssh`, not the gated one: the gate is closed by now, and
         // this call is the one the signal path exists to make.
         Cancel::InProcess => {
-            let _ = crate::jobs::remove(&Ssh, host, &crate::jobs::Target::One(id.clone()));
+            let target = crate::jobs::Target::of(id, Some(token));
+            let _ = crate::jobs::remove(&Ssh, host, &target);
         }
     }
 }
@@ -450,6 +478,7 @@ pub fn run_cli(
     strict: bool,
 ) -> Result<i32> {
     let mut id = crate::run::draw_id();
+    let token = Token::new();
     // Before the signal handlers, the gate and every transport call: an
     // oversize command was never dispatched, so there is nothing to clean up.
     preflight(host, &id, request)?;
@@ -463,12 +492,13 @@ pub fn run_cli(
     // remote script runs on -- so the detached `rm` would be refused.
     let ssh = InFlight::new(Ssh);
     let calls = ssh.stopper();
-    // The id to stop, replaced if it turns out to be another job's.
+    // The id to stop, replaced if it turns out to be another job's. Until
+    // then only `token` keeps that job from being stopped for ours.
     let named = Arc::new(std::sync::Mutex::new(id.clone()));
     {
         let host = host.clone();
         let named = Arc::clone(&named);
-        let config = config.clone();
+        let (config, token) = (config.clone(), token.clone());
         signals.on_signal(move |signal| {
             // First, so nothing below can panic on a dead tty (see
             // `redirect_stdio_to_null`).
@@ -485,14 +515,14 @@ pub fn run_cli(
             let id = named
                 .lock()
                 .map_or_else(|poisoned| poisoned.into_inner().clone(), |id| (*id).clone());
-            stop(cancel, config.as_deref(), &host, &id, true);
+            stop(cancel, config.as_deref(), &host, &id, &token, true);
             std::process::exit(cleanup::exit_status_for(signal));
         });
     }
 
     let mut draws = 1;
     let started = loop {
-        match start(&ssh, host, id.clone(), request) {
+        match start(&ssh, host, id.clone(), &token, request) {
             Err(error) if crate::run::id_in_use(&error) && draws < crate::run::ID_DRAWS => {
                 draws += 1;
                 id = crate::run::draw_id();
@@ -517,7 +547,7 @@ pub fn run_cli(
             return Ok(EXIT_NO_MASTER);
         }
         // The dispatch may have landed before the reply was lost.
-        stop(cancel, config.as_deref(), host, &id, false);
+        stop(cancel, config.as_deref(), host, &id, &token, false);
         return Err(error);
     }
 
@@ -541,7 +571,7 @@ pub fn run_cli(
     if result.is_err() {
         park_if_signalled(&signals);
         // No id was ever printed, so nobody else can remove this job.
-        stop(cancel, config.as_deref(), host, &id, false);
+        stop(cancel, config.as_deref(), host, &id, &token, false);
     }
     result
 }

@@ -12,7 +12,7 @@ use mule::config::{Config, Host};
 use mule::errors::{EXIT_TRUNCATED, MuleError};
 use mule::exec::{Request, finish, finish_coded, next_interval, start};
 use mule::transport::{Fake, Output};
-use mule::wrapper::JobId;
+use mule::wrapper::{JobId, Token};
 
 fn isolate_state() {
     use std::sync::Once;
@@ -109,6 +109,7 @@ fn start_dispatches_one_silent_round_trip_even_over_the_running_cap() {
         &fake,
         &host(),
         id(),
+        &Token::new(),
         &Request {
             cmd: "git rev-parse HEAD",
             cwd: None,
@@ -134,6 +135,7 @@ fn start_without_a_master_is_the_exit_three_error() {
         &Fake::no_master(),
         &host(),
         id(),
+        &Token::new(),
         &Request {
             cmd: "true",
             cwd: None,
@@ -494,19 +496,19 @@ fn the_collect_script_removes_with_the_rm_proof_not_a_bare_rm() {
 
 /// The collect reply when something ended the job's session with its log
 /// pipeline still running.
-fn collected_cut(log: &str) -> Output {
+fn collected_cut(cause: &str, log: &str) -> Output {
     Output::ok(format!(
-        "trunc=0\nlive=0\ndrained=0\nlog={}\nerr=0\nbytes:\n{log}",
+        "trunc=0\nlive=0\ndrained=0\ncause={cause}\nlog={}\nerr=0\nbytes:\n{log}",
         log.len()
     ))
 }
 
 #[test]
 fn a_session_that_went_with_its_log_unfinished_is_partial() {
-    let run = |rc: i32| {
+    let run = |rc: i32, cause: &str| {
         let fake = Fake::new();
-        fake.push(state(&format!("rc={rc}\nalive=0")));
-        fake.push(collected_cut("prefix"));
+        fake.push(state(&format!("rc={rc}\nalive=0\ncause={cause}")));
+        fake.push(collected_cut(cause, "prefix"));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
         assert_eq!(out, b"prefix");
@@ -516,11 +518,17 @@ fn a_session_that_went_with_its_log_unfinished_is_partial() {
         code
     };
 
-    assert_eq!(run(0), 7, "never a prefix under the command's code");
-    assert_eq!(run(3), 7);
+    assert_eq!(run(0, ""), 7, "never a prefix under the command's code");
+    assert_eq!(run(3, ""), 7);
     // The watchdog's and kill's codes already say the job was cut off.
-    assert_eq!(run(124), 124);
-    assert_eq!(run(137), 137);
+    assert_eq!(run(124, "timed_out"), 124);
+    assert_eq!(run(137, "killed"), 137);
+    // The same numbers from the command itself say nothing of the kind (an
+    // OOM kill, a `timeout` of its own), nor does a cause that lost its race.
+    assert_eq!(run(124, ""), 7);
+    assert_eq!(run(137, ""), 7);
+    assert_eq!(run(0, "timed_out"), 7);
+    assert_eq!(run(137, "timed_out"), 7);
 }
 
 #[test]

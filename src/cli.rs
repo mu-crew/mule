@@ -463,7 +463,7 @@ pub enum Commands {
         /// `rm <id>`, exit 0 does not prove every id is gone.
         #[arg(
             long,
-            conflicts_with_all = ["all", "retry_for", "fence_gen", "failed_file"]
+            conflicts_with_all = ["all", "retry_for", "fence_gen", "owner", "failed_file"]
         )]
         done: bool,
         /// Retry for up to SECS (monotonic) until the job is proven gone
@@ -480,6 +480,12 @@ pub enum Commands {
         /// stop began: exit 0 at once, with nothing removed or recorded.
         #[arg(long, value_name = "N", requires = "retry_for", conflicts_with = "all")]
         fence_gen: Option<u64>,
+        /// Stop only the job this token was dispatched under
+        ///
+        /// For a stop no user named the job to: ids are short, and the one it
+        /// was given may be another job's. Exit 0 then, with nothing removed.
+        #[arg(long, value_name = "TOKEN", conflicts_with = "all")]
+        owner: Option<crate::wrapper::Token>,
         /// On giving up, write a one-line record here; on success, remove it
         #[arg(
             long,
@@ -1669,6 +1675,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             done,
             retry_for,
             fence_gen,
+            owner,
             failed_file,
             host,
         } => {
@@ -1679,6 +1686,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 let policy = crate::jobs::RetryPolicy {
                     retry_for: std::time::Duration::from_secs(secs),
                     fence_gen,
+                    owner,
                     failed_file,
                 };
                 let fence = crate::stopfence::StopFence::for_job(&host.name, &id);
@@ -1714,7 +1722,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 crate::jobs::Target::AllDone
             } else {
                 match <[_; 1]>::try_from(ids) {
-                    Ok([id]) => crate::jobs::Target::One(id),
+                    Ok([id]) => crate::jobs::Target::of(&id, owner.as_ref()),
                     Err(ids) if ids.is_empty() => anyhow::bail!(
                         "name a job, or pass --all to remove every finished one\n  \
                          mule rm <id>\n  mule rm --all"

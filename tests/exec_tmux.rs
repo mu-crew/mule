@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use mule::config::Host;
 use mule::exec::{Request, finish, start};
 use mule::transport::{MuxOp, Output, Transport};
-use mule::wrapper::JobId;
+use mule::wrapper::{JobId, Token};
 
 fn tmux_available() -> bool {
     Command::new("tmux").arg("-V").output().is_ok()
@@ -149,7 +149,14 @@ impl Server {
             cwd,
             max_secs: None,
         };
-        start(&self.transport, &self.host, id.clone(), &request).unwrap();
+        start(
+            &self.transport,
+            &self.host,
+            id.clone(),
+            &Token::new(),
+            &request,
+        )
+        .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = finish(
             &self.transport,
@@ -338,6 +345,7 @@ fn a_binary_log_survives_the_round_trip() {
         &server.transport,
         &server.host,
         id.clone(),
+        &Token::new(),
         &Request {
             cmd: "printf '\\000\\377a\\n'",
             cwd: None,
@@ -426,6 +434,7 @@ fn a_removal_that_fails_is_a_fatal_error_not_the_commands_exit_code() {
         &server.transport,
         &server.host,
         id.clone(),
+        &Token::new(),
         &Request {
             cmd: "true",
             cwd: None,
@@ -515,7 +524,14 @@ fn a_job_killed_while_its_log_drains_is_exit_seven() {
         cwd: None,
         max_secs: None,
     };
-    start(&server.transport, &server.host, id.clone(), &request).unwrap();
+    start(
+        &server.transport,
+        &server.host,
+        id.clone(),
+        &Token::new(),
+        &request,
+    )
+    .unwrap();
     let killed = std::cell::Cell::new(false);
     let (mut out, mut err) = (Vec::new(), Vec::new());
 

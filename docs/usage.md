@@ -168,6 +168,8 @@ spawns. You rarely type it. It waits for a missing master (a `-O check` every
 and stops at a soft deadline: no attempt starts after it, but one in flight is
 not cut short.
 `--failed-file F` writes one line there on giving up and removes it on success.
+`--owner T` removes the job only if it was dispatched under the token `T`, so
+a stop never ends another job that has the same id (exit 0, nothing removed).
 `--fence-gen N` stands down (exit 0, nothing removed) once the job has been
 reattached; a lease always passes the generation it owned at dispatch. A lease's stop retries for 10 minutes and records to
 `<job_file>.<id>.stop-failed`:
@@ -208,7 +210,7 @@ means exactly that; read the log as final only once `drained` is `true`.
 
 `unknown` covers every probe that did not complete: a state path behind an
 unsearchable directory, a tmux that cannot be queried, a tool that failed, an
-`rc` that exists but will not read, a key claimed by a lease that has not
+`rc` that exists but will not read, an id reserved by a lease that has not
 started its job, a refused or dropped session. Never read it as "gone". Exit 3 still means no master. Plain `poll`
 is unchanged: a missing job is exit 1, `job <id> not found`.
 
@@ -259,7 +261,7 @@ is any other kind of file. Paths are passed to ssh as arguments, never through a
 shell, and neither may contain `:`.
 
 Forwarding one LOCAL to a second REMOTE is safe through `mule forward`, which
-remembers what it forwarded (`~/.local/state/mule/forwards/`). Doing it by hand
+remembers what it forwarded, per control socket. Doing it by hand
 with `ssh -O forward` can wedge the master's forward table, and **exit 3** from
 `forward` means exactly that: stop, and ask a human to run the printed
 `ssh -O exit` and `ssh -MNf` commands. The master command now includes
@@ -490,9 +492,10 @@ a foreground holder, and holds no session in between: a probe per tick (1s
 settling to 5s) over mule's own connection.
 
 - **The id is in `F` before the job exists** (one line, mode 0600, written
-  atomically). If the write fails, nothing is dispatched (exit 1). The stop is
-  always `mule rm --host H $(cat F)`, even if the lease died a moment after
-  writing it.
+  atomically), and only once the host has reserved it for this lease. If the
+  write fails, nothing is dispatched (exit 1). The stop is always
+  `mule rm --host H $(cat F)`, even if the lease died a moment after writing
+  it. A lease that ends without an `F` started nothing.
 - **Forwards** each `--forward-unix` as `mule forward` does, straight away
   (REMOTE need not exist yet), and re-forwards when LOCAL is removed or
   replaced, or the master is replaced.

@@ -63,21 +63,98 @@ pub const JOBS_ROOT: &str = "${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs";
 /// [`crate::remote::CANNOT_TELL`] and from anything a shell or ssh returns.
 pub(crate) const ID_IN_USE: i32 = 85;
 
-/// Make `$mule_d`, the state dir of a new job, or stop the script with
-/// [`ID_IN_USE`].
+/// Whose a state dir is: the `owner` file in it, written as the dir is made.
+///
+/// An id is 24 bits, so it does not say whose job it names: another job may
+/// have drawn it first, or since. Whoever makes a dir records its own token
+/// there, and whatever acts on the id later without a user having named it --
+/// a signal's cleanup, a keyed dispatch after its claim, the watchdog -- acts
+/// only on a dir that still holds that token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// A token no other reservation has. One serves for every id a caller
+    /// draws in turn: it says "mine", not which.
+    #[allow(clippy::new_without_default)] // Two defaults would not be equal.
+    pub fn new() -> Self {
+        let half = crate::jobfile::random_u64;
+        Self(format!("{:016x}{:016x}", half(), half()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for Token {
+    type Err = anyhow::Error;
+
+    /// Strict for [`JobId`]'s reason: it reaches a remote script as text.
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if raw.len() != 32 || !raw.bytes().all(hex) {
+            anyhow::bail!("invalid owner token {raw:?}: expected 32 lowercase hex digits");
+        }
+        Ok(Self(raw.to_string()))
+    }
+}
+
+impl std::fmt::Display for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A shell test: is `dir` (quoted) still the reservation `token` made? Builtins
+/// only, and anything but the token itself, an unreadable file included, is no.
+fn owned_by(dir: &str, token: &Token) -> String {
+    format!(
+        "{{ mule_o=; {{ read -r mule_o < {dir}/owner; }} 2>/dev/null; [ \"$mule_o\" = {token} ]; }}"
+    )
+}
+
+/// Make `$mule_d`, the state dir of a new job, as `token`'s, or stop the
+/// script with [`ID_IN_USE`].
 ///
 /// A plain `mkdir` of the last component, which is the claim: it creates the
 /// dir or fails, atomically. An id is 24 bits, so two jobs can draw the same
 /// one, and `mkdir -p` accepted the other job's dir: a new job then reported
 /// the old one's `rc` and overwrote its log.
-pub(crate) fn make_state_dir(id: &JobId) -> String {
+///
+/// `owner` goes in before anything else, so a dir without one holds nothing
+/// that runs.
+pub(crate) fn make_state_dir(id: &JobId, token: &Token) -> String {
     format!(
         "{{ [ -d \"${{mule_d%/*}}\" ] || mkdir -p \"${{mule_d%/*}}\"; }} && \
          {{ mule_e=$(mkdir \"$mule_d\" 2>&1) || {{ \
               if [ -e \"$mule_d\" ] || [ -L \"$mule_d\" ]; then \
                 echo 'mule: job id {id} is already in use' >&2; exit {ID_IN_USE}; \
               fi; \
-              printf '%s\\n' \"$mule_e\" >&2; false; }}; }}",
+              printf '%s\\n' \"$mule_e\" >&2; false; }}; }} && \
+         {{ echo {token} > \"$mule_d/owner\" || {{ rm -rf \"$mule_d\"; false; }}; }}",
+    )
+}
+
+/// Fail, setting `mule_dup`, if either session a job named `id` may have
+/// exists: another job's, whose state dir went or sits under another state
+/// root. `new-session` refuses a second `mule-<id>` by itself; nothing refused
+/// a `watch-<id>` left by an old capped job, which slept on until it could end
+/// a new job of the same id. An answer that proves neither fails too.
+///
+/// `server exited unexpectedly` is a server that went with its last session,
+/// so it holds neither.
+fn sessions_free(host: &Host, id: &JobId) -> String {
+    format!(
+        "{{ mule_e=$(tmux -L {socket} list-sessions -F '#{{session_name}}' 2>&1) || case $mule_e in \
+              *'no server running'*|*'error connecting to'*'No such file or directory'*|*'server exited unexpectedly'*) mule_e=;; \
+              *) printf '%s\\n' \"$mule_e\" >&2; false;; \
+            esac; }} && \
+         case \"\n$mule_e\n\" in \
+           *\"\nmule-{id}\n\"*|*\"\nwatch-{id}\n\"*) \
+             echo 'mule: job id {id} is already in use' >&2; mule_dup=1; false;; \
+         esac",
+        socket = host.tmux_socket,
     )
 }
 
@@ -87,20 +164,45 @@ pub(crate) fn make_state_dir(id: &JobId) -> String {
 const EXIT_NO_WATCHDOG: i32 = 125;
 
 pub fn dispatch_script(host: &Host, job: &Job) -> String {
-    dispatch_script_with(host, job, "", false)
+    dispatch_script_with(host, job, "", StateDir::Fresh(&Token::new()))
+}
+
+/// Whose state dir a dispatch may find already there, and the token of the
+/// one it starts the job in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateDir<'a> {
+    /// Nobody's: a dir under this id is another job's.
+    Fresh(&'a Token),
+    /// This job's own, made by [`crate::run::claim`].
+    Claimed(&'a Token),
+}
+
+impl<'a> StateDir<'a> {
+    fn token(self) -> &'a Token {
+        match self {
+            Self::Fresh(token) | Self::Claimed(token) => token,
+        }
+    }
 }
 
 /// [`dispatch_script`], with `first` (a `cmd && ` prefix, e.g. writing the
 /// job's key) run inside the guarded body, so its failure rolls back too.
 ///
-/// `claimed` is for a keyed lease, whose claim has already made this job's
-/// state dir: the dir is then expected, but only if the key lookup that runs
-/// before this script (`$hit`) found the key held by this very id.
-pub(crate) fn dispatch_script_with(host: &Host, job: &Job, first: &str, claimed: bool) -> String {
+/// A [`StateDir::Claimed`] dir must still be the claim: a lease that stalled
+/// in between may find it gone (someone ran `rm`, and was told the job is
+/// gone, so nothing starts), or made again by another job that drew the id.
+/// `$mule_d` is written to, and rolled back, only while it is ours.
+pub(crate) fn dispatch_script_with(
+    host: &Host,
+    job: &Job,
+    first: &str,
+    state: StateDir<'_>,
+) -> String {
+    let token = state.token();
     let body = match job.mode {
-        JobMode::Pipe => pipe_dispatch_script(host, job, false),
-        JobMode::Exec => pipe_dispatch_script(host, job, true),
-        JobMode::Tui => tui_dispatch_script(host, job),
+        JobMode::Pipe => pipe_dispatch_script(host, job, token, false),
+        JobMode::Exec => pipe_dispatch_script(host, job, token, true),
+        JobMode::Tui => tui_dispatch_script(host, job, token),
     };
     // A dispatch that fails leaves no definite state. `pending` is made first and goes only once the job's session has
     // started, so a dir with no `rc` and `pending` still in it reads
@@ -126,22 +228,29 @@ pub(crate) fn dispatch_script_with(host: &Host, job: &Job, first: &str, claimed:
     // parse beside a started job (fault injection).
     //
     // Only sessions this dispatch tried to make are killed (`mule_try`), and
-    // none if tmux called its name a duplicate (`mule_dup`): that session is
-    // another job's, whose state dir went or sits under another state root.
-    // Killing it on the way out ended a job this dispatch never owned.
+    // none if the name was another job's (`mule_dup`), whose state dir went or
+    // sits under another state root. Killing it on the way out ended a job
+    // this dispatch never owned. Nothing at all is rolled back once the dir is
+    // no longer ours: whoever took it away saw our sessions gone first.
     let dir = state_dir(&job.id);
-    let make = make_state_dir(&job.id);
-    let make = if claimed {
-        format!(
-            "{{ [ \"$hit\" = \"existing={}\" ] || {{ {make}; }}; }}",
-            job.id
-        )
-    } else {
-        make
+    let make = match state {
+        StateDir::Fresh(token) => make_state_dir(&job.id, token),
+        StateDir::Claimed(_) => format!(
+            "{{ mule_own || {{ \
+                 if [ -e \"$mule_d\" ] || [ -L \"$mule_d\" ]; then \
+                   echo 'mule: job id {id} is another job now' >&2; exit {ID_IN_USE}; \
+                 fi; \
+                 echo 'mule: job {id} was removed before it started; nothing was started' >&2; \
+                 false; }}; }}",
+            id = job.id
+        ),
     };
     format!(
-        "mule_try=; mule_dup=; mule_d={dir}; {make} && : > \"$mule_d/pending\" && \
-         if {{ {first}{body}; }}; then rm -f \"$mule_d/pending\" >/dev/null 2>&1; :; \
+        "mule_try=; mule_dup=; mule_d={dir}; mule_own() {own}; \
+         {make} && : > \"$mule_d/pending\" && \
+         if {{ {free} && mule_own && {first}{body}; }}; then \
+           if mule_own; then rm -f \"$mule_d/pending\" >/dev/null 2>&1; fi; :; \
+         elif ! mule_own; then false; \
          else \
            mule_k=0; \
            if [ -n \"$mule_try\" ] && [ -z \"$mule_dup\" ]; then \
@@ -155,12 +264,14 @@ pub(crate) fn dispatch_script_with(host: &Host, job: &Job, first: &str, claimed:
            if [ $mule_k = 0 ]; then rm -rf \"$mule_d\"; fi; \
            if [ -n \"$mule_dup\" ]; then exit {ID_IN_USE}; fi; false; \
          fi",
+        own = owned_by("\"$mule_d\"", token),
+        free = sessions_free(host, &job.id),
         socket = host.tmux_socket,
         id = job.id,
     )
 }
 
-fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
+fn pipe_dispatch_script(host: &Host, job: &Job, token: &Token, split_err: bool) -> String {
     let dir = state_dir(&job.id);
     let command = encode_command(job.cmd.as_bytes());
     let cd = cd_clause(host, job);
@@ -231,7 +342,7 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
              {record}",
             socket = host.tmux_socket,
             id = job.id,
-            watchdog = watchdog_launch(host, job),
+            watchdog = watchdog_launch(host, job, token),
             body = body(&cd, &shell),
             record = record("$rc"),
         )
@@ -249,7 +360,7 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
         log_consumer(&dir, host.max_log_bytes)
     );
     format!(
-        "printf %s {command} | base64 -d > \"$mule_d/cmd.tmp\" && mv -f \"$mule_d/cmd.tmp\" \"$mule_d/cmd\" && \
+        "printf %s {command} | base64 -d > \"$mule_d/cmd.tmp\" && mule_own && mv -f \"$mule_d/cmd.tmp\" \"$mule_d/cmd\" && \
          {{ {}; }}",
         new_session(&start)
     )
@@ -302,7 +413,7 @@ fn new_session(start: &str) -> String {
     )
 }
 
-fn tui_dispatch_script(host: &Host, job: &Job) -> String {
+fn tui_dispatch_script(host: &Host, job: &Job, token: &Token) -> String {
     let dir = state_dir(&job.id);
     let command = encode_command(job.cmd.as_bytes());
     let cd = cd_clause(host, job);
@@ -316,7 +427,7 @@ fn tui_dispatch_script(host: &Host, job: &Job) -> String {
             format!(
                 "mule_w=; if {}; then mule_w=1; {run}; \
                  else echo \"{NO_WATCHDOG}\"; rc={EXIT_NO_WATCHDOG}; fi",
-                watchdog_launch(host, job)
+                watchdog_launch(host, job, token)
             ),
             format!(
                 "if [ -n \"$mule_w\" ]; then \
@@ -346,7 +457,7 @@ fn tui_dispatch_script(host: &Host, job: &Job) -> String {
     // encoding may wrap; `base64 -d` skips the newlines. `echo`, not `printf
     // %s`: tmux runs the string through strftime first.
     format!(
-        "printf %s {command} | base64 -d > \"$mule_d/cmd.tmp\" && mv -f \"$mule_d/cmd.tmp\" \"$mule_d/cmd\" && \
+        "printf %s {command} | base64 -d > \"$mule_d/cmd.tmp\" && mule_own && mv -f \"$mule_d/cmd.tmp\" \"$mule_d/cmd\" && \
          printf %s {wrapper} | base64 -d > {dir}/wrapper && \
          printf %s {consumer} | base64 -d > {dir}/pipe && echo tui > {dir}/mode && \
          mule_p=$(printf %s {dir} | base64) && \
@@ -435,13 +546,20 @@ const NO_WATCHDOG: &str = "mule: the --max-secs watchdog did not start; the comm
 /// exits. Whichever path finishes first destroys the other session. 124
 /// follows GNU timeout and is distinct from mule kill's 137. Write 124 only
 /// when rc is missing, matching the job path, so a concurrent kill's 137 is
-/// not overwritten.
-fn watchdog_launch(host: &Host, job: &Job) -> String {
+/// not overwritten; the `cause` before it is what tells it from a command's
+/// own 124 ([`crate::probe::Cause`]).
+///
+/// It acts only on the job it was started for. A session killed from outside
+/// leaves its watchdog asleep, and another job may have the id by the time it
+/// wakes: that job was ended with 124 long before any bound of its own.
+fn watchdog_launch(host: &Host, job: &Job, token: &Token) -> String {
     let dir = state_dir(&job.id);
     let body = format!(
-        "sleep {secs}; if tmux -L {socket} has-session -t mule-{id} 2>/dev/null; then \
-         if [ ! -f {dir}/rc ]; then echo 124 > {dir}/rc.wd && mv -f {dir}/rc.wd {dir}/rc; fi; \
+        "sleep {secs}; if {own} && tmux -L {socket} has-session -t mule-{id} 2>/dev/null; then \
+         if [ ! -f {dir}/rc ]; then {cause}; echo 124 > {dir}/rc.wd && mv -f {dir}/rc.wd {dir}/rc; fi; \
          tmux -L {socket} kill-session -t mule-{id}; fi",
+        own = owned_by(&dir, token),
+        cause = crate::probe::Cause::TimedOut.record(&dir),
         socket = host.tmux_socket,
         id = job.id,
         secs = job.max_secs,
