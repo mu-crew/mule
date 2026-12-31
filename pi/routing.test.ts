@@ -321,8 +321,8 @@ test("a light command keeps Pi's timeout on a host without timeout(1)", async ()
 			const found = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
 			symlinkSync(found, join(bin, tool));
 		}
-		const run = (command: string, timeout: number) => spawnSync("/bin/bash", ["-c", bashJob(command, { muzzle: join(dir, "absent"), timeout }).command], {
-			env: { PATH: bin }, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL",
+		const run = (command: string, timeout: number) => spawnSync("/bin/bash", ["--norc", "--noprofile", "-c", bashJob(command, { muzzle: join(dir, "absent"), timeout }).command], {
+			env: { PATH: bin, HOME: dir }, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL",
 		});
 		assert.ok(!existsSync(join(bin, "timeout")));
 
