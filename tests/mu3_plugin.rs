@@ -40,6 +40,10 @@ case "$verb" in
       --no-detach|--strict-codes) shift ;; --) shift; break ;;
       *) echo "fake mule: unexpected arg $1" >&2; exit 2 ;; esac; done
     [ -z "$cwd" ] || cd "$cwd" || { echo "mule: cannot cd to $cwd" >&2; exit 1; }
+    if [ -x "$HOME/git" ]; then
+      MULE_TEST_GIT=$(command -v git)
+      export MULE_TEST_GIT PATH="$HOME:$PATH"
+    fi
     out=$(mktemp); err=$(mktemp)
     sh -c "$1" >"$out" 2>"$err"; rc=$?
     if [ $rc = 3 ]; then echo "mule: command exited 3 (remapped to 8)" >&2; rc=8; fi
@@ -103,6 +107,24 @@ impl Fx {
 
     fn work(&self) -> PathBuf {
         self.root.join("work")
+    }
+
+    /// Inject a diagnostic from the worktree-root lookup, leaving other git calls real.
+    fn shim_git_top_level(&self, diagnostic: &str) {
+        let shim = self.root.join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *' rev-parse --show-toplevel') {diagnostic} ;;
+esac
+exec "$MULE_TEST_GIT" "$@"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// Run the plugin once with `line` on stdin.
@@ -455,6 +477,78 @@ fn a_missing_worktree_is_worktree_gone() {
     assert_eq!(e["code"], -32001);
 }
 
+#[test]
+fn a_path_below_a_regular_file_is_worktree_gone() {
+    let fx = Fx::new();
+    let file = fx.work().join("file");
+    std::fs::write(&file, "").unwrap();
+    let e = fx.err(
+        "ok",
+        "workspace.status",
+        json!({"path": file.join("child")}),
+    );
+    assert_eq!(e["code"], -32001, "{e}");
+}
+
+#[test]
+fn a_git_discovery_boundary_without_a_repo_is_worktree_gone() {
+    let fx = Fx::new();
+    fx.shim_git_top_level(
+        r#"printf '%s\n' 'fatal: not a git repository (or any parent up to mount point /)' 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2; exit 128"#,
+    );
+    let e = fx.err("ok", "workspace.status", json!({"path": fx.work()}));
+    assert_eq!(e["code"], -32001, "{e}");
+}
+
+#[test]
+fn a_git_warning_does_not_change_the_worktree_root() {
+    let fx = Fx::new();
+    let (path, head) = repo(&fx.work(), "proj", &[("a", "1")]);
+    fx.shim_git_top_level("echo 'warning: worktree discovery warning' >&2");
+    let status = fx.ok("workspace.status", json!({"path": path}));
+    assert_eq!(status["head_sha"], head);
+}
+
+#[test]
+fn a_broken_git_directory_is_an_inspection_error() {
+    let fx = Fx::new();
+    let path = fx.work().join("broken");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join(".git"), "gitdir: nowhere\\n").unwrap();
+    let e = fx.err("ok", "workspace.status", json!({"path": path}));
+    assert_eq!(e["code"], -32000, "{e}");
+}
+
+#[test]
+fn an_inaccessible_worktree_is_neither_gone_nor_removed() {
+    let fx = Fx::new();
+    let parent = fx.work().join("No such file or directory");
+    let path = parent.join("tree");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can traverse the directory despite the mode.
+    let denied =
+        std::fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    let result = denied.then(|| {
+        (
+            fx.rpc("ok", "workspace.status", json!({"path": path})),
+            fx.rpc(
+                "ok",
+                "workspace.remove",
+                json!({"effect_id": "denied", "path": path}),
+            ),
+        )
+    });
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some((status, remove)) = result {
+        let status = status.reply.unwrap();
+        assert_eq!(status["error"]["code"], -32000, "{status}");
+        let remove = remove.reply.unwrap();
+        assert!(remove.get("error").is_some(), "{remove}");
+        assert!(path.is_dir());
+    }
+}
+
 // --- host / link ------------------------------------------------------------
 
 #[test]
@@ -561,6 +655,18 @@ fn workspace_lifecycle_is_idempotent_on_effect_id() {
         fx.ok("effect.reconcile", json!({"effect_id": "eff-2"}))["state"],
         "not_applied"
     );
+    // Seeing the original directory after losing contact cannot settle a
+    // remove. Only its disappearance proves the intended state.
+    let uncertain = json!({"effect_id": "eff-rm", "path": path, "force": true});
+    assert!(
+        fx.rpc("unreachable", "workspace.remove", uncertain)
+            .reply
+            .is_none()
+    );
+    assert_eq!(
+        fx.ok("effect.reconcile", json!({"effect_id": "eff-rm"}))["state"],
+        "unknown"
+    );
     let mut forced = rm.clone();
     forced["force"] = json!(true);
     assert_eq!(
@@ -568,6 +674,10 @@ fn workspace_lifecycle_is_idempotent_on_effect_id() {
         json!({"removed": true})
     );
     assert!(!path.exists());
+    assert_eq!(
+        fx.ok("effect.reconcile", json!({"effect_id": "eff-rm"})),
+        json!({"state": "applied", "result": {"removed": true}})
+    );
     // The branch, and so the work, survives the worktree.
     assert_eq!(git(&repo_dir, &["rev-parse", "mu3/eff-1"]), base);
     // Idempotent: replay and reconcile both say applied.
@@ -652,9 +762,11 @@ fn an_unknown_outcome_sends_no_response_and_reconciles_later() {
     assert!(o.stderr.contains("outcome unknown"), "{}", o.stderr);
     let led: Value = serde_json::from_slice(&std::fs::read(fx.ledger("eff-u")).unwrap()).unwrap();
     assert_eq!(led["state"], "unknown");
-    // The remote is reachable again and nothing happened there.
+    // The remote is reachable, but the worktree could still be created later.
     let r = fx.ok("effect.reconcile", json!({"effect_id": "eff-u"}));
-    assert_eq!(r["state"], "not_applied");
+    assert_eq!(r["state"], "unknown");
+    let led: Value = serde_json::from_slice(&std::fs::read(fx.ledger("eff-u")).unwrap()).unwrap();
+    assert_eq!(led["state"], "unknown");
 
     // Same story, but the worktree did get made before contact was lost.
     let prep2 =

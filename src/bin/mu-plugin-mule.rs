@@ -12,8 +12,8 @@
 //! (protocol, "Process"): `exec --no-detach` stops the remote job from inside
 //! that group, and mu kills the group a grace after it cancels.
 
-use std::collections::HashMap;
-use std::io::{BufRead, Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,11 +25,17 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 mod mule_lease;
+mod plugin_common;
+
+use plugin_common::{bundled_mule, clip_encoded, drain, signal};
 
 /// sha256 of mu's `schemas/plugin-protocol-v1.json` with the D15 file-handle wire.
 const SCHEMA: &str = "sha256:54d56d9a865c4e9302f2b63158cb595010ecbb0b59037550609a54d79392ac36";
 /// Per stream, read from the child. Not the reply bound: see `ENCODED_STREAM`.
 const MAX_OUTPUT: usize = 128 * 1024;
+/// Raw script plus cwd. Base64 expands this to 96 KiB, leaving 16 KiB of
+/// mule's dispatch budget for the wrapper and configuration-dependent text.
+const MAX_SCRIPT_BYTES: usize = 72 * 1024;
 /// Per stream, AFTER JSON escaping. mu rejects a protocol line over 1 MiB
 /// (1,048,576) and poisons the plugin for the invocation, so the bound is on
 /// the encoded reply: NUL is six bytes (`\u0000`), measured 1,572,953 for two
@@ -114,14 +120,6 @@ fn fail(out: &Out, id: &Value, kind: &str, message: &str, remedy: Option<&str>) 
     );
 }
 
-/// A `cargo install` or a build puts both binaries in one directory.
-fn bundled_mule() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("mule")))
-        .filter(|p| p.is_file())
-}
-
 fn first_line(s: &str) -> String {
     s.lines()
         .find(|l| !l.trim().is_empty())
@@ -131,45 +129,18 @@ fn first_line(s: &str) -> String {
         .collect()
 }
 
-/// Keep at most `MAX_OUTPUT` bytes of a stream and drain the rest, so a chatty
-/// child never blocks on a full pipe. Returns the kept bytes and whether any
-/// were dropped.
-fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<(Vec<u8>, bool)> {
-    thread::spawn(move || {
-        let (mut kept, mut cut) = (Vec::new(), false);
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = r.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            let room = MAX_OUTPUT - kept.len();
-            if n > room {
-                cut = true;
-            }
-            kept.extend_from_slice(&buf[..n.min(room)]);
-        }
-        (kept, cut)
-    })
-}
-
 struct Ran {
     code: Option<i32>,
     stdout: String,
     stderr: String,
     partial: bool,
     timed_out: bool,
-    cancelled: bool,
 }
 
-fn signal(pid: i32, sig: i32) {
-    // SAFETY: plain kill(2); a stale pid at worst fails with ESRCH.
-    unsafe { libc::kill(pid, sig) };
-}
-
-/// `ps` rows as (pid, ppid). `ps` rather than /proc: macOS has none.
+/// Live `ps` rows as (pid, ppid). `ps` rather than /proc: macOS has none.
 fn process_table() -> Vec<(i32, i32)> {
     let Ok(out) = mule::helper::PS.command().and_then(|mut cmd| {
-        cmd.args(["-A", "-o", "pid=,ppid="])
+        cmd.args(["-A", "-o", "pid=,ppid=,stat="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -179,8 +150,11 @@ fn process_table() -> Vec<(i32, i32)> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
-            let mut f = l.split_whitespace().map(|n| n.parse::<i32>().ok());
-            Some((f.next()??, f.next()??))
+            let mut f = l.split_whitespace();
+            let pid = f.next()?.parse().ok()?;
+            let parent = f.next()?.parse().ok()?;
+            // PID 1 may take a while to reap a killed orphan.
+            (!f.next()?.starts_with('Z')).then_some((pid, parent))
         })
         .collect()
 }
@@ -202,15 +176,11 @@ fn descendants(root: i32) -> Vec<i32> {
     found
 }
 
-fn orphaned(pid: i32) -> bool {
-    process_table().iter().any(|r| r.0 == pid && r.1 == 1)
-}
-
 static PARTIALS: AtomicU64 = AtomicU64::new(0);
 
 enum Run {
     Done(Ran),
-    /// Cancelled before dispatch: nothing ran.
+    /// Cancelled before dispatch or after reaping the child.
     Cancelled,
     /// The wire deadline had passed at the moment of dispatch: nothing ran.
     Expired,
@@ -243,6 +213,11 @@ fn run_mule(
         std::process::id(),
         PARTIALS.fetch_add(1, Ordering::SeqCst)
     ));
+    if let Err(e) = std::fs::remove_file(&partial_file)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
     let mule = ctx.mule_path();
     match remaining_at(deadline, now_ms()) {
         Err(()) => return Ok(Run::Expired),
@@ -264,12 +239,12 @@ fn run_mule(
     // Publish, then re-read the flag: a cancel that set it just before we
     // published saw pid 0 and signalled nothing, so this check is its signal.
     live.pid.store(pid, Ordering::SeqCst);
-    let so = drain(child.stdout.take().unwrap());
-    let se = drain(child.stderr.take().unwrap());
+    let so = drain::<8192>(child.stdout.take().unwrap(), MAX_OUTPUT);
+    let se = drain::<8192>(child.stderr.take().unwrap(), MAX_OUTPUT);
     let start = Instant::now();
     let mut stopping: Option<Instant> = None;
     let mut timed_out = false;
-    let mut tracked: Vec<i32> = Vec::new();
+    let mut tracked = HashSet::new();
     let mut last_scan = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -292,10 +267,12 @@ fn run_mule(
             }
         } else if let Some(t) = stopping {
             if t.elapsed() >= STOP_GRACE {
+                let kids = descendants(pid);
                 signal(pid, libc::SIGKILL);
-                for k in descendants(pid) {
-                    signal(k, libc::SIGKILL);
+                for k in &kids {
+                    signal(*k, libc::SIGKILL);
                 }
+                tracked.extend(kids);
             } else if last_scan.elapsed() >= Duration::from_millis(100) {
                 last_scan = Instant::now();
                 tracked.extend(descendants(pid));
@@ -303,42 +280,35 @@ fn run_mule(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    // mule is gone; whatever it left behind is an orphan of ours.
-    for k in tracked {
-        if orphaned(k) {
-            signal(k, libc::SIGKILL);
+    // Killing an orphan can reparent its own children to PID 1; bound the reap loop.
+    let orphan_deadline = Instant::now() + Duration::from_secs(2);
+    while !tracked.is_empty() && Instant::now() < orphan_deadline {
+        let mut found_orphan = false;
+        for (pid, parent) in process_table() {
+            if parent == 1 && tracked.contains(&pid) {
+                signal(pid, libc::SIGKILL);
+                found_orphan = true;
+            }
         }
+        if !found_orphan {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
     let (so, cut_o) = so.join().unwrap_or_default();
     let (se, cut_e) = se.join().unwrap_or_default();
     let upstream = partial_file.exists();
     let _ = std::fs::remove_file(&partial_file);
+    if live.cancelled.load(Ordering::SeqCst) {
+        return Ok(Run::Cancelled);
+    }
     Ok(Run::Done(Ran {
         code: status.code().filter(|_| status.signal().is_none()),
         stdout: String::from_utf8_lossy(&so).into_owned(),
         stderr: String::from_utf8_lossy(&se).into_owned(),
         partial: cut_o || cut_e || upstream,
         timed_out,
-        cancelled: live.cancelled.load(Ordering::SeqCst),
     }))
-}
-
-/// Keep a prefix of `s` whose JSON encoding is at most `max` bytes (quotes
-/// excluded), cut on a char boundary. Returns whether anything was dropped.
-fn clip_encoded(s: String, max: usize) -> (String, bool) {
-    let mut used = 0;
-    for (i, c) in s.char_indices() {
-        let w = match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        };
-        if used + w > max {
-            return (s[..i].to_string(), true);
-        }
-        used += w;
-    }
-    (s, false)
 }
 
 /// A `mule exec --strict-codes` result as a protocol answer: 3 is mule's
@@ -432,10 +402,30 @@ fn link_exec(ctx: &Ctx, live: &Live, id: &Value, params: &Value) {
             None,
         );
     };
-    if let Err(e) = cfg.host(Some(&host)) {
-        return fail(&ctx.out, id, "permanent", &format!("{e:#}"), None);
-    }
+    let host_config = match cfg.host(Some(&host)) {
+        Ok(host) => host,
+        Err(e) => return fail(&ctx.out, id, "permanent", &format!("{e:#}"), None),
+    };
     let cwd = params["cwd"].as_str().unwrap_or(".");
+    if script.len().saturating_add(cwd.len()) > MAX_SCRIPT_BYTES {
+        return fail(
+            &ctx.out,
+            id,
+            "permanent",
+            &format!("script and cwd exceed the {MAX_SCRIPT_BYTES}-byte dispatch budget"),
+            None,
+        );
+    }
+    let request = mule::exec::Request {
+        cmd: script,
+        cwd: Some(cwd),
+        max_secs: None,
+    };
+    // A job ID's contents do not change the wrapped dispatch size.
+    let sample_id = "000000".parse().expect("valid six-digit job ID");
+    if let Err(e) = mule::exec::preflight(host_config, &sample_id, &request) {
+        return fail(&ctx.out, id, "permanent", &e.to_string(), None);
+    }
     let timeout = Duration::from_millis(params["timeoutMs"].as_u64().unwrap_or(20_000));
     let args: Vec<String> = [
         "exec",
@@ -465,9 +455,8 @@ fn link_exec(ctx: &Ctx, live: &Live, id: &Value, params: &Value) {
             &format!("cannot run mule: {e}"),
             None,
         ),
-        Ok(Run::Cancelled) => {} // cancelled before dispatch: nothing ran
+        Ok(Run::Cancelled) => {} // mu ignores any answer now
         Ok(Run::Expired) => expired(&ctx.out, id),
-        Ok(Run::Done(r)) if r.cancelled => {} // mu ignores any answer now
         Ok(Run::Done(r)) => match exec_answer(&host, r) {
             Ok(v) => reply(&ctx.out, id, v),
             Err((kind, msg, remedy)) => fail(
@@ -515,7 +504,6 @@ fn check_steps(ctx: &Ctx, live: &Live, id: &Value, params: &Value) {
         }
         Ok(Run::Cancelled) => return,
         Ok(Run::Expired) => return expired(&ctx.out, id),
-        Ok(Run::Done(r)) if r.cancelled => return,
         Ok(Run::Done(r)) if r.code != Some(0) => {
             vec![json!({"step": "master", "ok": false, "detail": first_line(&r.stderr)})]
         }
@@ -681,7 +669,7 @@ fn handshake(instance: &str) -> Value {
             // A cancelled exec runs `rm` in-process, which can outlast the grace.
             "remoteOnTimeout": "unknown",
             "quiescence": "provable",
-            "maxScriptBytes": 128 * 1024,
+            "maxScriptBytes": MAX_SCRIPT_BYTES,
             "checks": ["reach"],
         }, "job": {
             "kind": "lease",
@@ -739,10 +727,10 @@ fn main() {
     mule::helper::snapshot_path();
     // `--config PATH` is the only option; it is read once, at the handshake.
     let mut config_path = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
-        match (a.as_str(), args.next()) {
-            ("--config", Some(p)) => config_path = Some(std::path::PathBuf::from(p)),
+        match (a.to_str(), args.next()) {
+            (Some("--config"), Some(p)) => config_path = Some(std::path::PathBuf::from(p)),
             _ => {
                 eprintln!("usage: mu-plugin-mule [--config PATH]");
                 std::process::exit(2);
@@ -825,7 +813,6 @@ mod tests {
             stderr: stderr.into(),
             partial: false,
             timed_out: false,
-            cancelled: false,
         }
     }
 
@@ -889,6 +876,80 @@ mod tests {
         assert!(!marker.exists());
         assert!(!ctx.spawned.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_kills_nested_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mpm-cancel-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("mule");
+        let pids = dir.join("pid");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+trap 'exit 0' TERM
+sh -c '
+  trap "" TERM
+  sleep 60 &
+  printf "%s\n" "$!" >"$1"
+  wait
+' nested "$4" </dev/null >/dev/null 2>&1 &
+wait
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = Ctx {
+            out: Arc::new(Mutex::new(std::io::stdout())),
+            calls: Arc::default(),
+            mule: Some(bin),
+            config_path: None,
+            snap: Arc::default(),
+            spawned: Arc::default(),
+        };
+        let snap = Snap {
+            instance: String::new(),
+            hosts: None,
+            config: Some(dir.join("c.toml")),
+        };
+        let live = Live::default();
+        let args = [pids.to_str().unwrap().to_owned()];
+        let (leaf, result) = thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| run_mule(&ctx, &snap, &live, &args, Duration::from_secs(10), None));
+            let t = Instant::now();
+            let leaf = loop {
+                if let Some(pid) = std::fs::read_to_string(&pids)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                {
+                    break Some(pid);
+                }
+                if t.elapsed() >= Duration::from_secs(5) {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            live.cancelled.store(true, Ordering::SeqCst);
+            (leaf, worker.join().unwrap())
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        let leaf = leaf.expect("nested helper never started");
+        let ps = Command::new("ps")
+            .args(["-p", &leaf.to_string(), "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&ps.stdout);
+        let alive = ps.status.success() && !state.trim_start().starts_with('Z');
+        if alive {
+            signal(leaf, libc::SIGKILL);
+        }
+        assert!(matches!(result.unwrap(), Run::Cancelled));
+        assert!(
+            !alive,
+            "nested helper {leaf} survived cancellation ({state})"
+        );
     }
 
     #[test]

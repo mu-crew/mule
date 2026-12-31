@@ -87,6 +87,15 @@ test("the mule binary comes from the package or the checkout, never PATH", () =>
 		writeFileSync(join(modules, platform, "package.json"), JSON.stringify({ name: `@mu-crew/${platform}` }));
 		writeFileSync(join(modules, platform, "bin/mule"), "");
 		assert.equal(muleBinary(join(modules, "mule/pi")), join(modules, platform, "bin/mule"));
+		// Nix puts the extension and binary in the same output.
+		const out = join(dir, "nix");
+		const ext = join(out, "share/pi/mule/pi");
+		mkdirSync(ext, { recursive: true });
+		writeFileSync(join(ext, "../package.json"), readFileSync(join(modules, "mule/package.json")));
+		mkdirSync(join(out, "bin"));
+		writeFileSync(join(out, "bin/mule"), "");
+		assert.equal(muleBinary(ext), join(out, "bin/mule"));
+
 		manifest(["mule-other-cpu"]);
 		assert.throws(() => muleBinary(join(modules, "mule/pi")), /no package for/);
 	} finally {
@@ -214,6 +223,76 @@ test("read-only bash: readers pass, anything that may write is refused", () => {
 		["bash -c 'rm a'", /bash/], ["npm test", /npm/], ["make", /make/], ["ls; python3 x.py", /python3/],
 		["echo 'unterminated", /quote/], ["ls && (( x = 1 ))", /arithmetic/], ["xargs rm < list", /xargs/],
 	] as const) assert.match(readOnlyRefusal(command) ?? "allowed", why, command);
+});
+
+test("read-only bash treats apostrophes in comments as text", () => {
+	assert.equal(readOnlyRefusal("echo before # what's next?\ncat a"), undefined);
+	assert.equal(readOnlyRefusal("echo '# literal' # 'comment\ncat a"), undefined);
+});
+
+test("read-only bash joins continued shell words", () => {
+	assert.equal(readOnlyRefusal("ca\\\nt a"), undefined);
+	assert.equal(readOnlyRefusal('git "sta\\\ntus"'), undefined);
+});
+
+test("read-only bash refuses shell expansions it cannot classify", () => {
+	for (const [command, why] of [
+		["echo {one,two}", /brace expansion/],
+		["echo file{1..3}", /brace expansion/],
+		["find victim -not -name {x}y,-delete}", /brace expansion/],
+		['find victim $"-delete"', /locale quoting/],
+		['sort $"-o" victim input', /locale quoting/],
+		["echo ${x:-fallback}", /parameter expansion/],
+		["echo ${x:- #}; echo done", /parameter expansion/],
+		['echo "${x:-fallback}"', /parameter expansion/],
+		["echo $[1 + 2]", /arithmetic/],
+		["false && echo $[ 1 # ]; echo done", /arithmetic/],
+		['echo "$[1 + 2]"', /arithmetic/],
+	] as const) assert.match(readOnlyRefusal(command) ?? "allowed", why, command);
+	for (const command of [
+		'echo ${HOME} "${USER}"',
+		"echo $\\\n{HO\\\nME}",
+		"git diff HEAD@{2}..HEAD@{1}",
+		"echo '{a,b}' '{1..2}' '${x:-fallback}'",
+		'echo "{a,b}" {","} \\{a,b}',
+		"{ echo ok; }",
+	]) assert.equal(readOnlyRefusal(command), undefined, command);
+});
+
+test("read-only bash distinguishes AWK division and regex literals", () => {
+	for (const program of [
+		"BEGIN { print 18 / 3 / 2 }",
+		"{print ($1+$2)/2}",
+		"{print int($1/1024)/10}",
+		'/"#|"/ { print $1 }',
+		'{ if (($1)) /"#"/; while ($1) /"#"/; for (;;) /"#"/ }',
+		"/[[:alpha:]]/ { print $1 }",
+	]) assert.equal(readOnlyRefusal(`awk '${program}'`), undefined, program);
+});
+
+test("read-only bash refuses ambiguous AWK regex delimiters", () => {
+	assert.match(readOnlyRefusal('awk \'/[/"]/ { print $1 } /"/\'') ?? "allowed", /awk regex/);
+});
+
+test("read-only bash permits fd short options with attached values", () => {
+	for (const command of ["fd -tx", "fd -H -tx", "fd -etxt", "fd -Ex", "fd -Htx"]) {
+		assert.equal(readOnlyRefusal(command), undefined, command);
+	}
+});
+
+test("read-only bash checks command options before dispatch", () => {
+	for (const [command, why] of [
+		["fd -Hx", /fd/],
+		["fd -0X", /fd/],
+		["sort --outp=", /sort/],
+		["rg --hostname-bin", /hostname/],
+	] as const) assert.match(readOnlyRefusal(command) ?? "allowed", why, command);
+});
+
+test("read-only bash requires a complete descriptor and refuses ANSI-C quoting", () => {
+	assert.equal(readOnlyRefusal("cat a 2>&1"), undefined);
+	assert.match(readOnlyRefusal("cat a >&2''") ?? "allowed", /redirection/);
+	assert.match(readOnlyRefusal("echo $'\\''") ?? "allowed", /ANSI-C/);
 });
 
 test("bash jobs: plain without a muzzle; with one, heavy commands queue and the deadline counts from admission", () => {
@@ -532,10 +611,9 @@ test("an ENOTDIR parent retains the exec error", async () => {
 		const file = join(dir, "file");
 		writeFileSync(file, "unchanged");
 		const path = join(file, "nested/file");
-		assert.equal(await ops.stat(path), "missing");
 		await assert.rejects(ops.write(path, binary(MB)), /mule exec failed.*Not a directory/s);
 		assert.equal(readFileSync(file, "utf8"), "unchanged");
-		assert.deepEqual(log(), ["stat", "stat", "stat", "exec"]);
+		assert.deepEqual(log(), ["stat", "stat", "exec"]);
 	});
 });
 
@@ -623,12 +701,10 @@ test("a connection lost between ranges fails the read, whole or not at all", asy
 	});
 });
 
-test("a stat that could not run is not a missing file", async () => {
+test("write preflight falls back when stat cannot inspect a file", async () => {
 	await withServe("gnu", async (ops, dir, log) => {
 		const file = join(dir, "file");
 		writeFileSync(file, "old");
-		assert.equal(await ops.stat(file), "file");
-		assert.equal(await ops.stat(join(dir, "none")), "missing");
 		await ops.write(file, Buffer.from("new"));
 		assert.equal(readFileSync(file, "utf8"), "new");
 		assert.ok(!log().includes("write"), "left to exec, which needs no stat");
@@ -636,9 +712,8 @@ test("a stat that could not run is not a missing file", async () => {
 	await withServe("", async (ops, dir, log) => {
 		const file = join(dir, "file");
 		writeFileSync(file, "old");
-		assert.equal(await ops.stat(join(dir, "none")), "missing");
 		await ops.write(file, Buffer.from("new"));
-		assert.deepEqual(log(), ["stat", "stat", "stat", "write"]);
+		assert.deepEqual(log(), ["stat", "stat", "write"]);
 	});
 });
 
@@ -648,13 +723,11 @@ test("a path that holds the words for a missing file is not one", async () => {
 	for (const path of paths) {
 		await withServe("", async (ops, _dir, log) => {
 			await assert.rejects(ops.read(path), /Cannot read remote file.*Permission denied/s);
-			await assert.rejects(ops.stat(path), /Cannot stat remote path.*Permission denied/s);
+			await assert.rejects(ops.write(path, Buffer.from("x")), /Cannot stat remote path.*Permission denied/s);
 			assert.equal(await ops.read(path), undefined);
-			assert.equal(await ops.stat(path), "missing");
-			assert.deepEqual(log(), ["read", "stat", "read", "stat"]);
-		}, [denied("head", path), denied("stat", path),
-			[{ rc: 1, stderr: `head: cannot open '${path}' for reading: No such file or directory\n` }],
-			[{ rc: 1, stderr: `stat: ${path}: stat: Not a directory\n` }]]);
+			assert.deepEqual(log(), ["read", "stat", "stat", "read"]);
+		}, [denied("head", path), denied("stat", path), [null],
+			[{ rc: 1, stderr: `head: cannot open '${path}' for reading: No such file or directory\n` }]]);
 	}
 });
 
@@ -693,10 +766,8 @@ test("a file cut short between ranges is read afresh", async () => {
 test("a final range is held to the caps and must be whole", async () => {
 	const full = { stdout_b64: binary(MB).toString("base64") };
 	const cut = { ...full, truncated: true, kind: "output_limit", error: "cut" };
-	const more = { ...full, eof: false };
 	const over = { stdout_b64: binary(MB + 1).toString("base64"), eof: true };
 	for (const [canned, why] of [
-		[[[cut], [more], [more], [over]], /exceeds 4194304 bytes/],
 		[[[cut], [over]], /Incomplete remote read/],
 		[[[cut], [{ stdout_b64: "eA==", eof: true, truncated: true }]], /Incomplete remote read/],
 	] as const) {

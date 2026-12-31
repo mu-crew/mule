@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { isAbsolute, posix } from "node:path";
-import { MasterRequired, MAX_FILE_BYTES, READ_PAGE_BYTES, type FileKind, type JobOutput, type JobState, type WorkspaceOps } from "./ops.ts";
+import { posix } from "node:path";
+import { MasterRequired, MAX_FILE_BYTES, READ_PAGE_BYTES, type JobOutput, type JobState, type WorkspaceOps } from "./ops.ts";
 
 export const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 // mule base64-wraps the script and caps the full dispatch at 112 KiB. Leave
@@ -103,7 +103,6 @@ export class MuleExecBackend implements WorkspaceOps {
 	readonly #config?: string;
 
 	constructor({ bin, host, config }: { bin: string; host: string; config?: string }) {
-		if (!isAbsolute(bin)) throw new Error("Use an absolute mule binary path");
 		this.#bin = bin;
 		this.#host = host;
 		this.#config = config;
@@ -138,9 +137,6 @@ export class MuleExecBackend implements WorkspaceOps {
 		if (Buffer.byteLength(guarded) + Buffer.byteLength(cwd ?? "") > SCRIPT_BYTES) throw new Error("File operation exceeds dispatch budget");
 		return this.#call("exec", ["--strict-codes", "--max-secs", String(FILE_OP_SECONDS), ...(cwd ? ["--cwd", cwd] : []), "--", guarded], BATCH_OUTPUT_BYTES + 4096);
 	}
-
-	/** A short fixed script on the host, its output discarded. */
-	async command(script: string) { await this.#fixed(script); }
 
 	/**
 	 * The workspace root and, in the same round trip, the host's muzzle and
@@ -231,7 +227,6 @@ export class MuleExecBackend implements WorkspaceOps {
 	}
 
 	async #page(path: string, page: number, signal?: AbortSignal) {
-		if (!Number.isSafeInteger(page) || page < 0 || page > MAX_FILE_BYTES / READ_PAGE_BYTES) throw new Error("Invalid file page");
 		const p = quote(path);
 		const { code, data } = await this.#submit(`
 if [ ! -e ${p} ] && [ ! -L ${p} ]; then exit ${MISSING}; fi
@@ -240,18 +235,6 @@ dd if=${p} bs=${READ_PAGE_BYTES} skip=${page} count=1`, READ_PAGE_BYTES, signal)
 		if (code === MISSING) return undefined;
 		if (code !== 0) throw new Error(`Cannot read remote file: ${path}`);
 		return data;
-	}
-
-	async stat(path: string, signal?: AbortSignal): Promise<FileKind> {
-		const p = quote(path);
-		const { code, data } = await this.#submit(`
-if [ -f ${p} ]; then printf file
-elif [ -d ${p} ]; then printf directory
-elif [ -e ${p} ] || [ -L ${p} ]; then printf other
-else printf missing; fi`, 9, signal);
-		const kind = data.toString();
-		if (code !== 0 || !["file", "directory", "other", "missing"].includes(kind)) throw new Error(`Cannot stat remote path: ${path}`);
-		return kind as FileKind;
 	}
 
 	/** Create parents for a new serve write. Paths through symlinks keep the exec route. */
