@@ -3706,10 +3706,10 @@ fn stop_children(id: &str) -> usize {
         .args(["-ax", "-o", "args="])
         .output()
         .unwrap();
-    let needle = format!("rm --host live {id} --retry-for");
+    let head = format!("rm --host live {id} ");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter(|line| line.contains(&needle))
+        .filter(|line| line.contains(&head) && line.contains("--retry-for"))
         .count()
 }
 
