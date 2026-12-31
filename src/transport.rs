@@ -975,8 +975,9 @@ impl<T: Transport> InFlight<T> {
     }
 }
 
-impl<T: Transport> Transport for InFlight<T> {
-    fn run_unlocked(&self, host: &Host, script: &str) -> Result<Output> {
+impl<T: Transport> InFlight<T> {
+    /// Run one locked call through the gate.
+    fn admit<R>(&self, call: impl FnOnce() -> Result<R>) -> Result<R> {
         use std::sync::atomic::Ordering;
         if self
             .state
@@ -985,7 +986,7 @@ impl<T: Transport> Transport for InFlight<T> {
         {
             anyhow::bail!("not started: mule is stopping");
         }
-        let out = self.inner.run_unlocked(host, script);
+        let out = call();
         // BUSY goes back to IDLE; a stop that began meanwhile left STOPPING,
         // which this call's end turns into STOPPED.
         let _ = self
@@ -1000,6 +1001,22 @@ impl<T: Transport> Transport for InFlight<T> {
                 )
             });
         out
+    }
+}
+
+impl<T: Transport> Transport for InFlight<T> {
+    fn run_unlocked(&self, host: &Host, script: &str) -> Result<Output> {
+        self.admit(|| self.inner.run_unlocked(host, script))
+    }
+
+    // Not the provided one, which would drop the deadline.
+    fn run_unlocked_by(
+        &self,
+        host: &Host,
+        script: &str,
+        deadline: Instant,
+    ) -> Result<Option<Output>> {
+        self.admit(|| self.inner.run_unlocked_by(host, script, deadline))
     }
 
     fn mux_op(&self, host: &Host, op: MuxOp) -> Result<Output> {

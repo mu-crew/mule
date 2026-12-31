@@ -15,7 +15,7 @@ use common::local::{
 };
 use mule::config::{Config, Host};
 use mule::errors::MuleError;
-use mule::jobs::{Target, kill, remove};
+use mule::jobs::{Removal, Target, kill, remove, remove_owned};
 use mule::probe::{Cause, Fetch, Probe, State, probe};
 use mule::run::{Dispatched, dispatch, dispatch_new};
 use mule::tail::{Selection, follow, once, once_mode_aware};
@@ -428,6 +428,45 @@ fn a_capped_job_says_mule_ended_it() {
     kill(&local, &host, &id("cccc06")).unwrap();
     let done = probe(&local, &host, &id("cccc06"), Fetch::StateOnly).unwrap();
     assert_eq!((done.state, done.cause), (State::Done(137), None));
+}
+
+#[test]
+fn a_kill_and_a_watchdog_that_overlap_agree_on_the_first() {
+    require_tmux!();
+    let tmux = LocalTmux::new("overlap");
+    let (host, local) = (tmux.host(), Local::new(&scratch("core-overlap")));
+    let files = |job: &str| {
+        let mut names: Vec<_> = std::fs::read_dir(local.jobs().join(job))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("cause") || name.starts_with("rc"))
+            .collect();
+        names.sort();
+        names
+    };
+    // Each finds the other between its two writes: a cause, and no rc yet.
+    start(&local, &host, job("cccc07", "sleep 60")).unwrap();
+    std::fs::write(local.jobs().join("cccc07/cause"), "timed_out\n").unwrap();
+    assert_eq!(kill(&local, &host, &id("cccc07")).unwrap(), 124);
+    let done = ended(&local, &tmux, &host, "cccc07");
+    assert_eq!(
+        (done.state, done.cause),
+        (State::Done(124), Some(Cause::TimedOut))
+    );
+    assert_eq!(files("cccc07"), ["cause", "rc"]);
+
+    let capped = Job {
+        max_secs: 2,
+        ..job("cccc08", "sleep 60")
+    };
+    start(&local, &host, capped).unwrap();
+    std::fs::write(local.jobs().join("cccc08/cause"), "killed\n").unwrap();
+    let done = ended(&local, &tmux, &host, "cccc08");
+    assert_eq!(
+        (done.state, done.cause),
+        (State::Done(137), Some(Cause::Killed))
+    );
+    assert_eq!(files("cccc08"), ["cause", "rc"]);
 }
 
 #[test]
@@ -946,6 +985,11 @@ fn an_owned_removal_needs_its_token() {
 
     assert_eq!(by(&Token::new()).unwrap(), Vec::<String>::new());
     assert!(tmux.has_session("mule-dddd03"));
+    let other = Target::Owned(id("dddd03"), Token::new());
+    assert_eq!(
+        remove_owned(&local, &host, &other).unwrap(),
+        Removal::OwnerMismatch
+    );
 
     // One it cannot read proves nothing, so it is a failure to retry.
     let aside = local.jobs().join("dddd03/aside");
@@ -959,24 +1003,28 @@ fn an_owned_removal_needs_its_token() {
     assert!(!tmux.has_session("mule-dddd03"));
     // Gone, whatever a session of the name elsewhere may be.
     assert_eq!(by(&token).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        remove_owned(&local, &host, &other).unwrap(),
+        Removal::Removed(vec![]),
+        "no job of that id at all"
+    );
 }
 
-#[test]
-fn a_finished_jobs_code_does_not_wait_for_a_host_that_stopped_answering() {
-    require_tmux!();
-    let host = ShimHost::new("mute");
+/// Put an `ssh` in front of `host`'s that, once a probe has answered `rc=3`,
+/// leaves the next `calls` sessions unanswered (each takes one from `mute`).
+fn mute_after_the_code(host: &ShimHost, calls: usize) {
     let ssh = host.dir.join("ssh");
     let real = host.dir.join("ssh.real");
     std::fs::rename(&ssh, &real).unwrap();
-    // The first probe to see an `rc` is the last one answered.
     common::local::write_exec(
         &ssh,
         format!(
             "#!/bin/sh\n\
              for arg; do [ \"$arg\" = -O ] && exec '{real}' \"$@\"; done\n\
-             [ -e '{mute}' ] && exec sleep 60\n\
+             n=$(cat '{mute}' 2>/dev/null || echo 0)\n\
+             [ \"$n\" -gt 0 ] && {{ echo $((n - 1)) > '{mute}'; exec sleep 60; }}\n\
              out=$('{real}' \"$@\"; echo \"code=$?\")\n\
-             case $out in *'rc=3'*) : > '{mute}';; esac\n\
+             case $out in *'rc=3'*) [ -e '{mute}' ] || echo {calls} > '{mute}';; esac\n\
              printf '%s\\n' \"${{out%code=*}}\"; exit \"${{out##*code=}}\"\n",
             real = real.display(),
             mute = host.dir.join("mute").display(),
@@ -985,17 +1033,58 @@ fn a_finished_jobs_code_does_not_wait_for_a_host_that_stopped_answering() {
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = Command::new(&ssh).arg("-O").output();
+}
+
+#[test]
+fn a_finished_jobs_code_does_not_wait_for_a_host_that_stopped_answering() {
+    require_tmux!();
+    std::thread::scope(|scope| {
+        // Whoever has output left to read first gives the host 15s to answer
+        // again; `--no-detach` does so once more before its own `rm`.
+        for (args, code, says, bound) in [
+            (&["run", "--wait"][..], 3, "may be incomplete", 30),
+            (&["run", "--wait", "--no-tail"], 3, "may be incomplete", 45),
+            (
+                &["exec", "--no-detach", "--"],
+                1,
+                "stopped answering after the command exited 3",
+                59,
+            ),
+        ] {
+            scope.spawn(move || {
+                let host = ShimHost::new("mute");
+                mute_after_the_code(&host, 1000);
+                let started = std::time::Instant::now();
+
+                let out = host.mule(&[args, &["(sleep 90) & exit 3"]].concat());
+
+                let err = stderr(&out);
+                assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+                assert!(err.contains(says), "{args:?}: {err}");
+                assert!(host.dir.join("mute").exists());
+                let took = started.elapsed().as_secs();
+                assert!((5..bound).contains(&took), "{args:?}: {took}s");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_call_that_hangs_while_exec_settles_costs_the_bound_and_not_the_output() {
+    require_tmux!();
+    let host = ShimHost::new("hiccup");
+    mute_after_the_code(&host, 1);
     let started = std::time::Instant::now();
 
-    let out = host.mule(&["run", "--wait", "(sleep 60) & exit 3"]);
+    let out = host.mule(&["exec", "--", "echo part >&2; (sleep 60) & exit 3"]);
 
-    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("may be incomplete"),
-        "{}",
-        stderr(&out)
+    // The log is still held, so 7; the hung call itself lasts 60s.
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    assert!(stderr(&out).starts_with("part\n"), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(host.dir.join("mute")).unwrap(),
+        "0\n"
     );
-    assert!(host.dir.join("mute").exists());
     let took = started.elapsed().as_secs();
     assert!((5..30).contains(&took), "{took}s");
 }

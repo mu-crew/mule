@@ -224,7 +224,7 @@ fn watchdog_writes_124_only_when_rc_is_absent() {
     let b64 = rest.split_whitespace().next().expect("watchdog payload");
     let payload = String::from_utf8(mule::jobs::decode_command(b64).unwrap()).unwrap();
     assert!(
-        payload.contains("if [ ! -f") && payload.contains("echo 124"),
+        payload.contains("if [ ! -f") && payload.contains("mule_c=124"),
         "124 must be gated on a missing rc: {payload}"
     );
     assert!(

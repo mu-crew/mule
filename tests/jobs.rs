@@ -596,9 +596,9 @@ fn kill_records_rc_before_destroying_the_session() {
             .unwrap_or_else(|| panic!("no {text}: {script}"))
     };
     let order = [
-        at("[ -f \"$d\"/rc ] ||"),
+        at("[ ! -f \"$d\"/rc ]"),
         at("echo killed >"),
-        at("echo 137 > \"$d\"/rc"),
+        at("> \"$d\"/rc.killed"),
         at("kill-session"),
     ];
     assert!(

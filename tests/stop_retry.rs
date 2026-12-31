@@ -40,6 +40,16 @@ fn host() -> Host {
         .clone()
 }
 
+/// [`host`] under another name, and so with another control socket.
+fn named(name: &str) -> Host {
+    isolate_state();
+    Config::parse(&format!("[hosts.{name}]\ntarget = \"h\"\n"))
+        .unwrap()
+        .host(None)
+        .unwrap()
+        .clone()
+}
+
 fn id() -> JobId {
     "a1b2c3".parse().unwrap()
 }
@@ -732,7 +742,7 @@ fn an_attach_after_the_old_carrier_let_go_is_not_stopped_by_its_late_stop() {
     let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
     let owned = lease_start(&fake, &dir).unwrap();
     assert_eq!(owned.fence_gen, 0, "a fresh id has no fence: generation 0");
-    let fence = StopFence::for_job(&host().name, &owned.id);
+    let fence = StopFence::for_job(&host(), &owned.id);
     assert_eq!(fence.lock().unwrap().bump().unwrap(), 1, "the attach");
 
     let failed = stop_failed_path(&dir.join("w.job"), &owned.id);
@@ -844,8 +854,8 @@ fn a_fenced_child_whose_fence_breaks_runs_no_rm() {
 fn an_attach_on_another_host_does_not_retire_this_hosts_stop() {
     let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
     let fences = dir.join("stopping");
-    let ours = StopFence::in_dir(&fences, &host().name, &id());
-    let theirs = StopFence::in_dir(&fences, "other", &id());
+    let ours = StopFence::in_dir(&fences, &host(), &id());
+    let theirs = StopFence::in_dir(&fences, &named("other"), &id());
     theirs.lock().unwrap().bump().unwrap();
     fake.push(Output::ok("a1b2c3\n"));
 
@@ -865,7 +875,7 @@ fn a_fence_from_before_host_scoping_still_counts() {
     let dir = scratch().join("stopping");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(id().as_str()), "2").unwrap();
-    let fence = StopFence::in_dir(&dir, "stop", &id());
+    let fence = StopFence::in_dir(&dir, &host(), &id());
 
     assert_eq!(fence.generation_unlocked().unwrap(), 2);
     let mut lock = fence.lock().unwrap();
@@ -874,8 +884,10 @@ fn a_fence_from_before_host_scoping_still_counts() {
     drop(lock);
     assert_eq!(fence.generation_unlocked().unwrap(), 3);
     assert_eq!(
-        std::fs::read_to_string(dir.join(id().as_str())).unwrap(),
-        "3",
+        StopFence::at(dir.join(id().as_str()))
+            .generation_unlocked()
+            .unwrap(),
+        3,
         "and so does a stop of the older mule's that only looks here"
     );
 }
@@ -891,7 +903,7 @@ fn an_attach_retires_a_stop_an_older_mule_left_running() {
         std::fs::create_dir_all(&fences).unwrap();
         std::fs::write(fences.join(id().as_str()), left).unwrap();
         let old = StopFence::at(fences.join(id().as_str()));
-        let ours = StopFence::in_dir(&fences, &host().name, &id());
+        let ours = StopFence::in_dir(&fences, &host(), &id());
 
         fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
         let owned = mule::lease::attach(
@@ -919,7 +931,7 @@ fn an_attach_waits_out_an_older_mules_attempt() {
     let dir = scratch().join("stopping");
     std::fs::create_dir_all(&dir).unwrap();
     let old = StopFence::at(dir.join(id().as_str()));
-    let ours = StopFence::in_dir(&dir, "stop", &id());
+    let ours = StopFence::in_dir(&dir, &host(), &id());
 
     let attempt = old.lock().unwrap();
     assert!(ours.try_lock().unwrap().is_none());
@@ -930,7 +942,7 @@ fn an_attach_waits_out_an_older_mules_attempt() {
 #[test]
 fn an_older_mules_stop_that_starts_during_an_attach_is_retired_too() {
     let dir = scratch().join("stopping");
-    let ours = StopFence::in_dir(&dir, "stop", &id());
+    let ours = StopFence::in_dir(&dir, &host(), &id());
     let mut attach = ours.lock().unwrap();
     // It makes its fence only as it starts.
     let old = StopFence::at(dir.join(id().as_str()));
@@ -944,9 +956,106 @@ fn an_older_mules_stop_that_starts_during_an_attach_is_retired_too() {
 }
 
 #[test]
-fn a_fence_with_no_older_one_beside_it_makes_none() {
-    let dir = scratch().join("stopping");
-    let ours = StopFence::in_dir(&dir, "stop", &id());
-    ours.lock().unwrap().bump().unwrap();
-    assert!(!dir.join(id().as_str()).exists());
+fn an_older_mules_stop_cannot_start_between_an_attachs_probe_and_its_job_file() {
+    // No older fence exists when the attach begins. The old binary's child
+    // makes it as it starts, here while the job is being probed.
+    struct Probed<'a>(&'a Fake, StopFence);
+    impl Transport for Probed<'_> {
+        fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
+            assert!(self.1.try_lock().unwrap().is_none(), "its attempt waits");
+            self.0.run_unlocked(host, script)
+        }
+        fn mux_op(&self, host: &Host, op: MuxOp) -> anyhow::Result<Output> {
+            self.0.mux_op(host, op)
+        }
+    }
+    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+    let fences = dir.join("stopping");
+    let old = StopFence::at(fences.join(id().as_str()));
+    let ours = StopFence::in_dir(&fences, &host(), &id());
+    fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
+
+    let t = Probed(&fake, old.clone());
+    mule::lease::attach(&t, &host(), &id(), &dir.join("w.job"), &ours, &|_| {}).unwrap();
+
+    let calls = fake.scripts().len();
+    let outcome = remove_with_retry(&fake, &host(), &id(), &policy(&dir, 0), &clock, &old).unwrap();
+    assert_eq!(outcome, StopOutcome::Fenced);
+    assert_eq!(fake.scripts().len(), calls, "no rm");
+}
+
+#[test]
+fn a_refused_attach_leaves_every_stop_armed() {
+    let dir = scratch();
+    let fences = dir.join("stopping");
+    std::fs::create_dir_all(&fences).unwrap();
+    let older = fences.join(id().as_str());
+    std::fs::write(&older, "2").unwrap();
+    let ours = StopFence::in_dir(&fences, &host(), &id());
+    let file = dir.join("w.job");
+    std::fs::write(&file, "ffff00\n").unwrap();
+    let fake = Fake::new();
+    fake.push(Output::ok("exists=1\nrc=\nalive=1\nsize=0\nbytes:\n"));
+
+    mule::lease::attach(&fake, &host(), &id(), &file, &ours, &|_| {
+        panic!("owns nothing")
+    })
+    .unwrap_err();
+
+    assert_eq!(std::fs::read_to_string(&older).unwrap(), "2");
+    assert_eq!(ours.generation_unlocked().unwrap(), 2);
+}
+
+#[test]
+fn hosts_that_share_a_master_share_its_fences() {
+    let dir = scratch();
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let on = |name: &str, socket: &str| Host {
+        socket: dir.join(socket),
+        ..named(name)
+    };
+    let fences = dir.join("stopping");
+    let fence = |host: &Host| StopFence::in_dir(&fences, host, &id());
+    let (one, two) = (fence(&on("one", "real/m")), fence(&on("two", "link/m")));
+
+    let mut attach = one.lock_for_attach().unwrap();
+    assert!(two.try_lock().unwrap().is_none(), "one lock");
+    assert_eq!(attach.bump().unwrap(), 1);
+    drop(attach);
+    assert_eq!(two.generation_unlocked().unwrap(), 1);
+    assert_eq!(two.lock().unwrap().bump().unwrap(), 2);
+    assert_eq!(one.generation_unlocked().unwrap(), 2);
+
+    // A host moved to another socket is still that host; another is not.
+    let moved = fence(&on("one", "real/moved"));
+    assert_eq!(moved.generation_unlocked().unwrap(), 1);
+    let other = fence(&on("three", "real/other"));
+    assert_eq!(other.generation_unlocked().unwrap(), 0);
+}
+
+#[test]
+fn a_stop_whose_id_is_another_jobs_now_leaves_that_jobs_fence() {
+    // The replacement's carrier owns generation 3 on the same fence.
+    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+    let fence = fence_at(&dir, 3);
+    let policy = RetryPolicy {
+        owner: Some(mule::wrapper::Token::new()),
+        ..policy(&dir, 3)
+    };
+    fake.push(Output::fail(87, ""));
+
+    let outcome = remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
+
+    assert_eq!(outcome, StopOutcome::OtherOwner);
+    assert_eq!(outcome.exit_code(), 0, "this stop's own job is gone");
+    assert_eq!(fake.scripts().len(), 1, "nothing to retry");
+    assert_eq!(fence.generation_unlocked().unwrap(), 3);
+    assert!(fence.path().exists());
+
+    // Gone with nobody in its place, the fence goes too.
+    fake.push(Output::ok(""));
+    let outcome = remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
+    assert_eq!(outcome, StopOutcome::Removed(vec![]));
+    assert!(!fence.path().exists());
 }

@@ -313,8 +313,7 @@ fn pipe_dispatch_script(host: &Host, job: &Job, token: &Token, split_err: bool) 
     // bash 3.2 ran `trap ... HUP` only after the write. The write goes
     // through a temp file and a rename, so no reader sees it half done: the
     // probe reads an `rc` that exists but is empty as `unknown`, so every
-    // writer here (job, watchdog, TUI wrapper) renames. `kill`'s write runs
-    // inside its locked call, where no mule probe can see it.
+    // writer (job, watchdog, TUI wrapper, `kill`) renames.
     let record = |code: &str| {
         format!(
             "if [ ! -f {dir}/rc ] && tmux -L {socket} has-session -t mule-{id} 2>/dev/null; then \
@@ -544,10 +543,10 @@ const NO_WATCHDOG: &str = "mule: the --max-secs watchdog did not start; the comm
 /// The watchdog runs in a separate tmux session, because a background `sleep`
 /// inside the job session would keep that session alive after a fast command
 /// exits. Whichever path finishes first destroys the other session. 124
-/// follows GNU timeout and is distinct from mule kill's 137. Write 124 only
-/// when rc is missing, matching the job path, so a concurrent kill's 137 is
-/// not overwritten; the `cause` before it is what tells it from a command's
-/// own 124 ([`crate::probe::Cause`]).
+/// follows GNU timeout and is distinct from mule kill's 137. Write it only
+/// when rc is missing, matching the job path; the `cause` before it is what
+/// tells it from a command's own 124, and settles whose code stands when a
+/// `kill` overlaps ([`crate::probe::Cause::record`]).
 ///
 /// It acts only on the job it was started for. A session killed from outside
 /// leaves its watchdog asleep, and another job may have the id by the time it
@@ -556,10 +555,10 @@ fn watchdog_launch(host: &Host, job: &Job, token: &Token) -> String {
     let dir = state_dir(&job.id);
     let body = format!(
         "sleep {secs}; if {own} && tmux -L {socket} has-session -t mule-{id} 2>/dev/null; then \
-         if [ ! -f {dir}/rc ]; then {cause}; echo 124 > {dir}/rc.wd && mv -f {dir}/rc.wd {dir}/rc; fi; \
+         {record}; \
          tmux -L {socket} kill-session -t mule-{id}; fi",
         own = owned_by(&dir, token),
-        cause = crate::probe::Cause::TimedOut.record(&dir),
+        record = crate::probe::Cause::TimedOut.record(&dir),
         socket = host.tmux_socket,
         id = job.id,
         secs = job.max_secs,

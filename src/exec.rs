@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use crate::cleanup::{self, Signals};
 use crate::config::Host;
 use crate::errors::{EXIT_NO_MASTER, EXIT_TRUNCATED, MuleError, strict_code, strict_note};
-use crate::probe::{Cause, Fetch, READ_CAUSE, State, probe};
+use crate::probe::{Cause, Fetch, READ_CAUSE, State, answers, probe, probe_by};
 use crate::transport::{InFlight, Ssh, Transport};
 use crate::wrapper::{Job, JobId, JobMetadata, JobMode, StateDir, Token, state_dir};
 
@@ -185,20 +185,41 @@ pub fn finish_coded(
     strict: bool,
 ) -> Result<i32> {
     let mut interval = FIRST_INTERVAL;
-    // When the first probe that saw `rc` began. Measured on the wall clock and
-    // from before the probe, so the bound covers probe round trips too.
-    let mut settling: Option<Instant> = None;
+    // The code, once seen, and until when to wait for the rest of the output.
+    // On the wall clock and from before the probe that saw it, so the bound
+    // covers probe round trips too.
+    let mut settling: Option<(i32, Instant)> = None;
     let code = loop {
         pause(interval);
         let probed = Instant::now();
         // State only: the output comes back once, in the final read, so a
         // probe never ships bytes it would have to resend.
-        let result = probe(transport, host, id, Fetch::StateOnly).with_context(|| {
+        let lost = || {
             format!(
                 "lost contact with {} while waiting for the command",
                 host.name
             )
-        })?;
+        };
+        let result = match settling {
+            None => probe(transport, host, id, Fetch::StateOnly).map(Some),
+            // The bound is the probe's too, its place in the host's queue
+            // included: a host that stopped answering held back a code
+            // already in hand.
+            Some((_, until)) => probe_by(transport, host, id, Fetch::StateOnly, until),
+        }
+        .with_context(lost)?;
+        let Some(result) = result else {
+            let (code, _) = settling.expect("only a finished job's probe has a deadline");
+            // Cut short at the bound, or never answered: the read below waits
+            // for as long as its output takes, so only the first may reach it.
+            if !answers(transport, host, id).with_context(lost)? {
+                bail!(
+                    "{} stopped answering after the command exited {code}; its output was not read",
+                    host.name
+                );
+            }
+            break code;
+        };
         match result.state {
             // `rc` is written by the left end of the log pipeline and the log
             // by the right end, so `rc` can land while the last bytes -- and
@@ -208,8 +229,8 @@ pub fn finish_coded(
             // short probe at a time, rather than inside the one locked read
             // (a 5s wait there held the ticket and starved every other caller).
             State::Done(code) => {
-                let since = *settling.get_or_insert(probed);
-                if result.drained || !result.alive || since.elapsed() >= settle {
+                let (_, until) = *settling.get_or_insert((code, probed + settle));
+                if result.drained || !result.alive || Instant::now() >= until {
                     break code;
                 }
                 // A drain is milliseconds; the probe's own round trip is the
@@ -460,6 +481,11 @@ fn stop(
         // A fresh `Ssh`, not the gated one: the gate is closed by now, and
         // this call is the one the signal path exists to make.
         Cancel::InProcess => {
+            // After a failure the caller waits for this. A host that no longer
+            // answers would hold it for good, and could not be told anyway.
+            if !retry && !answers(&Ssh, host, id).unwrap_or(true) {
+                return;
+            }
             let target = crate::jobs::Target::of(id, Some(token));
             let _ = crate::jobs::remove(&Ssh, host, &target);
         }

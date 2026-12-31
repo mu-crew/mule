@@ -122,15 +122,18 @@ pub fn socket_lock_path(socket: &Path) -> Option<PathBuf> {
 /// `sockets/<hash>.<kind>`: where state that belongs to a master, not to a
 /// host entry, is kept.
 pub(crate) fn socket_state_path(socket: &Path, kind: &str) -> Option<PathBuf> {
+    let hash = socket_hash(socket)?;
+    Some(state_dir().join("sockets").join(format!("{hash}.{kind}")))
+}
+
+/// The hash a control socket's state is filed under, however its config entry
+/// spells it; `None` for the empty path.
+pub(crate) fn socket_hash(socket: &Path) -> Option<String> {
     if socket.as_os_str().is_empty() {
         return None;
     }
     let hash = crate::forward::fnv1a(resolve_socket(socket).as_os_str().as_encoded_bytes());
-    Some(
-        state_dir()
-            .join("sockets")
-            .join(format!("{hash:016x}.{kind}")),
-    )
+    Some(format!("{hash:016x}"))
 }
 
 /// The one name of a control socket, however its config entry spells it, and

@@ -1689,7 +1689,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                     owner,
                     failed_file,
                 };
-                let fence = crate::stopfence::StopFence::for_job(&host.name, &id);
+                let fence = crate::stopfence::StopFence::for_job(host, &id);
                 let outcome = crate::jobs::remove_with_retry(
                     &Ssh,
                     host,
@@ -1703,6 +1703,9 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                         Some(id) => println!("{id}"),
                         None => eprintln!("mule: nothing to remove"),
                     },
+                    crate::jobs::StopOutcome::OtherOwner => {
+                        eprintln!("mule: nothing to remove; job {id} is another job now");
+                    }
                     crate::jobs::StopOutcome::Fenced => {
                         eprintln!("mule: job {id} was reattached; this stop stands down");
                     }

@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use crate::config::Host;
 use crate::errors::MuleError;
 use crate::exec::{SESSION_END_WAIT, SETTLE_INTERVAL};
-use crate::probe::{Cause, Fetch, State, next_interval, probe, probe_by};
+use crate::probe::{Cause, Fetch, State, answers, next_interval, probe, probe_by};
 use crate::transport::{Output, Transport};
 use crate::wrapper::{JobId, state_dir};
 
@@ -158,6 +158,7 @@ pub fn follow(
         None,
         true,
     )
+    .map(|ended| ended.code)
 }
 
 pub fn follow_deferred(
@@ -166,9 +167,14 @@ pub fn follow_deferred(
     id: &JobId,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let code = wait_loop(transport, host, id, Fetch::StateOnly, None, None, true)?;
-    once(transport, host, id, Selection::All, out)?;
-    Ok(code)
+    let ended = wait_loop(transport, host, id, Fetch::StateOnly, None, None, true)?;
+    // The read has no deadline: a large log takes what it takes. So not from
+    // a host that no longer answers; `wait_loop` has said where the log is.
+    let dropped = |error: anyhow::Error| error.context(MuleError::Dropped { id: id.to_string() });
+    if ended.answered || answers(transport, host, id).map_err(dropped)? {
+        once(transport, host, id, Selection::All, out)?;
+    }
+    Ok(ended.code)
 }
 
 pub fn wait_only(
@@ -188,6 +194,14 @@ pub fn wait_only(
         timeout.map(Duration::from_secs),
         false,
     )
+    .map(|ended| ended.code)
+}
+
+/// How [`wait_loop`] saw a job end.
+struct Ended {
+    code: i32,
+    /// Whether the last probe was answered.
+    answered: bool,
 }
 
 /// Poll until the job ends, streaming to `out`; with `settle`, for a caller
@@ -200,7 +214,11 @@ fn wait_loop(
     mut out: Option<&mut dyn Write>,
     timeout: Option<Duration>,
     settle: bool,
-) -> Result<i32> {
+) -> Result<Ended> {
+    let answered = |code| Ended {
+        code,
+        answered: true,
+    };
     let started = Instant::now();
     let mut interval = Duration::from_secs(1);
     // The job as first seen ended, and until when to wait for its log. From
@@ -219,7 +237,10 @@ fn wait_loop(
         .map_err(|error| error.context(MuleError::Dropped { id: id.to_string() }))?;
         let Some(result) = result else {
             let job = finished.expect("only a finished job's probe has a deadline");
-            return Ok(job.unfinished(id, false));
+            return Ok(Ended {
+                code: job.unfinished(id, false),
+                answered: false,
+            });
         };
         let new_bytes = !result.bytes.is_empty();
         if let Some(writer) = out.as_deref_mut() {
@@ -250,7 +271,7 @@ fn wait_loop(
             // leave a server running for good.
             State::Done(code) => {
                 if !settle || result.drained {
-                    return Ok(code);
+                    return Ok(answered(code));
                 }
                 let job = finished.get_or_insert_with(|| Finished {
                     code,
@@ -258,11 +279,11 @@ fn wait_loop(
                     until: Instant::now() + SESSION_END_WAIT,
                 });
                 if !result.alive {
-                    return Ok(job.unfinished(id, true));
+                    return Ok(answered(job.unfinished(id, true)));
                 }
                 std::thread::sleep(SETTLE_INTERVAL);
                 if Instant::now() >= job.until {
-                    return Ok(job.unfinished(id, false));
+                    return Ok(answered(job.unfinished(id, false)));
                 }
                 continue;
             }
@@ -272,7 +293,7 @@ fn wait_loop(
             State::Missing => {
                 // Removed while its log settled: the code is known all the same.
                 if let Some(job) = finished {
-                    return Ok(job.unfinished(id, true));
+                    return Ok(answered(job.unfinished(id, true)));
                 }
                 return Err(MuleError::MissingJob { id: id.to_string() }.into());
             }

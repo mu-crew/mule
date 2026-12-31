@@ -43,12 +43,39 @@ impl Cause {
         }
     }
 
-    /// The shell command that records it in `dir` (quoted), to run just before
-    /// the `rc` it explains. Renamed into place, so a reader sees all or none;
-    /// a temp per writer, as `kill` and the watchdog can overlap.
+    /// The shell commands that end the job in `dir` (quoted) for this cause, if
+    /// it has no `rc` yet: `cause`, then the `rc` that goes with it.
+    ///
+    /// `kill` and the watchdog can overlap, and each used to write its own
+    /// pair: one's `cause` beside the other's `rc` explained nothing. So the
+    /// first `cause` stands, and both writers record *its* code. The loser
+    /// writes `rc` too, rather than leave it to the winner: `kill` ends the
+    /// watchdog's session, maybe between its two writes.
+    ///
+    /// `ln` is what decides: it fails if `cause` exists, and publishes a whole
+    /// file, where a `set -C` redirection cut off by that same kill leaves an
+    /// empty `cause` nobody can read. On a filesystem without hard links it
+    /// fails with no `cause` there, and a rename does.
     pub(crate) fn record(self, dir: &str) -> String {
         let name = self.name();
-        format!("echo {name} > {dir}/cause.{name} && mv -f {dir}/cause.{name} {dir}/cause")
+        format!(
+            "if [ ! -f {dir}/rc ]; then \
+               echo {name} > {dir}/cause.{name} && \
+                 {{ ln {dir}/cause.{name} {dir}/cause 2>/dev/null || [ -f {dir}/cause ] || \
+                    mv -f {dir}/cause.{name} {dir}/cause; }}; \
+               rm -f {dir}/cause.{name}; \
+               mule_c=; {{ read -r mule_c < {dir}/cause; }} 2>/dev/null; \
+               case $mule_c in {killed}) mule_c={killed_rc};; {capped}) mule_c={capped_rc};; \
+                 *) mule_c={own};; esac; \
+               [ -f {dir}/rc ] || {{ echo $mule_c > {dir}/rc.{name} && \
+                 mv -f {dir}/rc.{name} {dir}/rc; }}; \
+             fi",
+            killed = Self::Killed.name(),
+            killed_rc = Self::Killed.code(),
+            capped = Self::TimedOut.name(),
+            capped_rc = Self::TimedOut.code(),
+            own = self.code(),
+        )
     }
 
     /// A script's `cause=` value, empty for none.
@@ -61,10 +88,15 @@ impl Cause {
         })
     }
 
-    /// Did mule cut off a job that ended with `code`? A cause beside another
-    /// code lost its race: the command ended first and recorded its own.
+    /// Did mule cut off a job that ended with `code`? A cause beside a code
+    /// mule never records lost its race: the command ended first and recorded
+    /// its own. Either cause goes with either of mule's codes: an older mule's
+    /// `kill` and watchdog could overlap and leave one's beside the other's.
     pub fn explains(cause: Option<Self>, code: i32) -> bool {
-        cause.is_some_and(|cause| cause.code() == code)
+        cause.is_some()
+            && [Self::Killed, Self::TimedOut]
+                .map(Self::code)
+                .contains(&code)
     }
 }
 
@@ -167,6 +199,19 @@ pub fn probe_by(
     t.run_by(host, &probe_script(host, Some(id), from.into()), deadline)?
         .map(|output| parse_probe(id, output))
         .transpose()
+}
+
+/// How long a host that missed a deadline has to show it still answers.
+/// Longer than a settle: it may only have a long queue, and the job's output
+/// is still to be read.
+const ANSWER_WAIT: Duration = Duration::from_secs(15);
+
+/// Does the host still answer? Asked once a probe of a finished job went
+/// unanswered, before the read of its output, which has no deadline of its own
+/// (a large log on a slow link takes what it takes) and would wait forever.
+pub(crate) fn answers(t: &dyn Transport, host: &Host, id: &JobId) -> Result<bool> {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    Ok(probe_by(t, host, id, Fetch::StateOnly, deadline)?.is_some())
 }
 
 pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> String {

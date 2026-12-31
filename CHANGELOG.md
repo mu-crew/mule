@@ -5,7 +5,7 @@
 ### Changed
 
 - A job whose `--max-secs` watchdog cannot start does not run its command: it says so and ends with 125.
-- `run --wait` and `tail -f` read on after the exit code lands until the log is complete, for up to 5 s even on a busy or unresponsive host, and say so on stderr when it is not.
+- `run --wait` and `tail -f` read on after the exit code lands until the log is complete, for up to 5 s even on a busy or unresponsive host (`--no-tail`, 20 s), and say so on stderr when it is not.
 
 - `run --lease` reserves its id on the host before it writes `--job-file`, so the file never names another job. With no master it writes no job file.
 
@@ -13,6 +13,8 @@
 
 - A signal, a stalled `run --lease` or an old `--max-secs` watchdog never stops, overwrites or removes another job that has the same id.
 - `exec` exits 7 for cut-off output when the command itself exited 124 or 137; those codes stand only when mule ended the job.
+- A `mule kill` that overlaps the `--max-secs` watchdog no longer leaves one's cause beside the other's exit code: the first stands.
+- `exec` no longer hangs on a host that stops answering once the command has exited: it gives up after about 20 s with exit 1 and names the command's code.
 - A new job never reuses, overwrites or deletes the state of a job that drew the same id.
 - Dispatch and every other verb work on a host whose state directory has a space in its path.
 - `run --wait` on a macOS host no longer loses the output of a job that leaves a process writing.
@@ -24,6 +26,9 @@
 - Hosts that share a control socket share their record of forwards, so `forward` under one name no longer wedges or cancels the other's.
 - `forward` treats two spellings of one local socket as one, and its rollback leaves alone a forward another call has made since.
 - Hosts that share a control socket share a ticket lock, so their calls no longer compete for its one session.
+- A stop whose job's id has since been drawn by another job leaves that job's stop fence in place.
+- A reattach through one host entry retires a stop left by another entry that shares its control socket.
+- `forward` reads back a socket path that ends in a carriage return, and on upgrade cancels every forward an older mule recorded for the socket.
 - A reattach on one host no longer cancels the pending stop of another host's job with the same id, and still retires a stop that a mule from before this version left running.
 - `serve` runs the same `ssh` as every other call.
 - The printed master commands quote a socket path or target that needs it.

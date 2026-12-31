@@ -168,8 +168,10 @@ impl Record {
     }
 
     fn parse(text: &str) -> Option<Self> {
+        // Not `lines()`: it takes a CR that ends a path for part of the line
+        // ending, and the record then names another socket.
         let field = |key: &str| {
-            text.lines()
+            text.split('\n')
                 .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
         };
         Some(Self {
@@ -231,13 +233,28 @@ fn host_records(host: &Host) -> PathBuf {
     crate::lock::state_dir().join("forwards").join(&host.name)
 }
 
-/// Where an older mule may have left LOCAL's record: under the host's name, by
-/// the spelling it was given, which may have been the resolved one. Read until
-/// the next `forward`, since a live forward it alone names would otherwise
-/// wedge a changed REMOTE.
-fn legacy_record_paths(host: &Host, local: &Path) -> [PathBuf; 2] {
-    let dir = host_records(host);
-    [local, &crate::lock::resolve_parent(local)].map(|local| dir.join(hashed_name(local)))
+/// What an older mule recorded for LOCAL: under the host's name, by whatever
+/// spelling it was given, so every record there is looked at. Read until the
+/// next `forward`, since a live forward one alone names would otherwise wedge a
+/// changed REMOTE.
+fn legacy_records(host: &Host, local: &Path) -> Vec<(PathBuf, Record)> {
+    let current = record_path(host, local);
+    let Ok(entries) = std::fs::read_dir(host_records(host)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        // Locks and temps have an extension. With no control socket the
+        // current record is in this directory too.
+        .filter(|path| path.extension().is_none() && *path != current)
+        .filter_map(|path| read_file(&path, local).map(|record| (path, record)))
+        .collect()
+}
+
+/// The record at `path`, if it is LOCAL's.
+fn read_file(path: &Path, local: &Path) -> Option<Record> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Record::parse(&text).filter(|record| same_socket(&record.local, local))
 }
 
 fn hashed_name(local: &Path) -> String {
@@ -245,17 +262,23 @@ fn hashed_name(local: &Path) -> String {
 }
 
 pub fn read_record(host: &Host, local: &Path) -> Option<Record> {
+    read_records(host, local).into_iter().next()
+}
+
+/// Every record of LOCAL, this version's first. An older mule still running
+/// beside it can add one of its own later, and then either may name the forward
+/// in the master's table: whoever replaces it must cancel them all.
+fn read_records(host: &Host, local: &Path) -> Vec<Record> {
     READ_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
             hook(host, local);
         }
     });
-    let read = |path: &PathBuf| {
-        let text = std::fs::read_to_string(path).ok()?;
-        Record::parse(&text).filter(|record| same_socket(&record.local, local))
-    };
-    read(&record_path(host, local))
-        .or_else(|| legacy_record_paths(host, local).iter().find_map(read))
+    let older = legacy_records(host, local);
+    read_file(&record_path(host, local), local)
+        .into_iter()
+        .chain(older.into_iter().map(|(_, record)| record))
+        .collect()
 }
 
 type Hook = Box<dyn Fn(&Host, &Path)>;
@@ -321,23 +344,20 @@ fn write_record(host: &Host, record: &Record) -> Result<()> {
     file.sync_all()?;
     std::fs::rename(&tmp, &path)
         .with_context(|| format!("cannot write forward record {}", path.display()))?;
-    delete_legacy(host, &record.local, &path)
+    delete_legacy(host, &record.local)
 }
 
-/// Delete what an older mule recorded for LOCAL, but for `current`: with no
-/// control socket the two are one file.
-fn delete_legacy(host: &Host, local: &Path, current: &Path) -> Result<()> {
-    legacy_record_paths(host, local)
+/// Delete what an older mule recorded for LOCAL.
+fn delete_legacy(host: &Host, local: &Path) -> Result<()> {
+    legacy_records(host, local)
         .iter()
-        .filter(|path| *path != current)
-        .try_for_each(|path| delete_file(path))
+        .try_for_each(|(path, _)| delete_file(path))
 }
 
 /// Delete the record. Already gone is success: that is what idempotent means.
 fn delete_record(host: &Host, local: &Path) -> Result<()> {
-    let path = record_path(host, local);
-    delete_legacy(host, local, &path)?;
-    delete_file(&path)
+    delete_legacy(host, local)?;
+    delete_file(&record_path(host, local))
 }
 
 fn delete_file(path: &Path) -> Result<()> {
@@ -384,7 +404,7 @@ pub fn try_lock_local(host: &Host, local: &Path) -> Result<Option<LocalLock>> {
 }
 
 fn flock_local(host: &Host, local: &Path, wait: bool) -> Result<Option<LocalLock>> {
-    let [older, _] = legacy_record_paths(host, local);
+    let older = host_records(host).join(hashed_name(local));
     let current = record_path(host, local);
     let Some(first) = flock_file(host, local, &older, wait)? else {
         return Ok(None);
@@ -535,12 +555,10 @@ fn forward_one(t: &dyn Transport, host: &Host, spec: &Spec, pid: Option<u32>) ->
     // 1. Same LOCAL, different REMOTE or spelling, same master: the recorded
     //    forward is still in that master's table. Cancel it first or the new
     //    one wedges it.
-    if let Some(old) = read_record(host, &spec.local)
-        && !spec.cancels(&old)
-        && old.master_pid.is_some()
-        && old.master_pid == pid
-    {
-        cancel(t, host, old.local, old.remote);
+    for old in read_records(host, &spec.local) {
+        if !spec.cancels(&old) && old.master_pid.is_some() && old.master_pid == pid {
+            cancel(t, host, old.local, old.remote);
+        }
     }
     // 2. Clear an identical stale forward, so step 4 never doubles it.
     let (local, remote) = spec.mux();
@@ -600,10 +618,10 @@ fn undo(t: &dyn Transport, host: &Host, spec: &Spec) -> Result<()> {
     // `forward_one` step 1 does. No master-pid check: `unforward` needs no
     // master, and a cancel the master does not know is `port not found`, exit
     // 0, harmless. Read under the caller's lock, like every record read.
-    if let Some(old) = read_record(host, &spec.local)
-        && !spec.cancels(&old)
-    {
-        cancel(t, host, old.local, old.remote);
+    for old in read_records(host, &spec.local) {
+        if !spec.cancels(&old) {
+            cancel(t, host, old.local, old.remote);
+        }
     }
     cancel(t, host, spec.local.clone(), spec.remote.clone());
     // Not `unlink_socket`: a non-socket here is not ours, and is left alone.

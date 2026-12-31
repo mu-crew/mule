@@ -528,7 +528,10 @@ fn a_session_that_went_with_its_log_unfinished_is_partial() {
     assert_eq!(run(124, ""), 7);
     assert_eq!(run(137, ""), 7);
     assert_eq!(run(0, "timed_out"), 7);
-    assert_eq!(run(137, "timed_out"), 7);
+    // Either cause with either code is mule's doing: an older mule's `kill`
+    // and watchdog could overlap.
+    assert_eq!(run(137, "timed_out"), 137);
+    assert_eq!(run(124, "killed"), 124);
 }
 
 #[test]
@@ -545,4 +548,76 @@ fn a_drained_log_is_whole_whatever_its_session_does() {
     assert_eq!((code, out.as_slice()), (0, b"all\n".as_slice()));
     assert!(err.is_empty());
     assert_eq!(fake.scripts().len(), 2, "no wait for the session to go");
+}
+
+/// Answers `answered` calls that carry a deadline, then none.
+struct Mute {
+    fake: Fake,
+    answered: std::sync::Mutex<usize>,
+}
+
+impl mule::transport::Transport for Mute {
+    fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
+        self.fake.run_unlocked(host, script)
+    }
+    fn run_unlocked_by(
+        &self,
+        host: &Host,
+        script: &str,
+        _deadline: Instant,
+    ) -> anyhow::Result<Option<Output>> {
+        let mut answered = self.answered.lock().unwrap();
+        if *answered == 0 {
+            return Ok(None);
+        }
+        *answered -= 1;
+        self.fake.run_unlocked(host, script).map(Some)
+    }
+    fn mux_op(&self, host: &Host, op: mule::transport::MuxOp) -> anyhow::Result<Output> {
+        self.fake.mux_op(host, op)
+    }
+}
+
+#[test]
+fn a_host_that_stops_answering_after_the_code_does_not_hold_exec() {
+    let mute = Mute {
+        fake: Fake::new(),
+        answered: 1.into(),
+    };
+    mute.fake
+        .push(state("rc=3\nalive=1"))
+        .push(state("rc=3\nalive=1"));
+
+    let error = finish(
+        &mute,
+        &host(),
+        &id(),
+        &no_pause(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+
+    let text = format!("{error:#}");
+    assert!(text.contains("stopped answering"), "{text}");
+    assert!(text.contains("exited 3"), "{text}");
+    assert_eq!(
+        mute.fake.scripts().len(),
+        2,
+        "the read has no deadline, so it is never sent"
+    );
+}
+
+#[test]
+fn the_signal_gate_passes_a_deadline_on() {
+    use mule::transport::{InFlight, Transport};
+    let gated = InFlight::new(Mute {
+        fake: Fake::new(),
+        answered: 0.into(),
+    });
+    let by = Instant::now() + Duration::from_secs(60);
+    assert!(gated.run_by(&host(), "true", by).unwrap().is_none());
+
+    gated.stopper().stop(Duration::ZERO);
+    gated.run_by(&host(), "true", by).unwrap_err();
 }

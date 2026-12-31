@@ -804,3 +804,66 @@ fn a_spelling_only_a_path_comparison_forgives_is_still_cancelled() {
         }
     }
 }
+
+/// Leave a record as an older mule did, under `host`'s name by `spelling`.
+fn older_record(spelling: &Path, remote: &str) -> PathBuf {
+    let path = mule::lock::state_dir().join(format!(
+        "forwards/fwd/{:016x}",
+        mule::forward::fnv1a(spelling.as_os_str().as_encoded_bytes())
+    ));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "local={}\nremote={remote}\npid=4242\ndev=1\nino=1\n",
+            spelling.display()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn every_record_an_older_mule_left_of_a_local_is_cancelled() {
+    isolate_state();
+    let dir = scratch();
+    std::fs::create_dir(dir.join("x")).unwrap();
+    let plain = dir.join("s");
+    let fake = Fake::new();
+    let _held = master(&fake);
+    forward(&fake, &host(), &[spec(&plain, "/r1")]).unwrap();
+    // One by a spelling this call does not use, beside this version's own: an
+    // older lease that outlived the upgrade re-forwarded.
+    let older = older_record(&dir.join("x/../s"), "/old");
+    let another = older_record(&dir.join("another"), "/another");
+    assert_eq!(read_record(&host(), &plain).unwrap().remote, "/r1");
+    let before = fake.mux_ops().len();
+
+    forward(&fake, &host(), &[spec(&plain, "/r2")]).unwrap();
+
+    assert_eq!(
+        kinds(&fake.mux_ops()[before..]),
+        [
+            "check",
+            "cancel /r1",
+            "cancel /old",
+            "cancel /r2",
+            "forward /r2"
+        ]
+    );
+    assert!(!older.exists());
+    assert!(another.exists(), "another LOCAL's");
+}
+
+#[test]
+fn a_path_that_ends_in_a_carriage_return_is_recorded_whole() {
+    isolate_state();
+    let local = scratch().join("s\r");
+    let fake = Fake::new();
+    let _held = master(&fake);
+
+    forward(&fake, &host(), &[spec(&local, "/r\r")]).unwrap();
+
+    let record = read_record(&host(), &local).expect("found by its own name");
+    assert_eq!((record.local, record.remote.as_str()), (local, "/r\r"));
+}

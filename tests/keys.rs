@@ -208,7 +208,7 @@ fn a_keyed_lease_that_finds_its_key_holds_that_job_and_starts_nothing() {
         );
         // Owned as an attach owns one: the fence bumped, so a stop an older
         // carrier left retrying stands down.
-        let fence = StopFence::in_dir(&dir.join("stopping"), &host().name, &owned.id);
+        let fence = StopFence::in_dir(&dir.join("stopping"), &host(), &owned.id);
         assert_eq!(owned.fence_gen, 1, "{what}");
         assert_eq!(fence.generation_unlocked().unwrap(), 1, "{what}");
         let scripts = fake.scripts();
