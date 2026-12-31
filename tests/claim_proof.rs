@@ -26,30 +26,8 @@ fn skip() -> bool {
     false
 }
 
-fn claim_by(h: &ShimHost, claimer: &Claimer) {
-    let d = h.jobs().join(CLAIM);
-    std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("claim"), format!("{}\n", claimer.line())).unwrap();
-    std::fs::write(d.join("key"), "mu.proof\n").unwrap();
-}
-
-fn dead_pid() -> u32 {
-    let mut child = Command::new("true").spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
-}
-
 fn jobs(h: &ShimHost) -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(h.jobs())
-        .map(|d| {
-            d.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort();
-    ids
+    common::local::job_ids(&h.jobs()).into_iter().collect()
 }
 
 fn lease(h: &ShimHost) -> std::process::Command {
@@ -165,7 +143,7 @@ fn a_claim_whose_claimer_is_alive_is_held_as_unknown() {
         start: start_time(std::process::id()).unwrap(),
     };
     assert!(!proven_gone(&me));
-    claim_by(&h, &me);
+    common::local::claim_by(&h, CLAIM, "mu.proof", &me);
 
     assert_held(&h);
 }
@@ -177,12 +155,12 @@ fn a_claim_whose_claimer_is_gone_on_this_host_is_rolled_back_and_dispatched_once
     }
     let h = ShimHost::new("proof-gone");
     let gone = Claimer {
-        pid: dead_pid(),
+        pid: common::local::dead_pid(),
         host: local_host().unwrap(),
         start: "Thu Jan  1 00:00:00 1970".into(),
     };
     assert!(proven_gone(&gone));
-    claim_by(&h, &gone);
+    common::local::claim_by(&h, CLAIM, "mu.proof", &gone);
 
     assert_rolled_back_and_dispatched_once(&h);
 }
@@ -200,7 +178,7 @@ fn a_claim_whose_pid_is_now_another_process_is_rolled_back() {
         start: "Thu Jan  1 00:00:00 1970".into(),
     };
     assert!(proven_gone(&reused));
-    claim_by(&h, &reused);
+    common::local::claim_by(&h, CLAIM, "mu.proof", &reused);
 
     assert_rolled_back_and_dispatched_once(&h);
 }
@@ -213,12 +191,12 @@ fn a_claim_from_another_host_is_held_as_unknown() {
     }
     let h = ShimHost::new("proof-elsewhere");
     let elsewhere = Claimer {
-        pid: dead_pid(),
+        pid: common::local::dead_pid(),
         host: "elsewhere.invalid".into(),
         start: "Thu Jan  1 00:00:00 1970".into(),
     };
     assert!(!proven_gone(&elsewhere));
-    claim_by(&h, &elsewhere);
+    common::local::claim_by(&h, CLAIM, "mu.proof", &elsewhere);
 
     assert_held(&h);
 }
@@ -232,11 +210,11 @@ fn a_gone_claimers_claim_with_a_session_is_never_rolled_back() {
     }
     let h = ShimHost::new("proof-session");
     let gone = Claimer {
-        pid: dead_pid(),
+        pid: common::local::dead_pid(),
         host: local_host().unwrap(),
         start: "Thu Jan  1 00:00:00 1970".into(),
     };
-    claim_by(&h, &gone);
+    common::local::claim_by(&h, CLAIM, "mu.proof", &gone);
     let made = h
         .tmux
         .command(&[

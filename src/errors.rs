@@ -20,9 +20,7 @@ pub const EXIT_KILLED: i32 = 137;
 /// Under `--strict-codes` only: a command's own exit 3 comes out as this, so 3
 /// then always means mule's handback (no master: stop and ask a human). 8 is
 /// the lowest code mule produces nowhere else (0-7, 124, 125, 129, 130, 137, 143 are
-/// taken). A command can still exit 8 itself and mule does not touch it, so the
-/// code alone proves little; the first stderr line `mule: command exited 3
-/// (remapped to 8)` is what tells the two apart.
+/// taken). A command can itself exit 8. The remap note on stderr is diagnostic.
 pub const EXIT_COMMAND_3: i32 = 8;
 
 /// The stderr line that gives the command's real code back under

@@ -568,20 +568,19 @@ fn parse_hits(key: &JobKey, reply: &str) -> Result<Option<JobId>> {
 }
 
 fn parse_key_hits<'a>(key: &JobKey, hits: impl Iterator<Item = &'a str>) -> Result<Option<JobId>> {
-    let hits = hits
+    let mut hits = hits
         .map(|id| {
             id.trim()
                 .parse::<JobId>()
                 .with_context(|| format!("invalid job id in key lookup reply: {id:?}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    match hits.as_slice() {
-        [] => Ok(None),
-        [one] => Ok(Some(one.clone())),
-        many => bail!(
+    match hits.len() {
+        0 | 1 => Ok(hits.pop()),
+        n => bail!(
             "key {key} names {} jobs ({}); refusing to pick one",
-            many.len(),
-            many.iter()
+            n,
+            hits.iter()
                 .map(JobId::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")

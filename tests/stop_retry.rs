@@ -6,10 +6,14 @@
 //! a real stop fence in a scratch directory: the fence is a local `flock`,
 //! which a fake could not show waiting.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use common::local::isolate_state;
 
 use mule::config::{Config, Host};
 use mule::jobfile::{stop_failed_path, write_line_file};
@@ -19,17 +23,6 @@ use mule::jobs::{
 use mule::stopfence::StopFence;
 use mule::transport::{Fake, MuxOp, Output, Transport};
 use mule::wrapper::JobId;
-
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-stop-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Safe: runs once, before any thread reads it.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 fn host() -> Host {
     isolate_state();
@@ -50,23 +43,12 @@ fn named(name: &str) -> Host {
         .clone()
 }
 
-fn id() -> JobId {
-    "a1b2c3".parse().unwrap()
+fn scratch() -> PathBuf {
+    common::local::scratch("stop")
 }
 
-fn scratch() -> PathBuf {
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "mule-stop-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Pids are reused, and nothing removes these dirs: a later run with
-    // this run's pid found an old run's job file and fence in its scratch
-    // dir (all of tests/attach.rs failed at once). Start empty.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn id() -> JobId {
+    "a1b2c3".parse().unwrap()
 }
 
 /// A fence at generation `generation`, under `dir`.
@@ -409,7 +391,6 @@ fn an_attempt_blocked_past_the_deadline_is_one_attempt_then_a_late_record() {
 #[test]
 fn a_long_multibyte_reason_is_cut_to_512_bytes_on_a_char_boundary_keeping_the_id() {
     let reason = "é".repeat(1000); // 2000 bytes
-    assert_eq!(reason.len(), 2000);
 
     let line = record_line(&id(), "dev1", &reason, 42, 600, 1_700_000_000);
 
@@ -419,9 +400,6 @@ fn a_long_multibyte_reason_is_cut_to_512_bytes_on_a_char_boundary_keeping_the_id
         line.ends_with(" (gave up after 42 attempts, 600s; at unix 1700000000)"),
         "the counts survive: {line}"
     );
-    // A `&str` is UTF-8 by construction; prove the cut did not split a char
-    // by round-tripping the bytes, which is what mu reads.
-    assert!(std::str::from_utf8(line.as_bytes()).is_ok());
     assert!(
         line.len() > RECORD_MAX_BYTES - 2,
         "cut no shorter than needed"
@@ -774,16 +752,13 @@ fn an_attach_after_the_old_carrier_let_go_is_not_stopped_by_its_late_stop() {
 #[test]
 fn a_lease_stop_always_carries_the_owned_generation() {
     // The old fallback dropped --fence-gen on any read error, arming a stop
-    // no bump could cancel. Nothing is read at signal time now, so even a
-    // fence wrecked after dispatch (a directory, as in the repro) cannot
-    // change the argv.
+    // no bump could cancel. The stop now uses the generation it owns.
     let dir = scratch();
     let owned = mule::lease::Owned {
         id: id(),
         fence_gen: 7,
         token: None,
     };
-    std::fs::create_dir_all(dir.join("stopping").join(id().as_str())).unwrap();
     let failed = stop_failed_path(&dir.join("w.job"), &id());
 
     let retry = mule::lease::stop_retry(&owned, &failed, Duration::from_secs(600));

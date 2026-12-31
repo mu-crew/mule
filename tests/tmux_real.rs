@@ -28,15 +28,13 @@ impl TmuxServer {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        // Per-TEST socket, not per-process: `cargo test` runs these in
-        // parallel threads, so a pid-only name gave every test the same server
-        // and the second `keeper` session failed as a duplicate. The nanosecond
-        // suffix is already unique, so reuse it.
         let socket = format!("mule-test-{suffix}");
         let root = std::env::temp_dir().join(format!("mule-test-state-{suffix}"));
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        let root = root.canonicalize().unwrap();
 
         let status = Command::new("tmux")
+            .env("HOME", root.join("home"))
             .args([
                 "-L",
                 &socket,
@@ -65,6 +63,24 @@ impl TmuxServer {
         }
     }
 
+    fn host(&self, max_log_bytes: u64, max_job_secs: u64) -> Host {
+        Host {
+            name: "local".into(),
+            target: "local".into(),
+            socket: PathBuf::new(),
+            tmux_socket: self.socket.clone(),
+            max_running: 4,
+            default_cwd: None,
+            keep_days: 14,
+            max_log_bytes,
+            max_job_secs,
+        }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
     fn run(&self, id: &str, command: &str, cwd: Option<&str>) -> PathBuf {
         self.run_capped_inner(id, command, cwd, 100 * 1024 * 1024)
     }
@@ -81,17 +97,7 @@ impl TmuxServer {
         cwd: Option<&str>,
         max_log_bytes: u64,
     ) -> PathBuf {
-        let host = Host {
-            name: "local".into(),
-            target: "local".into(),
-            socket: PathBuf::new(),
-            tmux_socket: self.socket.clone(),
-            max_running: 4,
-            default_cwd: None,
-            keep_days: 14,
-            max_log_bytes,
-            max_job_secs: 0,
-        };
+        let host = self.host(max_log_bytes, 0);
         let job = Job {
             id: id.parse().unwrap(),
             cmd: command.into(),
@@ -105,6 +111,7 @@ impl TmuxServer {
             &self.root.join(id).display().to_string(),
         );
         let status = Command::new("sh")
+            .env("HOME", self.home())
             .args(["-c", &script])
             .stdin(Stdio::null())
             .status()
@@ -112,38 +119,12 @@ impl TmuxServer {
         assert!(status.success(), "dispatch failed: {script}");
 
         let state = self.root.join(id);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !state.join("rc").exists() {
-            assert!(Instant::now() < deadline, "timed out waiting for {id}");
-            thread::sleep(Duration::from_millis(10));
-        }
-        // `rc` is written by the left end of the log pipeline, the log by the
-        // right end, so `rc` can land before the last bytes do. The session
-        // ends only when the whole pipeline has: wait for that before reading
-        // the log (a loaded gate read an empty log here once).
-        let session = format!("mule-{id}");
-        while has_session(self, &session) {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {id} to end"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        self.wait_done(id);
         state
     }
 
     fn start_tui(&self, id: &str, command: &str, max_log_bytes: u64) -> PathBuf {
-        let host = Host {
-            name: "local".into(),
-            target: "local".into(),
-            socket: PathBuf::new(),
-            tmux_socket: self.socket.clone(),
-            max_running: 4,
-            default_cwd: None,
-            keep_days: 14,
-            max_log_bytes,
-            max_job_secs: 0,
-        };
+        let host = self.host(max_log_bytes, 0);
         let job = Job {
             id: id.parse().unwrap(),
             cmd: command.into(),
@@ -156,7 +137,11 @@ impl TmuxServer {
             &format!("{}/{id}", mule::wrapper::JOBS_ROOT),
             &self.root.join(id).display().to_string(),
         );
-        let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+        let output = Command::new("sh")
+            .env("HOME", self.home())
+            .args(["-c", &script])
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "dispatch failed: {script}\n{}",
@@ -166,21 +151,13 @@ impl TmuxServer {
     }
 
     fn wait_done(&self, id: &str) {
+        // `rc` is written by the left end of the log pipeline, the log by the
+        // right end, so `rc` can land before the last bytes do. The session
+        // ends only when the whole pipeline has: wait for that before reading
+        // the log (a loaded gate read an empty log here once).
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.root.join(id).join("rc").exists()
-            || Command::new("tmux")
-                .args([
-                    "-L",
-                    &self.socket,
-                    "has-session",
-                    "-t",
-                    &format!("mule-{id}"),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        {
+        let session = format!("mule-{id}");
+        while !self.root.join(id).join("rc").exists() || has_session(self, &session) {
             assert!(Instant::now() < deadline, "timed out waiting for {id}");
             thread::sleep(Duration::from_millis(10));
         }
@@ -324,15 +301,10 @@ fn tui_transcript_cap_drains_without_killing_the_process() {
     assert_eq!(read(dir.join("rc")).trim(), "4");
     assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 1024);
     assert!(dir.join("truncated").exists());
-    assert!(
-        std::path::Path::new(&std::env::var("HOME").unwrap())
-            .join("mule-tui-survived-000098")
-            .exists()
+    assert_eq!(
+        read(server.home().join("mule-tui-survived-000098")),
+        "survived"
     );
-    fs::remove_file(
-        std::path::Path::new(&std::env::var("HOME").unwrap()).join("mule-tui-survived-000098"),
-    )
-    .ok();
 }
 
 #[test]
@@ -375,7 +347,7 @@ fn generated_wrapper_runs_jobs_on_a_real_private_tmux_server() {
     // fails or lands somewhere else entirely -- and landing somewhere else is
     // the silent one.
     let spaced = server.root.join("a dir with spaces");
-    fs::create_dir_all(&spaced).unwrap();
+    fs::create_dir(&spaced).unwrap();
     let in_spaced = server.run("000005", "pwd", Some(spaced.to_str().unwrap()));
     assert_eq!(read(in_spaced.join("rc")).trim(), "0");
     // Compare the trailing component rather than the whole path: on macOS the
@@ -527,7 +499,8 @@ fn home_relative_cwds_actually_land_in_the_home_directory() {
     // this proves the shell agrees -- which is the half that was wrong before,
     // where `cd "~/"` looked reasonable and failed at runtime with rc 1 and an
     // empty log.
-    let home = std::env::var("HOME").unwrap();
+    let home = server.home();
+    let home = home.to_str().unwrap();
     for (i, cwd) in ["~", "~/", "$HOME", "${HOME}"].iter().enumerate() {
         let dir = server.run(&format!("00002{i}"), "pwd", Some(cwd));
         assert_eq!(
@@ -545,7 +518,7 @@ fn home_relative_cwds_actually_land_in_the_home_directory() {
     // A home-relative SUB-path, including one with a space: expansion and
     // quoting must both hold at once.
     let spaced = std::path::Path::new(&home).join("mule test dir");
-    fs::create_dir_all(&spaced).unwrap();
+    fs::create_dir(&spaced).unwrap();
     for (i, cwd) in ["~/mule test dir", "$HOME/mule test dir"]
         .iter()
         .enumerate()
@@ -557,7 +530,6 @@ fn home_relative_cwds_actually_land_in_the_home_directory() {
             "cwd {cwd:?} must land in the spaced sub-directory"
         );
     }
-    fs::remove_dir_all(&spaced).ok();
 }
 
 #[test]
@@ -604,17 +576,7 @@ fn has_session(server: &TmuxServer, name: &str) -> bool {
 ///
 /// `path` lets a test put a shim ahead of the real `tmux`.
 fn rm_one(server: &TmuxServer, id: &str, path: Option<&Path>) -> std::process::Output {
-    let host = Host {
-        name: "local".into(),
-        target: "local".into(),
-        socket: PathBuf::new(),
-        tmux_socket: server.socket.clone(),
-        max_running: 4,
-        default_cwd: None,
-        keep_days: 14,
-        max_log_bytes: 1024,
-        max_job_secs: 0,
-    };
+    let host = server.host(1024, 0);
     let script = mule::jobs::remove_one_script(&host, &id.parse().unwrap()).replace(
         &format!("{}/{id}", mule::wrapper::JOBS_ROOT),
         &server.root.join(id).display().to_string(),
@@ -630,17 +592,7 @@ fn rm_one(server: &TmuxServer, id: &str, path: Option<&Path>) -> std::process::O
 
 /// Dispatch a job that stays alive, with its watchdog session.
 fn start_running(server: &TmuxServer, id: &str) {
-    let host = Host {
-        name: "local".into(),
-        target: "local".into(),
-        socket: PathBuf::new(),
-        tmux_socket: server.socket.clone(),
-        max_running: 4,
-        default_cwd: None,
-        keep_days: 14,
-        max_log_bytes: 1024,
-        max_job_secs: 120,
-    };
+    let host = server.host(1024, 120);
     let job = Job {
         id: id.parse().unwrap(),
         cmd: "sleep 60".into(),
@@ -724,16 +676,15 @@ fn rm_with_an_unremovable_state_file_exits_one_and_keeps_the_evidence() {
     fs::create_dir_all(&locked).unwrap();
     fs::write(locked.join("evidence"), "x").unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
-    let rooted = fs::write(locked.join("probe"), "x").is_ok();
+    if fs::write(locked.join("probe"), "x").is_ok() {
+        eprintln!("skipping: modes are not enforced for this user");
+        return;
+    }
 
     let out = rm_one(&server, id, None);
 
     // Restore so TmuxServer::drop can clean up.
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-    if rooted {
-        eprintln!("skipping: modes are not enforced for this user");
-        return;
-    }
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("could not be removed"), "{stderr}");

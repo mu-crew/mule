@@ -77,17 +77,7 @@ fn request() -> mule::lease::Request<'static> {
 }
 
 fn lease_start(fake: &Fake, dir: &Path, k: &JobKey) -> anyhow::Result<mule::lease::Owned> {
-    mule::lease::start_keyed(
-        fake,
-        &host(),
-        &dir.join("w.job"),
-        &dir.join("stopping"),
-        &request(),
-        Some(k),
-        &|_| {},
-        &|| {},
-        &mut std::io::sink(),
-    )
+    lease_named(fake, dir, k).0
 }
 
 fn probe_reply(exists: u8, rc: &str, alive: u8) -> Output {
@@ -745,14 +735,6 @@ fn lease_named(
     (result, named.into_inner().unwrap())
 }
 
-/// A pid that was this host's and has exited.
-fn dead_pid() -> u32 {
-    let mut child = std::process::Command::new("true").spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
-}
-
 #[test]
 fn a_claim_that_made_nothing_leaves_no_id_to_remove() {
     // Review of P7a, round 4: the fresh id was named before the claim and
@@ -781,7 +763,7 @@ fn a_claim_that_made_nothing_leaves_no_id_to_remove() {
                 Output::ok("existing=abc123\n"),
                 Output::ok(format!(
                     "unstarted pid={} host={} start=Thu Jan  1 00:00:00 1970\n",
-                    dead_pid(),
+                    common::local::dead_pid(),
                     mule::claimer::local_host().unwrap()
                 )),
                 Output::fail(86, "mule: cannot tell: x"),

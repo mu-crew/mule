@@ -28,13 +28,7 @@ fn stop_children(id: &str) -> Vec<String> {
 }
 
 fn job_ids(host: &ShimHost) -> Vec<String> {
-    std::fs::read_dir(host.jobs())
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    common::local::job_ids(&host.jobs()).into_iter().collect()
 }
 
 fn spawn_in_group(host: &ShimHost, args: &[&str]) -> std::process::Child {

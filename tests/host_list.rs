@@ -2,6 +2,9 @@
 //!
 //! Test layer 1: no network, no ssh, no tmux.
 
+mod common;
+
+use common::local::{isolate_state, scratch};
 use mule::config::Config;
 use mule::transport::{Fake, Transport};
 
@@ -57,10 +60,17 @@ fn a_down_master_is_reported_not_fatal() {
     // "Which hosts can I use right now" is the question this verb answers, so a
     // down master is information and the verb still exits 0. Every other verb
     // treats it as exit 3.
-    let cfg = Config::parse("[hosts.a]\n[hosts.b]\n").unwrap();
+    let dir = scratch("host-down");
+    let cfg = Config::parse(&format!(
+        "[hosts.a]\nsocket = {:?}\n[hosts.b]\nsocket = {:?}\n",
+        dir.join("a.sock"),
+        dir.join("b.sock")
+    ))
+    .unwrap();
     let fake = Fake::no_master();
     assert!(mule::cli::host_list(&cfg, &fake, false).is_ok());
     assert!(mule::cli::host_list(&cfg, &fake, true).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -182,6 +192,7 @@ fn host_list_keeps_config_order_with_mixed_masters() {
 
 #[test]
 fn fake_replays_queued_outputs_in_order() {
+    isolate_state();
     // The queue is how later tasks assert multi-round-trip flows (tail, ls).
     use mule::transport::Output;
     let cfg = Config::parse("[hosts.dev]\n").unwrap();
@@ -200,6 +211,7 @@ fn fake_replays_queued_outputs_in_order() {
 
 #[test]
 fn stdout_survives_invalid_utf8() {
+    isolate_state();
     // The probe reply carries LOG BYTES in `stdout`, so a job emitting a
     // tarball or invalid UTF-8 must round-trip exactly. An earlier version ran
     // `String::from_utf8_lossy` here and silently substituted replacement
@@ -214,9 +226,6 @@ fn stdout_survives_invalid_utf8() {
 
     let got = fake.run(host, "cat some.tar").unwrap().stdout;
     assert_eq!(got, raw, "log bytes must survive verbatim");
-    // Sanity: this is genuinely not valid UTF-8, so a lossy path would differ.
-    assert!(String::from_utf8(raw.clone()).is_err());
-    assert_ne!(String::from_utf8_lossy(&raw).as_bytes(), raw.as_slice());
 }
 
 #[test]
@@ -275,8 +284,11 @@ fn human_tables_have_a_header_with_aligned_columns() {
     // fixed-width header.
     std::fs::write(
         &config,
-        "[hosts.a]\ntarget = \"short\"\n\
-         [hosts.a-much-longer-name]\ntarget = \"a-considerably-longer-target\"\n",
+        format!(
+            "[hosts.a]\ntarget = \"short\"\nsocket = {:?}\n\
+             [hosts.a-much-longer-name]\ntarget = \"a-considerably-longer-target\"\nsocket = {:?}\n",
+            dir.join("a.sock"), dir.join("long.sock")
+        ),
     )
     .unwrap();
 
@@ -289,11 +301,11 @@ fn human_tables_have_a_header_with_aligned_columns() {
             .collect()
     }
 
-    for verb in [vec!["host", "list"], vec!["host", "info"]] {
+    for verb in [["host", "list"], ["host", "info"]] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_mule"))
             .arg("--config")
             .arg(&config)
-            .args(&verb)
+            .args(verb)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -314,7 +326,9 @@ fn human_tables_have_a_header_with_aligned_columns() {
         }
 
         let want = starts(header);
-        for row in lines {
+        let rows: Vec<_> = lines.collect();
+        assert_eq!(rows.len(), 2, "{verb:?}: {text}");
+        for row in rows {
             assert_eq!(
                 starts(row),
                 want,

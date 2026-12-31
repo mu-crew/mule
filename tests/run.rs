@@ -1,27 +1,14 @@
+mod common;
+
 use std::io::Cursor;
+
+use common::local::isolate_state;
 
 use mule::config::Config;
 use mule::run::Dispatched;
 use mule::transport::Transport;
 use mule::transport::{Fake, Output};
 use mule::wrapper::{Job, JobId, JobMetadata, JobMode};
-
-/// Point the lock directory at a temp dir for the whole test binary.
-///
-/// `lock_path` honours `$XDG_STATE_HOME`, and without this the suite writes
-/// lock directories into the developer's real `~/.local/state/mule`, mixed in
-/// with live job state.
-///
-/// `set_var` is safe here because it runs once, before any thread reads it.
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 /// A plain pipe job under a fresh id, as `mule run` dispatches one.
 fn dispatch(

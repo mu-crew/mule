@@ -16,10 +16,12 @@
 
 #![allow(dead_code)] // Each test binary uses a different subset.
 
-use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use mule::cli::shell_quote;
 
 /// Where the real `sshd` lives. Not on `PATH` for a non-root user on macOS.
 const SSHD: &str = "/usr/sbin/sshd";
@@ -99,6 +101,30 @@ fn run(cmd: &mut Command) -> std::process::Output {
     out
 }
 
+fn config_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn succeeds_until(cmd: &mut Command, deadline: Instant) -> bool {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("ssh shim failed to spawn");
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Sshd {
     /// Start a daemon. Panics if [`unavailable`] would have returned a reason.
     pub fn start() -> Self {
@@ -137,9 +163,9 @@ impl Sshd {
         let config = format!(
             "Port {port}\n\
              ListenAddress 127.0.0.1\n\
-             HostKey {dir}/hostkey\n\
-             AuthorizedKeysFile {dir}/id.pub\n\
-             PidFile {dir}/sshd.pid\n\
+             HostKey {host_key}\n\
+             AuthorizedKeysFile {authorized_keys}\n\
+             PidFile {pid_file}\n\
              MaxSessions 1\n\
              UsePAM no\n\
              StrictModes no\n\
@@ -147,7 +173,9 @@ impl Sshd {
              KbdInteractiveAuthentication no\n\
              AcceptEnv XDG_STATE_HOME\n\
              {set_env_path}",
-            dir = dir.display()
+            host_key = config_quote(dir.join("hostkey").to_str().unwrap()),
+            authorized_keys = config_quote(dir.join("id.pub").to_str().unwrap()),
+            pid_file = config_quote(dir.join("sshd.pid").to_str().unwrap()),
         );
         let config_path = dir.join("sshd_config");
         std::fs::write(&config_path, config).unwrap();
@@ -167,19 +195,19 @@ impl Sshd {
         // this daemon with the right key and port. mule must not learn about
         // test ports.
         let shim = dir.join("ssh");
-        {
-            let mut f = std::fs::File::create(&shim).unwrap();
-            writeln!(
-                f,
+        let state = format!("XDG_STATE_HOME={}", dir.join("state").display());
+        let set_env = shell_quote(&format!("SetEnv {}", config_quote(&state)));
+        let identity = shell_quote(dir.join("id").to_str().unwrap());
+        std::fs::write(
+            &shim,
+            format!(
                 "#!/bin/sh\n\
-                 exec /usr/bin/ssh -F /dev/null -i {dir}/id \\\n\
+                 exec /usr/bin/ssh -F /dev/null -i {identity} \\\n\
                  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\\n\
-                 -o SetEnv=XDG_STATE_HOME={state} -p {port} \"$@\"",
-                dir = dir.display(),
-                state = dir.join("state").display()
-            )
-            .unwrap();
-        }
+                 -o {set_env} -p {port} \"$@\"\n"
+            ),
+        )
+        .unwrap();
         run(Command::new("chmod").arg("755").arg(&shim));
 
         let mut sshd = Self {
@@ -198,9 +226,9 @@ impl Sshd {
 
     /// Block until the daemon answers, rather than sleeping a guessed interval.
     fn await_ready(&self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if self.ssh(&["true"]).status.success() {
+            if succeeds_until(&mut self.ssh_command(&["true"]), deadline) {
                 return;
             }
             assert!(
@@ -221,14 +249,38 @@ impl Sshd {
         )
     }
 
+    fn ssh_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(self.dir.join("ssh"));
+        cmd.arg("127.0.0.1").args(args).stdin(Stdio::null());
+        cmd
+    }
+
     /// A direct ssh call through the shim, on no particular control socket.
     pub fn ssh(&self, args: &[&str]) -> std::process::Output {
-        Command::new(self.dir.join("ssh"))
-            .arg("127.0.0.1")
-            .args(args)
-            .stdin(Stdio::null())
+        self.ssh_command(args)
             .output()
             .expect("ssh shim failed to spawn")
+    }
+
+    pub fn cleanup_tmux(&self, name: &str) {
+        // The last session can end before cleanup, leaving the socket file.
+        // Query tmux before stopping it and check the conventional path.
+        let script = format!(
+            "p=$(tmux -L {name} display-message -p '#{{socket_path}}' 2>/dev/null); \
+             tmux -L {name} kill-server 2>/dev/null; \
+             for c in \"$p\" \"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)/\"{name}; do \
+               [ -n \"$c\" ] && [ -S \"$c\" ] && rm -f \"$c\"; \
+             done; exit 0",
+            name = shell_quote(name)
+        );
+        match self.ssh_command(&[&script]).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => eprintln!(
+                "tmux cleanup failed for {name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(err) => eprintln!("tmux cleanup failed for {name}: {err}"),
+        }
     }
 
     /// A call multiplexed over `socket`.
@@ -251,29 +303,15 @@ impl Sshd {
     /// returned 0 with the master's only session held (review, 2026-11-22).
     /// `ProxyCommand=false` makes that fallback fail instead (255 while held,
     /// 0 once free, measured), and `limit` bounds a stopped master.
-    pub fn mux_true(&self, socket: &Path, limit: std::time::Duration) -> bool {
-        let mut child = Command::new(self.dir.join("ssh"))
-            .arg("-S")
-            .arg(socket)
-            .args(["-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false"])
-            .args(["127.0.0.1", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("ssh shim failed to spawn");
-        let t = std::time::Instant::now();
-        loop {
-            if let Some(s) = child.try_wait().unwrap() {
-                return s.success();
-            }
-            if t.elapsed() > limit {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+    pub fn mux_true(&self, socket: &Path, limit: Duration) -> bool {
+        succeeds_until(
+            Command::new(self.dir.join("ssh"))
+                .arg("-S")
+                .arg(socket)
+                .args(["-o", "BatchMode=yes", "-o", "ProxyCommand=/usr/bin/false"])
+                .args(["127.0.0.1", "true"]),
+            Instant::now() + limit,
+        )
     }
 
     /// Open a control master on `socket` and wait for it to answer.
@@ -302,13 +340,25 @@ impl Sshd {
 
     /// `ssh -O check`: the one probe that opens no session channel.
     pub fn master_alive(&self, socket: &Path) -> bool {
+        self.master_check(socket).is_ok_and(|o| o.status.success())
+    }
+
+    fn master_check(&self, socket: &Path) -> std::io::Result<std::process::Output> {
         Command::new(self.dir.join("ssh"))
             .arg("-S")
             .arg(socket)
             .args(["-O", "check", "127.0.0.1"])
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    }
+
+    pub fn master_pid(&self) -> i32 {
+        let out = self.master_check(&self.socket).expect("spawn ssh -O check");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ssh -O check: {text}");
+        text.split_once("pid=")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .and_then(|(pid, _)| pid.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no master pid in {text:?}"))
     }
 
     /// A mule config naming this daemon, with a private tmux server.

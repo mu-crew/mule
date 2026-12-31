@@ -508,10 +508,6 @@ fn accept(line: &str, state: &Shared, ctl: &Control, replies: &Sender<Reply>) {
             return;
         }
     };
-    let decode = |id, field: &str, b64: String| {
-        B64.decode(b64)
-            .map_err(|e| error_reply(id, "bad_request", format!("bad {field}: {e}")))
-    };
     let op = match req {
         Request::Cancel { id } => {
             let (lock, _) = &**state;
@@ -573,9 +569,10 @@ fn accept(line: &str, state: &Shared, ctl: &Control, replies: &Sender<Reply>) {
             "bad_request",
             format!("write needs an absolute path, not {path:?}"),
         )),
-        Request::Write { id, path, data_b64 } => {
-            decode(id, "data_b64", data_b64).map(|d| (id, Op::Write(path, d)))
-        }
+        Request::Write { id, path, data_b64 } => B64
+            .decode(data_b64)
+            .map(|data| (id, Op::Write(path, data)))
+            .map_err(|e| error_reply(id, "bad_request", format!("bad data_b64: {e}"))),
     };
     let (id, op) = match op {
         Ok(op) => op,
@@ -667,8 +664,11 @@ fn worker<T: Transport + ?Sized>(
             continue;
         }
         seq += 1;
-        let ops: Vec<Op> = batch.iter().map(|(_, op)| op.clone()).collect();
-        let payload: Vec<u8> = ops.iter().flat_map(|op| op.payload().to_vec()).collect();
+        let (ids, ops): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let payload: Vec<u8> = ops
+            .iter()
+            .flat_map(|op| op.payload().iter().copied())
+            .collect();
         let script = batch_script(&ops);
         let feed = Feed {
             payload: &payload,
@@ -704,13 +704,13 @@ fn worker<T: Transport + ?Sized>(
             Err(e) => Err(("batch_failed", format!("{e:#}"))),
         };
         let master_gone = frames.is_err() && !transport.master_alive(host);
-        for (k, (id, op)) in batch.iter().enumerate() {
+        for (k, (id, op)) in ids.iter().zip(&ops).enumerate() {
             let reply = match &frames {
-                Ok(f) => op_reply(&f[k], op, *id, requested.contains(id), seq, batch.len()),
+                Ok(f) => op_reply(&f[k], op, *id, requested.contains(id), seq, ops.len()),
                 Err((kind, e)) => Reply {
                     cancel_requested: requested.contains(id),
                     batch: seq,
-                    batch_size: batch.len(),
+                    batch_size: ops.len(),
                     ..error_reply(
                         *id,
                         if master_gone { "master_gone" } else { kind },

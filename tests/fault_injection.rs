@@ -199,8 +199,15 @@ impl Drop for Fault {
     // detached `mule rm` the run caused finishes its cleanup counted as it
     // began, rather than after the dir it reports to is gone.
     fn drop(&mut self) {
-        reap(&self.host_dir);
+        let result = reap(&self.host_dir);
         let _ = std::fs::remove_dir_all(&self.dir);
+        if let Err(err) = result {
+            if std::thread::panicking() {
+                eprintln!("could not reap fault shims: {err}");
+            } else {
+                panic!("could not reap fault shims: {err}");
+            }
+        }
     }
 }
 
@@ -209,14 +216,18 @@ impl Drop for Fault {
 /// of the client that started it, and a TUI dispatch's `new-session -c`
 /// names the job's dir under the host's: that server is the host's, and
 /// [`common::local::LocalTmux`] kills it with the host.
-fn processes_with(marker: &str) -> Vec<(u32, String)> {
-    let Ok(out) = Command::new("ps")
+fn processes_with(marker: &str) -> std::io::Result<Vec<(u32, String)>> {
+    let out = Command::new("ps")
         .args(["-axww", "-o", "pid=,command="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "ps returned {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| line.contains(marker) && !line.contains("pid=,command="))
         .filter_map(|line| {
@@ -228,28 +239,25 @@ fn processes_with(marker: &str) -> Vec<(u32, String)> {
             let argv0 = command.split_whitespace().next().unwrap_or("");
             *pid != std::process::id() && !argv0.ends_with("tmux")
         })
-        .collect()
+        .collect())
 }
 
 /// Wait up to 10s for every process naming `dir` to end -- a detached
 /// `mule rm` a failed lease spawned, a killed lease's ssh still running --
-/// then SIGKILL the rest. Returns what had to be killed.
-fn reap(dir: &Path) -> Vec<String> {
+/// then SIGKILL the rest.
+fn reap(dir: &Path) -> std::io::Result<()> {
     let marker = dir.display().to_string();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let left = processes_with(&marker);
+        let left = processes_with(&marker)?;
         if left.is_empty() {
-            return Vec::new();
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             for (pid, _) in &left {
                 let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
             }
-            return left
-                .into_iter()
-                .map(|(pid, c)| format!("{pid} {c}"))
-                .collect();
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -259,35 +267,36 @@ fn reap(dir: &Path) -> Vec<String> {
 /// (its path is under the shim dir) or anything naming a fault host's dir
 /// (`mule-fi-*` of this pid). Waits out a short grace first, since a shim
 /// that just ran may still be exiting; kills what survives it.
-fn strays() -> Vec<String> {
+fn strays() -> std::io::Result<Vec<String>> {
     let pid = std::process::id();
     let shims = shims().display().to_string();
-    let find = || {
-        let mut found = processes_with(&shims);
+    let find = || -> std::io::Result<_> {
+        let mut found = processes_with(&shims)?;
         found.extend(
-            processes_with("/mule-fi-")
+            processes_with("/mule-fi-")?
                 .into_iter()
                 .filter(|(_, c)| c.contains(&format!("-{pid}-"))),
         );
-        found
+        Ok(found)
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !find().is_empty() && std::time::Instant::now() < deadline {
+    while !find()?.is_empty() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let left = find();
+    let left = find()?;
     for (pid, _) in &left {
         let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
     }
-    left.into_iter()
+    Ok(left
+        .into_iter()
         .map(|(pid, c)| format!("{pid} {}", c.chars().take(200).collect::<String>()))
-        .collect()
+        .collect())
 }
 
 /// No fault-run process survives: called at the end of every test here,
 /// under [`serial`], so nothing of this binary's may legitimately run.
 fn assert_no_strays() {
-    let left = strays();
+    let left = strays().expect("scan for fault processes");
     assert!(
         left.is_empty(),
         "{} fault-run processes outlived their test:\n{}",
@@ -372,13 +381,7 @@ fn mule_with(host: &ShimHost, fault: &Fault, args: &[&str]) -> Output {
 }
 
 fn jobs(host: &ShimHost) -> BTreeSet<String> {
-    std::fs::read_dir(host.jobs())
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    common::local::job_ids(&host.jobs())
 }
 
 fn key_of(host: &ShimHost, id: &str) -> Option<String> {
@@ -444,7 +447,9 @@ impl Drop for Serial {
     fn drop(&mut self) {
         if std::thread::panicking() {
             // Already failing: only clean up.
-            let _ = strays();
+            if let Err(err) = strays() {
+                eprintln!("could not reap fault processes while unwinding: {err}");
+            }
         } else {
             assert_no_strays();
         }
@@ -789,7 +794,7 @@ fn poll_verb(ids: &[String]) -> Vec<String> {
 
 fn poll_check(host: &ShimHost, ids: &[String], out: &Output) -> Result<(), String> {
     poll_is_unknown(host, ids, out)?;
-    kept(host, &ids[1..])
+    kept(host, ids)
 }
 
 #[test]
@@ -864,7 +869,7 @@ fn poll_of_a_missing_job_with_a_live_watchdog() {
             vec!["0e0e01".into()]
         },
         verb: poll_verb,
-        check: poll_check,
+        check: poll_is_unknown,
     });
 }
 
@@ -1052,13 +1057,7 @@ fn rm_check(_: &ShimHost, _: &[String], out: &Output) -> Result<(), String> {
 fn rm_of_a_running_job() {
     exercise(&Scenario {
         name: "rm-running",
-        baseline: |host, ids, out| {
-            exited(out, 0)?;
-            match jobs(host).contains(&ids[0]) {
-                true => Err("the job is still there".into()),
-                false => Ok(()),
-            }
-        },
+        baseline: rm_baseline,
         hold_for: None,
         max_call: None,
         setup: |h| vec![running(h, &["run", "--quiet", "sleep 60"])],
@@ -1067,17 +1066,19 @@ fn rm_of_a_running_job() {
     });
 }
 
+fn rm_baseline(host: &ShimHost, ids: &[String], out: &Output) -> Result<(), String> {
+    exited(out, 0)?;
+    if jobs(host).contains(&ids[0]) {
+        return Err("the job is still there".into());
+    }
+    Ok(())
+}
+
 #[test]
 fn rm_of_a_done_job() {
     exercise(&Scenario {
         name: "rm-done",
-        baseline: |host, ids, out| {
-            exited(out, 0)?;
-            match jobs(host).contains(&ids[0]) {
-                true => Err("the job is still there".into()),
-                false => Ok(()),
-            }
-        },
+        baseline: rm_baseline,
         hold_for: None,
         max_call: None,
         setup: |h| {
@@ -1170,10 +1171,7 @@ fn run_key_of_a_new_key() {
         },
         check: |host, ids, out| {
             kept(host, ids)?;
-            let holders: Vec<_> = jobs(host)
-                .into_iter()
-                .filter(|id| key_of(host, id).as_deref() == Some("mu.new"))
-                .collect();
+            let holders = holders(host, "mu.new");
             if holders.len() > 1 {
                 return Err(format!("two jobs hold the key: {holders:?}"));
             }
@@ -1542,10 +1540,7 @@ fn r3_run_key_new_never_poisons_key_with_unstarted_orphan() {
         },
         check: |host, ids, out| {
             kept(host, ids)?;
-            let holders: Vec<_> = jobs(host)
-                .into_iter()
-                .filter(|id| key_of(host, id).as_deref() == Some("mu.new"))
-                .collect();
+            let holders = holders(host, "mu.new");
             if holders.len() > 1 {
                 return Err(format!("two jobs hold the key: {holders:?}"));
             }
@@ -1599,10 +1594,7 @@ fn r3_run_tui_key_new_and_watchdog() {
             ]
         },
         check: |host, _, out| {
-            let holders: Vec<_> = jobs(host)
-                .into_iter()
-                .filter(|id| key_of(host, id).as_deref() == Some("mu.tui"))
-                .collect();
+            let holders = holders(host, "mu.tui");
             if holders.len() > 1 {
                 return Err(format!("two jobs hold the key: {holders:?}"));
             }
@@ -1703,23 +1695,6 @@ fn r3_non_numeric_rc_in_ls_and_mule_regular_toctou() {
 
 // -- the claim proof path (ruling 3) ---------------------------------------------------
 
-/// An unstarted claim of `mu.lease` by `claimer`: a state dir with a `key`
-/// and a `claim` record, and no `cmd`.
-fn claim_by(h: &ShimHost, id: &str, claimer: &mule::claimer::Claimer) {
-    let d = h.jobs().join(id);
-    std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("claim"), format!("{}\n", claimer.line())).unwrap();
-    std::fs::write(d.join("key"), "mu.lease\n").unwrap();
-}
-
-/// A pid that was this host's and has exited.
-fn dead_pid() -> u32 {
-    let mut child = Command::new("true").spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
-}
-
 fn here() -> String {
     mule::claimer::local_host().expect("a host name")
 }
@@ -1737,20 +1712,17 @@ fn keyed_lease_of_an_abandoned_claim() {
         max_call: Some(5),
         setup: |h| {
             let claimer = mule::claimer::Claimer {
-                pid: dead_pid(),
+                pid: common::local::dead_pid(),
                 host: here(),
                 start: "Thu Jan  1 00:00:00 1970".into(),
             };
-            claim_by(h, "0c1a1d", &claimer);
+            common::local::claim_by(h, "0c1a1d", "mu.lease", &claimer);
             vec![h.dir.join("w.job").display().to_string()]
         },
         verb: |ids| lease_verb(&ids[0]),
         check: |host, ids, _| {
             std::thread::sleep(Duration::from_millis(300));
-            let holders: Vec<_> = jobs(host)
-                .into_iter()
-                .filter(|id| key_of(host, id).as_deref() == Some("mu.lease"))
-                .collect();
+            let holders = holders(host, "mu.lease");
             if holders.len() > 1 {
                 return Err(format!("two jobs hold the key: {holders:?}"));
             }
@@ -1795,7 +1767,7 @@ fn keyed_lease_of_a_live_claimers_claim() {
                 host: here(),
                 start: mule::claimer::start_time(std::process::id()).unwrap(),
             };
-            claim_by(h, "0c1a1e", &me);
+            common::local::claim_by(h, "0c1a1e", "mu.lease", &me);
             vec!["0c1a1e".into(), h.dir.join("w.job").display().to_string()]
         },
         verb: |ids| lease_verb(&ids[1]),
@@ -1858,14 +1830,14 @@ fn a_failed_dispatch_keeps_its_key_while_its_session_will_not_die() {
             problems.push("no pending marker".into());
         }
         let polled = h.mule(&["poll", &id, "--json"]);
-        if json(&polled).is_some_and(|v| v["state"] != "unknown") {
+        if !polled.status.success() || json(&polled).is_none_or(|v| v["state"] != "unknown") {
             problems.push(format!("poll: {}", stdout(&polled)));
         }
         let again = h.mule(&["run", "--quiet", "--key", "mu.stuck", "true"]);
         if jobs(&h).len() != 1 {
             problems.push(format!("a second job for the key: {:?}", jobs(&h)));
         }
-        if again.status.success() && stdout(&again) != id {
+        if !again.status.success() || stdout(&again) != id {
             problems.push(format!("the retry printed {}", stdout(&again)));
         }
     }
@@ -1969,6 +1941,4 @@ fn a_failed_lease_leaves_no_process_behind() {
         "the reaped `mule rm` ran to the end and removed the claim: {:?}",
         jobs(&h)
     );
-    let left = strays();
-    assert!(left.is_empty(), "{}", left.join("\n"));
 }

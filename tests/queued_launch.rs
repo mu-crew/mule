@@ -124,11 +124,10 @@ fn a_no_detach_exec_signalled_while_its_dispatch_queues_never_starts_the_job() {
     let host = ShimHost::new("queued-exec");
     let marker = host.dir.join("started");
     let cmd = format!("touch '{}'; sleep 60", marker.display());
-    let config = host.config.clone();
     signal_a_queued_dispatch(
         &host,
         &["exec", "--no-detach", "--", &cmd],
         &marker,
-        &config,
+        &host.config,
     );
 }

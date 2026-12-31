@@ -18,16 +18,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::local::{ShimHost, stderr, stdout, tmux_available, wait_until};
+use common::local::{ShimHost, stderr, stdout, test_shells, tmux_available, wait_until};
 
 const ROUNDS: usize = 4;
-
-fn shells() -> Vec<&'static str> {
-    ["/bin/sh", "/bin/zsh"]
-        .into_iter()
-        .filter(|shell| std::path::Path::new(shell).exists())
-        .collect()
-}
 
 /// Start `sleep 60` as a job whose tmux server runs panes under `shell`.
 fn start(host: &ShimHost, shell: &str) -> String {
@@ -69,7 +62,8 @@ fn a_torn_down_job_is_an_orphan_with_no_rc() {
         eprintln!("skipping: tmux is not on PATH");
         return;
     }
-    for shell in shells() {
+    for shell in test_shells(&["zsh"]) {
+        let shell = shell.to_str().unwrap();
         for how in ["kill-session", "kill-server"] {
             for round in 0..ROUNDS {
                 let host = ShimHost::new("hup-orphan");
@@ -95,7 +89,8 @@ fn mule_kill_keeps_its_137_through_the_hangup_it_causes() {
         eprintln!("skipping: tmux is not on PATH");
         return;
     }
-    for shell in shells() {
+    for shell in test_shells(&["zsh"]) {
+        let shell = shell.to_str().unwrap();
         for round in 0..ROUNDS {
             let host = ShimHost::new("hup-kill");
             let id = start(&host, shell);

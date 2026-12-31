@@ -1,26 +1,13 @@
+mod common;
+
 use std::io::Cursor;
+
+use common::local::isolate_state;
 
 use mule::config::{Config, Host};
 use mule::errors::{EXIT_DROPPED, EXIT_ORPHAN, EXIT_TIMEOUT, MuleError, exit_code};
 use mule::tail::{Selection, follow, follow_deferred, once, once_mode_aware};
 use mule::transport::{Fake, Output};
-
-/// Point the lock directory at a temp dir for the whole test binary.
-///
-/// `lock_path` honours `$XDG_STATE_HOME`, and without this the suite writes
-/// lock directories into the developer's real `~/.local/state/mule`, mixed in
-/// with live job state.
-///
-/// `set_var` is safe here because it runs once, before any thread reads it.
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 fn host() -> Host {
     isolate_state();

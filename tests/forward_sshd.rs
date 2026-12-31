@@ -19,21 +19,12 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use common::local::isolate_state;
 use common::sshd::Sshd;
+
 use mule::config::{Config, Host};
 use mule::forward::{Spec, forward, read_record, unforward};
 use mule::transport::{MuxOp, Output, Transport};
-
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-fwd-l3-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Safe: the first thing every test here does, before it spawns a thread.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 /// Only a hang guard: the window below is ordered by events.
 const WATCHDOG: Duration = Duration::from_secs(60);

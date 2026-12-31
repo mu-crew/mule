@@ -132,13 +132,7 @@ pub fn once(
         "[ -d {dir} ] || exit 44; {read}; printf '\\037%s' \"$(cat {dir}/truncated 2>/dev/null)\""
     );
     let output = transport.run(host, &script)?;
-    if output.code == 44 {
-        return Err(MuleError::MissingJob { id: id.to_string() }.into());
-    }
-    if output.code != 0 {
-        bail!("tail failed: {}", output.stderr.trim());
-    }
-
+    check_mode_aware_exit(id, &output)?;
     write_transcript(host, &output.stdout, out)
 }
 

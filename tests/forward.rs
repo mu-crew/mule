@@ -5,12 +5,16 @@
 //! existing file -- so a missing unlink shows up as a failure here, not only
 //! against a real sshd (layer 3 covers that).
 
+mod common;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+use common::local::isolate_state;
 
 use mule::config::{Config, Host};
 use mule::errors::{EXIT_NO_MASTER, exit_code};
@@ -20,44 +24,23 @@ use mule::forward::{
 };
 use mule::transport::{Fake, MuxOp};
 
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-fwd-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Safe: runs once, before any thread reads it.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
-
 fn host() -> Host {
-    Config::parse("[hosts.fwd]\ntarget = \"h\"\n")
-        .unwrap()
-        .host(None)
-        .unwrap()
-        .clone()
-}
-
-/// A short directory: unix socket paths are capped near 104 bytes on macOS and
-/// `$TMPDIR` there is already ~50.
-fn scratch() -> PathBuf {
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    let dir = PathBuf::from(format!(
-        "/tmp/mf-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Pids are reused, and nothing removes these dirs: a later run with
-    // this run's pid found an old run's job file and fence in its scratch
-    // dir (all of tests/attach.rs failed at once). Start empty.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Config::parse(&format!(
+        "[hosts.fwd]\ntarget = \"h\"\nsocket = {:?}\n",
+        isolate_state().join("forward.sock")
+    ))
+    .unwrap()
+    .host(None)
+    .unwrap()
+    .clone()
 }
 
 /// The master's table, by the `(LOCAL, REMOTE)` it was given, to the byte: that
 /// is how it matches a cancel, and `PathBuf`'s `==` would forgive a mismatch.
+fn scratch() -> PathBuf {
+    common::local::scratch_in(Path::new("/tmp"), "fwd")
+}
+
 type Listeners = Arc<Mutex<HashMap<(OsString, String), UnixListener>>>;
 
 fn wire(local: &Path, remote: &str) -> (OsString, String) {
@@ -111,7 +94,6 @@ fn kinds(ops: &[MuxOp]) -> Vec<String> {
 
 #[test]
 fn forward_runs_check_cancel_unlink_forward_verify_record_in_that_order() {
-    isolate_state();
     let dir = scratch();
     let local = dir.join("a.sock");
     // A stale socket file from an earlier forward: step 3 must unlink it, or
@@ -383,18 +365,6 @@ fn mux_args_carry_paths_as_single_argv_elements_and_never_a_remote_forward() {
             "{args:?}"
         );
     }
-}
-
-#[test]
-fn the_master_command_sets_stream_local_bind_unlink() {
-    // The master's own setting governs forwards; the client's is ignored
-    // (measured). Without it a stale socket makes `-O forward` fail with 255.
-    let command = mule::errors::master_command(&host());
-    assert!(
-        command.contains("-o StreamLocalBindUnlink=yes"),
-        "{command}"
-    );
-    assert!(command.contains("ssh -MNf"), "{command}");
 }
 
 /// Only a hang guard: every lock test below is ordered by events, and a

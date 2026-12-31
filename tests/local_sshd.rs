@@ -11,6 +11,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use common::local::stdout;
 use common::sshd::Sshd;
 
 /// Owns a private tmux server name, and tears the server down on drop.
@@ -34,36 +35,7 @@ impl<'a> Tmux<'a> {
 
 impl Drop for Tmux<'_> {
     fn drop(&mut self) {
-        // `kill-server` stops the server but leaves the socket FILE behind, so
-        // killing alone litters one file per run in the user's tmux directory.
-        // Ask tmux where the socket is rather than reconstructing it: on macOS
-        // `$TMPDIR` is per-user while tmux uses `/tmp`, so guessing misses.
-        // Ask tmux for the socket path BEFORE killing, and fall back to the
-        // conventional location when the server is already gone -- which is the
-        // common case here, because a tmux server exits with its last job, so
-        // by cleanup time `display-message` fails and returns nothing while the
-        // socket FILE remains. Asking a dead server leaked four files per run
-        // with every test still passing.
-        //
-        // One quoted shell string, not separate argv entries: ssh joins its
-        // arguments and the REMOTE shell re-parses them, so an unquoted
-        // `#{socket_path}` arrives with its braces stripped and tmux prints the
-        // window list instead of a path.
-        let script = format!(
-            "p=$(tmux -L {name} display-message -p '#{{socket_path}}' 2>/dev/null); \
-             tmux -L {name} kill-server 2>/dev/null; \
-             for c in \"$p\" \"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)/{name}\"; do \
-               [ -n \"$c\" ] && [ -S \"$c\" ] && rm -f \"$c\"; \
-             done; exit 0",
-            name = self.name
-        );
-        let out = self.sshd.ssh(&[&script]);
-        assert!(
-            out.status.success(),
-            "tmux cleanup failed for {}: {}",
-            self.name,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        self.sshd.cleanup_tmux(&self.name);
     }
 }
 
@@ -73,10 +45,6 @@ fn clean_jobs(sshd: &Sshd, ids: &[String]) {
     for id in ids {
         let _ = sshd.ssh(&["rm", "-rf", &format!("$XDG_STATE_HOME/mule/jobs/{id}")]);
     }
-}
-
-fn stdout(out: &std::process::Output) -> String {
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 #[cfg(target_os = "linux")]
@@ -254,27 +222,23 @@ fn a_second_connection_is_unaffected_by_a_starved_first() {
     // Invariant 1, the whole basis of the design: the cap is per CONNECTION,
     // not per user. Starve one socket and the other must answer normally in the
     // same instant.
-    let mut holder = std::process::Command::new(sshd.dir.join("ssh"))
-        .arg("-S")
-        .arg(&first)
-        .args(["-o", "BatchMode=yes", "127.0.0.1", "sleep", "5"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    let mut holder = occupy_the_only_session(&sshd, &first, "8");
+    let limit = Duration::from_secs(1);
+    assert!(
+        !sshd.mux_true(&first, limit),
+        "the first connection has a free slot"
+    );
 
     for attempt in 0..3 {
-        let out = sshd.ssh_via(&second, &["echo", "ok"]);
         assert!(
-            out.status.success(),
-            "attempt {attempt} on the second connection failed while the first \
-             was starved: {}",
-            String::from_utf8_lossy(&out.stderr)
+            sshd.mux_true(&second, limit),
+            "attempt {attempt} on the second connection failed while the first was starved"
         );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
     }
+    assert!(
+        holder.try_wait().unwrap().is_none(),
+        "the first holder exited early"
+    );
 
     // And symmetrically: `ssh -O check` on the starved socket still answers,
     // because it opens no session channel. That is why it is the one call mule
@@ -887,15 +851,8 @@ fn tui_timeout_and_kill_keep_existing_rc_and_cleanup_contracts() {
     assert!(kill.status.success());
     assert_eq!(stdout(&sshd.mule(&config, &["poll", &killed])), "137");
 
-    let sessions = sshd.ssh(&[
-        "tmux",
-        "-L",
-        &tmux.name,
-        "list-sessions",
-        "-F",
-        "#{session_name}",
-    ]);
-    let names = String::from_utf8_lossy(&sessions.stdout);
+    let sessions = sessions(&sshd, &tmux.name);
+    let names = sessions;
     for id in [&timed, &killed] {
         assert!(!names.contains(&format!("mule-{id}")), "{names}");
         assert!(!names.contains(&format!("watch-{id}")), "{names}");
@@ -986,16 +943,9 @@ fn a_job_exceeding_its_remote_cap_is_killed_with_124() {
     }
     assert_eq!(stdout(&sshd.mule(&config, &["poll", &id])), "124");
 
-    let sessions = sshd.ssh(&[
-        "tmux",
-        "-L",
-        &tmux.name,
-        "list-sessions",
-        "-F",
-        "#{session_name}",
-    ]);
+    let sessions = sessions(&sshd, &tmux.name);
     assert!(
-        !String::from_utf8_lossy(&sessions.stdout).contains(&format!("mule-{id}")),
+        !sessions.contains(&format!("mule-{id}")),
         "timed-out job left its tmux session alive"
     );
 
@@ -1108,16 +1058,9 @@ fn a_job_finishing_inside_its_remote_cap_keeps_its_rc_and_no_watchdog() {
         "the watchdog fired after the command had already finished and \
          overwrote its rc"
     );
-    let sessions = sshd.ssh(&[
-        "tmux",
-        "-L",
-        &tmux.name,
-        "list-sessions",
-        "-F",
-        "#{session_name}",
-    ]);
+    let sessions = sessions(&sshd, &tmux.name);
     assert!(
-        !String::from_utf8_lossy(&sessions.stdout).contains(&format!("mule-{id}")),
+        !sessions.contains(&format!("mule-{id}")),
         "fast job left its tmux session or watchdog alive"
     );
 
@@ -1429,16 +1372,9 @@ fn kill_rm_ends_the_job_and_drops_its_state() {
     );
 
     // And the session is gone, so nothing is still running.
-    let sessions = sshd.ssh(&[
-        "tmux",
-        "-L",
-        &tmux.name,
-        "list-sessions",
-        "-F",
-        "#{session_name}",
-    ]);
+    let sessions = sessions(&sshd, &tmux.name);
     assert!(
-        !String::from_utf8_lossy(&sessions.stdout).contains(&format!("mule-{id}")),
+        !sessions.contains(&format!("mule-{id}")),
         "kill --rm must end the job, not just forget it"
     );
 }
@@ -1748,8 +1684,17 @@ fn occupy_the_only_session(
     let holder = std::process::Command::new(sshd.dir.join("ssh"))
         .arg("-S")
         .arg(socket)
-        .args(["-o", "BatchMode=yes", "127.0.0.1"])
-        .arg(format!("touch '{}'; sleep {secs}", flag.display()))
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ProxyCommand=/usr/bin/false",
+            "127.0.0.1",
+        ])
+        .arg(format!(
+            "touch {}; sleep {secs}",
+            mule::cli::shell_quote(flag.to_str().unwrap())
+        ))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2062,13 +2007,9 @@ fn signal(child: &std::process::Child, name: &str) {
 
 /// Job ids currently on the "remote" (this machine, under the daemon's state).
 fn job_ids(sshd: &Sshd) -> Vec<String> {
-    std::fs::read_dir(sshd.state_root.join("mule/jobs"))
-        .map(|dir| {
-            dir.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    common::local::job_ids(&sshd.state_root.join("mule/jobs"))
+        .into_iter()
+        .collect()
 }
 
 fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {

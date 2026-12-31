@@ -16,32 +16,12 @@ use std::time::{Duration, Instant};
 
 use common::sshd::{Master, Sshd};
 
-/// Serialises tests that act on ALL jobs against ones that create their own.
-///
-/// `JOBS_ROOT` is a fixed `$HOME`-relative path, so every test in this binary
-/// shares one remote jobs directory. `rm --all` is global by definition, so
-/// running it beside a test that has just dispatched a job deletes that job
-/// mid-assertion -- three unrelated tests failed in parallel while all fourteen
-/// passed serially.
-///
-/// A lock rather than per-test isolation because the sharing is real: sshd
-/// derives HOME from the user database and ignores a client-sent override
-/// (verified -- `SetEnv HOME=` has no effect even with `AcceptEnv HOME`), so
-/// there is no way to give each test its own root without teaching mule a test
-/// hook, which is worse than a mutex in the test file.
-static GLOBAL_JOBS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Keep the total number of loopback daemons bounded when this binary runs
+// alongside the other SSH fixture suites.
+static FIXTURE_LANE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Take the exclusive lane: this test acts on every job on the host.
-fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-    GLOBAL_JOBS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Take a shared lane: this test creates jobs others must not delete.
-///
-/// Same mutex, so it is strictly serial rather than reader/writer. The suite is
-/// 14 tests and about 30s serial, which is not worth a more precise primitive.
-fn shared() -> std::sync::MutexGuard<'static, ()> {
-    GLOBAL_JOBS.lock().unwrap_or_else(|e| e.into_inner())
+fn fixture_lane() -> std::sync::MutexGuard<'static, ()> {
+    FIXTURE_LANE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A `touch -t` stamp N days in the past.
@@ -115,7 +95,19 @@ impl Fixture {
 
     fn await_done(&self, id: &str) {
         let deadline = Instant::now() + Duration::from_secs(15);
-        while self.out(&["poll", id]) == "running" {
+        loop {
+            let out = self.mule(&["poll", id]);
+            let state = common::local::stdout(&out);
+            assert!(
+                out.status.success(),
+                "poll {id}: {}",
+                common::local::stderr(&out)
+            );
+            match state.as_str() {
+                code if code.parse::<i32>().is_ok() => return,
+                "running" => {}
+                _ => panic!("poll {id} returned {state:?} before completion"),
+            }
             assert!(Instant::now() < deadline, "job {id} never finished");
             std::thread::sleep(Duration::from_millis(40));
         }
@@ -145,9 +137,11 @@ impl Fixture {
 
     fn dir_exists(&self, id: &str) -> bool {
         self.sshd
-            .ssh(&[&format!("test -d {}", self.job_dir(id))])
-            .status
-            .success()
+            .state_root
+            .join("mule/jobs")
+            .join(id)
+            .try_exists()
+            .unwrap()
     }
 }
 
@@ -176,7 +170,7 @@ impl Drop for Fixture {
 #[test]
 fn probe_reports_every_state_from_real_artifacts() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("probe");
 
     // Running: no rc, session alive.
@@ -236,7 +230,7 @@ fn probe_reports_every_state_from_real_artifacts() {
 #[test]
 fn probe_survives_arbitrary_log_bytes() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("bytes");
 
     // The probe reply is a header followed by raw log bytes. Log content that
@@ -270,7 +264,7 @@ fn probe_survives_arbitrary_log_bytes() {
 #[test]
 fn kill_writes_rc_137_and_destroys_the_session() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("kill");
 
     let id = f.run("sleep 60");
@@ -313,7 +307,7 @@ fn kill_writes_rc_137_and_destroys_the_session() {
 #[test]
 fn kill_never_overwrites_a_real_exit_code() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("killrace");
 
     // The job may finish between the decision to kill and the kill itself. The
@@ -339,7 +333,7 @@ fn kill_never_overwrites_a_real_exit_code() {
 #[test]
 fn ls_enumerates_real_jobs_with_their_commands() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("ls");
 
     let done = f.run("echo listed; exit 2");
@@ -373,7 +367,7 @@ fn ls_enumerates_real_jobs_with_their_commands() {
 #[test]
 fn ls_and_poll_report_runtime_from_real_artifact_mtimes() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("runtime");
 
     let done = f.run("sleep 2");
@@ -444,7 +438,7 @@ fn ls_and_poll_report_runtime_from_real_artifact_mtimes() {
 #[test]
 fn tail_reads_offsets_and_caps_against_a_real_log() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("tail");
 
     let id = f.run("printf 'alpha\\nbeta\\ngamma\\n'");
@@ -468,7 +462,7 @@ fn tail_reads_offsets_and_caps_against_a_real_log() {
 #[test]
 fn prune_removes_finished_jobs_and_spares_running_and_orphans() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("prune");
 
     // Three states, all aged well past keep_days (14) but inside the orphan
@@ -533,7 +527,7 @@ fn prune_removes_finished_jobs_and_spares_running_and_orphans() {
 #[test]
 fn rm_drops_state_and_tolerates_a_missing_job() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("rm");
 
     let id = f.run("echo bye");
@@ -561,14 +555,14 @@ fn rm_drops_state_and_tolerates_a_missing_job() {
 #[test]
 fn a_hostile_job_id_never_reaches_the_remote_shell() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let f = Fixture::new("hostile");
 
     // The end-to-end proof for the injection fix: this once produced
     //   d=$HOME/.local/state/mule/jobs/x$(touch /tmp/PWNED)y; ...
     // on the host. Assert both the refusal AND that nothing executed.
-    let canary = "/tmp/mule-injection-canary";
-    let _ = f.sshd.ssh(&[&format!("rm -f {canary}")]);
+    let canary_path = f.sshd.dir.join("injection-canary");
+    let canary = mule::cli::shell_quote(canary_path.to_str().unwrap());
 
     for hostile in [
         format!("x$(touch {canary})y"),
@@ -584,14 +578,16 @@ fn a_hostile_job_id_never_reaches_the_remote_shell() {
         }
     }
 
-    let exists = f.sshd.ssh(&[&format!("test -e {canary}")]).status.success();
-    assert!(!exists, "a hostile id executed on the host");
+    assert!(
+        !canary_path.try_exists().unwrap(),
+        "a hostile id executed on the host"
+    );
 }
 
 #[test]
 fn run_wait_prints_the_output_of_an_instant_command() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("runwait");
 
     // `mule run --wait ls` printed the id and nothing else. `rc` and `log` are
@@ -645,7 +641,7 @@ fn run_wait_prints_the_output_of_an_instant_command() {
         );
     }
     assert!(
-        listing.contains("instant-output") || listing.contains("echo instant-output"),
+        listing.contains("instant-output"),
         "the dispatched commands must be listed: {listing}"
     );
 }
@@ -653,7 +649,7 @@ fn run_wait_prints_the_output_of_an_instant_command() {
 #[test]
 fn a_trivially_successful_job_reports_rc_zero() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("rczero");
 
     // `mule run true` reported rc 1. The wrapper ended with
@@ -674,7 +670,7 @@ fn a_trivially_successful_job_reports_rc_zero() {
 #[test]
 fn a_mule_flag_after_the_command_warns_but_still_runs() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("flagpos");
 
     // `mule run ls --wait` sends `--wait` to `ls`, which must stay true --
@@ -734,7 +730,7 @@ fn a_mule_flag_after_the_command_warns_but_still_runs() {
 #[test]
 fn rm_all_clears_finished_jobs_and_never_stops_work() {
     require_sshd!();
-    let _lane = exclusive();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("rmall");
 
     let done_a = f.run("echo a");
@@ -800,7 +796,7 @@ fn rm_all_clears_finished_jobs_and_never_stops_work() {
 #[test]
 fn rm_with_no_target_says_what_to_do() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let f = Fixture::new("rmnoarg");
 
     // clap cannot express "one of a positional or a flag is required", so
@@ -815,7 +811,7 @@ fn rm_with_no_target_says_what_to_do() {
 #[test]
 fn ls_explains_empty_and_hidden_results() {
     require_sshd!();
-    let _lane = exclusive();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("lshints");
     assert!(
         f.sshd
@@ -850,7 +846,7 @@ fn ls_explains_empty_and_hidden_results() {
 #[test]
 fn ls_survives_a_command_containing_tabs_and_newlines() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let mut f = Fixture::new("lsweird");
 
     // The row format is tab-separated, so an un-encoded command containing a
@@ -886,7 +882,7 @@ fn ls_survives_a_command_containing_tabs_and_newlines() {
 #[test]
 fn ls_round_trips_large_commands_and_only_hides_old_definite_completions() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let f = Fixture::new("lslarge");
     // Exercise byte boundaries, multiline records, and all padding lengths.
     let mut commands = std::collections::BTreeMap::new();
@@ -972,7 +968,7 @@ fn ls_round_trips_large_commands_and_only_hides_old_definite_completions() {
 #[test]
 fn prune_retains_many_old_keys_and_removes_eligible_unkeyed_jobs() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let f = Fixture::new("keyscale");
     for i in 0..500 {
         let id = format!("a{i:05x}");
@@ -1018,7 +1014,7 @@ fn prune_retains_many_old_keys_and_removes_eligible_unkeyed_jobs() {
 #[test]
 fn rm_done_removes_a_large_batch_in_request_order() {
     require_sshd!();
-    let _lane = shared();
+    let _lane = fixture_lane();
     let f = Fixture::new("rmscale");
     let jobs: Vec<_> = (0..200)
         .rev()

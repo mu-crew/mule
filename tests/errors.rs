@@ -1,3 +1,5 @@
+mod common;
+
 use clap::{CommandFactory, Parser};
 
 use mule::cli::Cli;
@@ -6,23 +8,8 @@ use mule::errors::{
     classify_attempt, exit_code,
 };
 
-/// Point the lock directory at a temp dir for the whole test binary.
-///
-/// Keep this test isolated even though its current cases do not take the lock;
-/// additions should not accidentally write into the developer's live state.
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
-
 #[test]
 fn a_refused_session_in_sshs_log_is_classified_busy() {
-    isolate_state();
     assert_eq!(
         classify(REFUSAL, || panic!(
             "unambiguous errors must not probe the agent"
@@ -39,7 +26,6 @@ const REFUSAL: &str =
 
 #[test]
 fn only_a_refusal_in_sshs_own_log_with_no_stdout_is_retryable() {
-    isolate_state();
     let no_agent = || -> AgentState { panic!("a mux refusal must not probe the agent") };
     // (ssh -E log, remote stdout, expected)
     let table: [(&str, &[u8], Option<MuleError>); 5] = [
@@ -64,7 +50,6 @@ fn only_a_refusal_in_sshs_own_log_with_no_stdout_is_retryable() {
 
 #[test]
 fn refusal_text_inside_another_ssh_message_is_not_a_refusal() {
-    isolate_state();
     let no_agent = || -> AgentState { panic!("not a refusal, and not keyboard-interactive") };
     // Under a command-line -vvv, ssh echoes its own argv into the -E log
     // (measured, OpenSSH 10.3): a script that merely *mentions* the refusal
@@ -120,7 +105,6 @@ fn refusal_text_inside_another_ssh_message_is_not_a_refusal() {
 
 #[test]
 fn keyboard_interactive_in_sshs_log_is_never_retryable() {
-    isolate_state();
     for (state, expected) in [
         (AgentState::Keys, MuleError::SessionChannelBusy),
         (AgentState::NoKeys, MuleError::SshAgentHasNoKeys),
@@ -136,7 +120,6 @@ fn keyboard_interactive_in_sshs_log_is_never_retryable() {
 
 #[test]
 fn keyboard_interactive_with_an_unreachable_agent_names_the_credential_problem() {
-    isolate_state();
     let error = classify("Permission denied (keyboard-interactive)", || {
         AgentState::Unreachable
     })
@@ -151,19 +134,7 @@ fn keyboard_interactive_with_an_unreachable_agent_names_the_credential_problem()
 }
 
 #[test]
-fn keyboard_interactive_with_keys_is_likely_a_busy_channel() {
-    isolate_state();
-    assert_eq!(
-        classify("Permission denied (keyboard-interactive)", || {
-            AgentState::Keys
-        }),
-        Some(MuleError::SessionChannelBusy)
-    );
-}
-
-#[test]
 fn keyboard_interactive_with_no_keys_names_the_credential_problem() {
-    isolate_state();
     let error = classify("Permission denied (keyboard-interactive)", || {
         AgentState::NoKeys
     })
@@ -175,7 +146,6 @@ fn keyboard_interactive_with_no_keys_names_the_credential_problem() {
 
 #[test]
 fn keyboard_interactive_with_unknown_agent_state_reports_both_possibilities() {
-    isolate_state();
     let text = classify("Permission denied (keyboard-interactive)", || {
         AgentState::Unknown
     })
@@ -189,7 +159,6 @@ fn keyboard_interactive_with_unknown_agent_state_reports_both_possibilities() {
 
 #[test]
 fn genuine_auth_failure_is_not_classified_as_a_busy_channel() {
-    isolate_state();
     assert_eq!(
         classify("Permission denied (publickey)", || {
             panic!("publickey failures must not probe the agent")
@@ -200,7 +169,6 @@ fn genuine_auth_failure_is_not_classified_as_a_busy_channel() {
 
 #[test]
 fn no_master_names_the_exact_recovery_command() {
-    isolate_state();
     let error = MuleError::NoMaster {
         host: "dev".into(),
         socket: "/tmp/mule-dev.sock".into(),
@@ -222,7 +190,6 @@ fn no_master_names_the_exact_recovery_command() {
 
 #[test]
 fn typed_failures_have_stable_distinct_exit_codes() {
-    isolate_state();
     let cases = [
         (
             MuleError::NoMaster {
@@ -274,7 +241,6 @@ fn ls_all_and_running_are_mutually_exclusive() {
 
 #[test]
 fn top_level_help_documents_the_operational_contract_and_exit_table() {
-    isolate_state();
     let help = Cli::command().render_long_help().to_string();
 
     for text in [
@@ -308,8 +274,11 @@ fn every_job_verb_demands_a_master_with_exit_three() {
     // Previously only `run` checked. The rest fell through to ssh and reported
     // a generic failure with exit 1, instead of exit 3 and the one command that
     // fixes it. A caller cannot script around an error it cannot recognise.
-    isolate_state();
-    let cfg = mule::config::Config::parse("[hosts.dev]\ntarget = \"h\"\n").unwrap();
+    let socket = common::local::scratch("error-verbs").join("dev.sock");
+    let cfg = mule::config::Config::parse(&format!(
+        "[hosts.dev]\ntarget = \"h\"\nsocket = {socket:?}\n"
+    ))
+    .unwrap();
     let host = cfg.host(None).unwrap();
     let down = mule::transport::Fake::no_master();
     let id = "abc123".parse().unwrap();
@@ -353,7 +322,6 @@ fn reporting_a_missing_master_prepares_the_socket_directory() {
     // ~/.ssh/mule/<host>.sock and never created that directory, so the command
     // mule printed could not work -- and it failed AFTER the 2FA prompt, so the
     // user paid a hardware-token tap to discover mule's own advice was wrong.
-    isolate_state();
     let base = std::env::temp_dir().join(format!("mule-sockdir-{}", std::process::id()));
     std::fs::remove_dir_all(&base).ok();
     let sock = base.join("nested").join("dev.sock");
@@ -396,14 +364,15 @@ fn reporting_a_missing_master_prepares_the_socket_directory() {
 #[test]
 fn the_master_command_is_rendered_in_one_place() {
     // `host list` and `ls` both print this advice; three copies would drift.
-    isolate_state();
-    let cfg = mule::config::Config::parse(
-        "[hosts.dev]\ntarget = \"build.example\"\nsocket = \"/tmp/mule-render/dev.sock\"\n",
-    )
+    let dir = common::local::scratch("render");
+    let socket = dir.join("dev.sock");
+    let cfg = mule::config::Config::parse(&format!(
+        "[hosts.dev]\ntarget = \"build.example\"\nsocket = {socket:?}\n"
+    ))
     .unwrap();
     let rendered = mule::errors::master_command(cfg.host(None).unwrap());
     assert!(rendered.contains("ssh -MNf"), "{rendered}");
-    assert!(rendered.contains("/tmp/mule-render/dev.sock"), "{rendered}");
+    assert!(rendered.contains(socket.to_str().unwrap()), "{rendered}");
     assert!(rendered.contains("build.example"), "{rendered}");
     assert!(rendered.contains("ControlPersist=8h"), "{rendered}");
     assert!(rendered.contains("-o ServerAliveInterval=5"), "{rendered}");
@@ -415,7 +384,7 @@ fn the_master_command_is_rendered_in_one_place() {
             .lines()
             .any(|line| line.trim() == rendered)
     );
-    std::fs::remove_dir_all("/tmp/mule-render").ok();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -424,7 +393,6 @@ fn every_verb_that_touches_the_log_says_the_streams_are_merged() {
     // sentence is reused VERBATIM rather than paraphrased per verb, so an
     // agent grepping any one of these gets the same answer -- and so three
     // copies cannot drift into three different claims.
-    isolate_state();
     const MERGED: &str = "merged into one log, in the order the job wrote them";
 
     for verb in ["run", "tail", "wait", "poll"] {
@@ -449,7 +417,6 @@ fn run_help_warns_that_piping_the_command_destroys_the_exit_code() {
     // Observed from a real agent: `mule run 'lake build 2>&1 | tail -3 && ...'`.
     // rc becomes the pipe's, so a failed build reports 0 and the `&&` proceeds.
     // rc is the artifact the whole design rests on, so this is silent.
-    isolate_state();
     let help = Cli::command()
         .find_subcommand_mut("run")
         .expect("run exists")
@@ -469,7 +436,6 @@ fn run_help_warns_that_piping_the_command_destroys_the_exit_code() {
 
 #[test]
 fn exit_seven_help_names_both_causes_at_the_top_level_and_on_exec() {
-    isolate_state();
     let top = Cli::command().render_long_help().to_string();
     let exec = Cli::command()
         .find_subcommand_mut("exec")
@@ -490,7 +456,6 @@ fn exit_seven_help_names_both_causes_at_the_top_level_and_on_exec() {
 
 #[test]
 fn recovery_commands_quote_a_socket_path_with_a_space() {
-    isolate_state();
     let mut host = mule::config::Config::parse("[hosts.h]\ntarget = \"me@h\"\n")
         .unwrap()
         .host(None)

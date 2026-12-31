@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::local::json;
 use common::local::{ShimHost, scratch, stderr, stdout, tmux_available, wait_until};
 
 fn skip() -> bool {
@@ -20,11 +21,6 @@ fn skip() -> bool {
         return true;
     }
     false
-}
-
-fn json(out: &std::process::Output) -> serde_json::Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("not json ({e}): {:?} / {}", stdout(out), stderr(out)))
 }
 
 /// A directory holding one executable `name` with `body`.
@@ -290,10 +286,8 @@ fn a_killed_pane_is_an_orphan_under_sh_zsh_and_dash() {
     if skip() {
         return;
     }
-    for shell in ["/bin/sh", "/bin/zsh", "/bin/dash"] {
-        if !Path::new(shell).exists() {
-            continue;
-        }
+    for shell in common::local::test_shells(&["zsh", "dash"]) {
+        let shell = shell.to_str().unwrap();
         for round in 0..3 {
             let host = ShimHost::new("rg-orphan");
             let out = host

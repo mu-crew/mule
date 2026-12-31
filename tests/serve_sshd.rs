@@ -92,8 +92,8 @@ fn session_free(sshd: &Sshd) -> bool {
     sshd.mux_true(&sshd.socket, Duration::from_secs(5))
 }
 
-/// Wait up to `limit` for the session to be free; returns how long it took.
-fn session_frees_within(sshd: &Sshd, limit: Duration) -> Duration {
+/// Wait up to `limit` for the session to be free.
+fn session_frees_within(sshd: &Sshd, limit: Duration) {
     let t = Instant::now();
     while !session_free(sshd) {
         assert!(
@@ -102,7 +102,6 @@ fn session_frees_within(sshd: &Sshd, limit: Duration) -> Duration {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    t.elapsed()
 }
 
 /// A blocked read of a fresh FIFO: `(fifo, request)`. The [`Fifo`] releases
@@ -374,18 +373,6 @@ fn a_master_that_goes_mid_read_never_reads_as_the_end() {
     assert_eq!(s.exit_within(Duration::from_secs(5)), Some(3));
 }
 
-fn master_pid(sshd: &Sshd) -> i32 {
-    let out = Command::new(sshd.dir.join("ssh"))
-        .arg("-S")
-        .arg(&sshd.socket)
-        .args(["-O", "check", "127.0.0.1"])
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stderr);
-    let pid = text.split("pid=").nth(1).unwrap();
-    pid[..pid.find(')').unwrap()].parse().unwrap()
-}
-
 /// Resumes a stopped master even if the test unwinds, so `Master`'s drop
 /// (`ssh -O exit`) cannot hang on it.
 struct Resume(i32);
@@ -404,7 +391,7 @@ fn a_wedged_master_costs_one_bounded_failure_and_the_session_comes_back() {
     let mut s = serve(&sshd, &config);
     s.send(json!({"op":"stat","id":1,"path":sshd.dir}));
     assert_eq!(s.reply()["rc"], 0);
-    let pid = master_pid(&sshd);
+    let pid = sshd.master_pid();
     let (f, req) = stuck_read(&sshd.dir, "wedged", 2);
     s.send(req);
     let _w = reading(f.path());

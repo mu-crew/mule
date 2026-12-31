@@ -204,8 +204,8 @@ fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<R
 /// holding a capped channel for more than about a second, and since `keep_days`
 /// defaults to 14, a few hundred jobs is ordinary rather than pathological.
 ///
-/// Now three processes total -- one `tmux list-sessions`, one `find -exec stat`,
-/// one `awk` -- and **0.13s** for the same 300 jobs, a 108x improvement. What
+/// The batched implementation measured **0.13s** for the same 300 jobs, a
+/// 108x improvement. What
 /// each step bought, measured separately: dropping per-job `has-session` took
 /// 14.1s to 5.8s (each was a separate tmux client connection), batching `stat`
 /// took it to 2.4s, and moving the file reads into awk took it to 0.13s.
@@ -376,31 +376,21 @@ fn parse_rows(host: &Host, reply: &str, all: bool, rows: &mut Vec<Row>) -> Resul
         // in transit, like `cmd`, so a hand-edited `key` holding a tab cannot
         // shift a column. `?` (not in the base64 alphabet) is a key file that
         // exists but could not be read.
-        let mut key_unreadable = false;
-        let key = match fields.next() {
-            Some("?") => {
-                key_unreadable = true;
-                None
-            }
-            Some(encoded) if !encoded.is_empty() => Some(
-                String::from_utf8_lossy(&decode_command(encoded)?)
-                    .trim_end()
-                    .to_string(),
-            ),
-            _ => None,
-        }
-        .filter(|key| !key.is_empty());
-        // Why the row's state cannot be told, if it cannot: an `rc` or `key`
-        // that exists but would not read, or a claim with no `cmd`.
-        let unknown = match fields.next() {
-            Some(encoded) if !encoded.is_empty() => Some(
-                String::from_utf8_lossy(&decode_command(encoded)?)
-                    .trim_end()
-                    .to_string(),
-            ),
-            _ => None,
-        }
-        .filter(|why| !why.is_empty());
+        let decode_optional = |field: Option<&str>| -> Result<Option<String>> {
+            let Some(encoded) = field.filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            let bytes = decode_command(encoded)?;
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.trim_end();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        };
+        let key_field = fields.next();
+        let key_unreadable = key_field == Some("?");
+        let key = decode_optional(key_field.filter(|_| !key_unreadable))?;
+        // Why the row's state cannot be told, if it cannot: an rc or key
+        // that exists but would not read, or a claim with no cmd.
+        let unknown = decode_optional(fields.next())?;
         // One bad row never fails the listing: an `rc` that will not parse
         // (awk passes only digits; this catches one too large) makes that
         // row unknown, like the rows awk itself marks.

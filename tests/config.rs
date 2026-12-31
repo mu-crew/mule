@@ -49,7 +49,6 @@ fn minimal_host_entry_gets_defaults() {
 
 #[test]
 fn target_defaults_to_the_section_name() {
-    // Two lines is the documented minimum, but even `target` is derivable.
     let p = write_config("named", "[hosts.dev]\n");
     let c = Config::load(&p).unwrap();
     assert_eq!(c.host(Some("dev")).unwrap().target, "dev");
@@ -285,16 +284,16 @@ fn a_host_name_cannot_escape_the_state_tree() {
         "/abs",
         "with space",
         "tab\there",
-        "new\nline",
+        "new\\nline",
         "",
         "dollar$sign",
         "semi;colon",
     ] {
         let text = format!("[hosts.\"{bad}\"]\ntarget = \"h\"\n");
-        let result = Config::parse(&text);
+        let error = Config::parse(&text).unwrap_err();
         assert!(
-            result.is_err(),
-            "host name {bad:?} must be refused, it reaches a filesystem path"
+            error.to_string().contains("invalid host name"),
+            "{bad:?}: {error:#}"
         );
     }
 

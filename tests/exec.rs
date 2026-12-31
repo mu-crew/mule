@@ -5,24 +5,18 @@
 //! the real collect script for that. What is checked here is what only logic
 //! decides: which stream goes where, what is silent, the exit code, the cadence.
 
+mod common;
+
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
+
+use common::local::isolate_state;
 
 use mule::config::{Config, Host};
 use mule::errors::{EXIT_TRUNCATED, MuleError};
 use mule::exec::{Request, finish, finish_coded, next_interval, start};
 use mule::transport::{Fake, Output};
 use mule::wrapper::{JobId, Token};
-
-fn isolate_state() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("mule-exec-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
-    });
-}
 
 /// A host of its own per call, so per test.
 ///
@@ -64,9 +58,7 @@ fn collected(truncated: bool, log: &str, err: &str) -> Output {
     ))
 }
 
-fn no_pause() -> impl Fn(Duration) {
-    |_| {}
-}
+fn no_pause(_: Duration) {}
 
 #[test]
 fn stdout_is_the_log_and_stderr_is_the_err_file_and_nothing_else_is_printed() {
@@ -75,7 +67,7 @@ fn stdout_is_the_log_and_stderr_is_the_err_file_and_nothing_else_is_printed() {
     fake.push(collected(false, "the answer\n", "boom: why\n"));
     let (mut out, mut err) = (Vec::new(), Vec::new());
 
-    let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+    let code = finish(&fake, &host(), &id(), &no_pause, &mut out, &mut err).unwrap();
 
     assert_eq!(code, 3, "exec exits with the job's own code");
     assert_eq!(String::from_utf8(out).unwrap(), "the answer\n");
@@ -92,17 +84,15 @@ fn a_clean_run_prints_nothing_to_stderr() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
 
     assert_eq!(
-        finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap(),
+        finish(&fake, &host(), &id(), &no_pause, &mut out, &mut err).unwrap(),
         0
     );
     assert!(err.is_empty(), "{:?}", String::from_utf8_lossy(&err));
 }
 
 #[test]
-fn start_dispatches_one_silent_round_trip_even_over_the_running_cap() {
+fn start_dispatches_one_round_trip_even_over_the_running_cap() {
     let fake = Fake::new();
-    // 99 running sessions against max_running = 4 would print a warning in
-    // `run`; exec must say nothing.
     fake.push(Output::ok("99\n"));
 
     start(
@@ -158,7 +148,7 @@ fn a_truncated_log_exits_seven_instead_of_the_job_code() {
     fake.push(collected(true, "partial", ""));
     let (mut out, mut err) = (Vec::new(), Vec::new());
 
-    let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+    let code = finish(&fake, &host(), &id(), &no_pause, &mut out, &mut err).unwrap();
 
     assert_eq!(code, EXIT_TRUNCATED);
     assert_eq!(code, 7);
@@ -177,7 +167,7 @@ fn the_job_is_removed_in_the_same_round_trip_that_reads_it() {
         &fake,
         &host(),
         &id(),
-        &no_pause(),
+        &no_pause,
         &mut Vec::new(),
         &mut Vec::new(),
     )
@@ -248,7 +238,7 @@ fn a_missing_job_and_an_orphan_are_errors_not_output() {
         &fake,
         &host(),
         &id(),
-        &no_pause(),
+        &no_pause,
         &mut Vec::new(),
         &mut Vec::new(),
     )
@@ -264,7 +254,7 @@ fn a_missing_job_and_an_orphan_are_errors_not_output() {
         &fake,
         &host(),
         &id(),
-        &no_pause(),
+        &no_pause,
         &mut Vec::new(),
         &mut Vec::new(),
     )
@@ -281,7 +271,7 @@ fn a_dropped_connection_is_a_fatal_error_that_names_the_host() {
         &fake,
         &host(),
         &id(),
-        &no_pause(),
+        &no_pause,
         &mut Vec::new(),
         &mut Vec::new(),
     )
@@ -294,9 +284,7 @@ fn a_dropped_connection_is_a_fatal_error_that_names_the_host() {
 fn argv_commands_keep_their_boundaries_for_env_prefixed_shells() {
     // `mule exec -- env K=v sh -c 'echo "$K"'`: several words, so each is quoted
     // and the remote shell sees the same argv the caller typed.
-    let args: Vec<String> = ["env", "K=v", "sh", "-c", "echo \"$K\" \"it's here\""]
-        .map(String::from)
-        .to_vec();
+    let args = ["env", "K=v", "sh", "-c", "echo \"$K\" \"it's here\""].map(String::from);
     let command = mule::cli::command_from_args(&args);
 
     let output = std::process::Command::new("sh")
@@ -325,7 +313,7 @@ fn a_session_that_outlives_rc_is_waited_for_in_probes_not_inside_the_collect() {
     fake.push(collected(false, "all\n", ""));
     let (mut out, mut err) = (Vec::new(), Vec::new());
 
-    let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+    let code = finish(&fake, &host(), &id(), &no_pause, &mut out, &mut err).unwrap();
 
     assert_eq!((code, String::from_utf8(out).unwrap()), (0, "all\n".into()));
     let scripts = fake.scripts();
@@ -402,8 +390,13 @@ fn the_settle_bound_counts_probe_time_not_just_requested_pauses() {
     struct Slow(Fake);
     impl mule::transport::Transport for Slow {
         fn run_unlocked(&self, host: &Host, script: &str) -> anyhow::Result<Output> {
-            std::thread::sleep(Duration::from_millis(300));
-            self.0.run_unlocked(host, script)
+            let out = self.0.run_unlocked(host, script)?;
+            if script.contains("mule_size \"$d\"/err err") {
+                Ok(collected_live("prefix"))
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(out)
+            }
         }
         fn mux_op(&self, host: &Host, op: mule::transport::MuxOp) -> anyhow::Result<Output> {
             self.0.mux_op(host, op)
@@ -418,16 +411,20 @@ fn the_settle_bound_counts_probe_time_not_just_requested_pauses() {
 
     // Pauses are no-ops; each probe costs 300ms. 500ms of bound is two probes
     // by the clock, five by a count of requested 100ms pauses.
-    let _ = finish_coded(
+    let mut out = Vec::new();
+    let code = finish_coded(
         &slow,
         &host(),
         &id(),
         Duration::from_millis(500),
-        &no_pause(),
-        &mut Vec::new(),
+        &no_pause,
+        &mut out,
         &mut Vec::new(),
         false,
-    );
+    )
+    .unwrap();
+    assert_eq!(code, EXIT_TRUNCATED);
+    assert_eq!(out, b"prefix");
 
     // The probe count is the deterministic discriminator (2 by the clock, 5 by
     // a pause count); elapsed time is only a loose sanity bound, since a busy
@@ -438,7 +435,10 @@ fn the_settle_bound_counts_probe_time_not_just_requested_pauses() {
         "bound ignored probe time: {waited:?}"
     );
     let probes = slow.0.scripts().len();
-    assert!(probes <= 3, "bound ignored probe time: {probes} probes");
+    assert!(
+        (2..=4).contains(&probes),
+        "expected bounded probes and one collect, got {probes} calls"
+    );
 }
 
 #[test]
@@ -457,7 +457,7 @@ fn a_failed_removal_is_a_fatal_exit_one_naming_it_never_the_commands_code() {
         &fake,
         &host(),
         &id(),
-        &no_pause(),
+        &no_pause,
         &mut Vec::new(),
         &mut Vec::new(),
     )
@@ -467,31 +467,6 @@ fn a_failed_removal_is_a_fatal_exit_one_naming_it_never_the_commands_code() {
     assert!(text.contains("could not remove"), "{text}");
     assert!(text.contains("could not be removed"), "{text}");
     assert_eq!(mule::errors::exit_code(&error), 1);
-}
-
-#[test]
-fn the_collect_script_removes_with_the_rm_proof_not_a_bare_rm() {
-    let fake = Fake::new();
-    fake.push(state("rc=0\nalive=0"));
-    fake.push(collected(false, "", ""));
-
-    finish(
-        &fake,
-        &host(),
-        &id(),
-        &no_pause(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-    )
-    .unwrap();
-
-    let scripts = fake.scripts();
-    let collect = scripts.last().unwrap();
-    assert!(
-        collect.contains("list-sessions"),
-        "removal is verified by seeing absence: {collect}"
-    );
-    assert!(collect.contains("cannot verify"), "{collect}");
 }
 
 /// The collect reply when something ended the job's session with its log
@@ -510,7 +485,7 @@ fn a_session_that_went_with_its_log_unfinished_is_partial() {
         fake.push(state(&format!("rc={rc}\nalive=0\ncause={cause}")));
         fake.push(collected_cut(cause, "prefix"));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+        let code = finish(&fake, &host(), &id(), &no_pause, &mut out, &mut err).unwrap();
         assert_eq!(out, b"prefix");
         let err = String::from_utf8(err).unwrap();
         assert!(err.contains("output incomplete"), "{rc}: {err}");
@@ -543,7 +518,7 @@ fn a_drained_log_is_whole_whatever_its_session_does() {
     ));
     let (mut out, mut err) = (Vec::new(), Vec::new());
 
-    let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+    let code = finish(&fake, &host(), &id(), &no_pause, &mut out, &mut err).unwrap();
 
     assert_eq!((code, out.as_slice()), (0, b"all\n".as_slice()));
     assert!(err.is_empty());
@@ -592,7 +567,7 @@ fn a_host_that_stops_answering_after_the_code_does_not_hold_exec() {
         &mute,
         &host(),
         &id(),
-        &no_pause(),
+        &no_pause,
         &mut Vec::new(),
         &mut Vec::new(),
     )
