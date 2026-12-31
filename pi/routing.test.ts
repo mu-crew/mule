@@ -335,12 +335,17 @@ test("a light command keeps Pi's timeout on a host without timeout(1)", async ()
 		// does not fire, or misses one of them, cannot pass.
 		const at = (name: string) => join(dir, name);
 		const child = `trap '' HUP TERM INT; echo $$ > ${at("child")}; touch ${at("ready")}; until [ -e ${at("release")} ]; do sleep 0.05; done; touch ${at("late")}`;
-		const slow = () => run(`trap '' HUP TERM INT; echo $$ > ${at("leader")}; bash -c '${child.replaceAll("'", `'\\''`)}' & wait; touch ${at("late")}`, 1);
-		let ended = slow();
+		const slow = () => {
+			const t0 = Date.now();
+			const res = run(`trap '' HUP TERM INT; echo $$ > ${at("leader")}; bash -c '${child.replaceAll("'", `'\\''`)}' & wait; touch ${at("late")}`, 1);
+			return { res, elapsedMs: Date.now() - t0 };
+		};
+		let { res: ended, elapsedMs } = slow();
 		// On a machine too loaded to start two shells within the deadline, that
 		// run timed nothing out.
-		for (let i = 0; i < 4 && ended.status === 124 && !existsSync(at("ready")); i++) ended = slow();
+		for (let i = 0; i < 4 && ended.status === 124 && !existsSync(at("ready")); i++) ({ res: ended, elapsedMs } = slow());
 		assert.equal(ended.status, 124, ended.stderr);
+		assert.ok(elapsedMs < 5_000, `1s timeout took ${elapsedMs}ms`);
 		assert.ok(existsSync(at("ready")), "the command started");
 		for (const who of ["leader", "child"]) {
 			const pid = readFileSync(at(who), "utf8").trim();
@@ -353,6 +358,12 @@ test("a light command keeps Pi's timeout on a host without timeout(1)", async ()
 		assert.ok(!existsSync(at("late")), "the timed-out command ran on");
 	} finally {
 		writeFileSync(join(dir, "release"), ""); // whatever a failed run left
+		for (const who of ["leader", "child"]) {
+			try {
+				const pid = Number(readFileSync(join(dir, who), "utf8").trim());
+				if (Number.isInteger(pid) && pid > 1) process.kill(pid, "SIGKILL");
+			} catch {}
+		}
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 	}
 });

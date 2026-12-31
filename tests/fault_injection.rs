@@ -913,21 +913,32 @@ fn sweep(
             let out = fixture.run(scenario, &fault);
             let finished = fault.finish();
             let hit = fault.hit();
+            let stale = fault.dir.join("stale").exists();
+            let unchanged = before.as_ref().map(|b| fixture.unchanged(b));
+            if hit.is_empty()
+                && !fixture_timeout(&out)
+                && finished.is_ok()
+                && !stale
+                && unchanged.as_ref().is_none_or(Result::is_ok)
+                && attempt < 3
+            {
+                drop(fault);
+                continue;
+            }
             let mut verdict = if fixture_timeout(&out) {
                 // Retried already: still no master is the fixture's
                 // failure, and this case tested nothing.
                 Err("harness: the fake master's check timed out".into())
+            } else if stale {
+                Err("a shim's wait for the fault lock timed out".into())
+            } else if let Err(why) = finished {
+                Err(why)
             } else if hit.is_empty() {
-                if attempt < 3 {
-                    continue;
-                }
                 // The scenario ran fewer commands this time: say so,
                 // rather than pass a run that injected nothing.
                 Err(format!("injection {n} was never reached"))
-            } else if fault.dir.join("stale").exists() {
-                Err("a shim's wait for the fault lock timed out".into())
             } else {
-                finished.and_then(|()| (scenario.check)(&fixture.host, &fixture.ids, &out))
+                (scenario.check)(&fixture.host, &fixture.ids, &out)
             };
             if only {
                 eprintln!(
@@ -938,8 +949,8 @@ fn sweep(
                 );
             }
             drop(fault);
-            if let Some(before) = before {
-                match fixture.unchanged(&before) {
+            if let (Some(before), Some(unchanged)) = (before, unchanged) {
+                match unchanged {
                     Ok(()) => kept = Some((fixture, before)),
                     // Whatever the answer was, the next run needs a new host.
                     Err(why) => verdict = verdict.and(Err(why)),
