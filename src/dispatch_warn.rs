@@ -134,7 +134,13 @@ fn shell_tokens(command: &str) -> Vec<ShellToken> {
             }
             '|' => {
                 finish_word(&mut tokens, &mut word, &mut quoted);
-                tokens.push(ShellToken::Pipe);
+                if chars.peek() == Some(&'|') {
+                    // `||` runs `head` or `tail` as a command of its own.
+                    chars.next();
+                    tokens.push(ShellToken::OtherBoundary);
+                } else {
+                    tokens.push(ShellToken::Pipe);
+                }
             }
             '&' => {
                 finish_word(&mut tokens, &mut word, &mut quoted);
@@ -192,6 +198,9 @@ mod tests {
             "build | tail -3 | grep error",
             "build | tail -3 & wait",
             "(build | tail -3); echo status recorded elsewhere",
+            "false || tail -n 1 /dev/null",
+            "build||head -1 log",
+            "build | tail -3 || notify",
         ] {
             assert!(
                 dispatch_warnings(command, false).is_empty(),

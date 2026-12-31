@@ -74,16 +74,16 @@ impl Fetch {
             Fetch::Screen => format!(
                 "if [ \"$alive\" = 1 ]; then \
                    tmux -L {socket} capture-pane -p -J -t mule-{id} 2>/dev/null \
-                   || {{ mule_regular $d/screen screen && {{ cat $d/screen || mule_u \"cannot read $d/screen\"; }}; }} \
+                   || {{ mule_regular \"$d\"/screen screen && {{ cat \"$d\"/screen || mule_u \"cannot read $d/screen\"; }}; }} \
                    || mule_u \"cannot capture mule-{id}\"; \
-                 elif mule_regular $d/screen screen; then \
-                   cat $d/screen || mule_u \"cannot read $d/screen\"; \
+                 elif mule_regular \"$d\"/screen screen; then \
+                   cat \"$d\"/screen || mule_u \"cannot read $d/screen\"; \
                  fi"
             ),
             other => match other.tail_arg() {
                 Some(n) => format!(
-                    "if mule_regular $d/log log; then \
-                       tail -c +{n} $d/log || mule_u \"cannot read $d/log\"; fi"
+                    "if mule_regular \"$d\"/log log; then \
+                       tail -c +{n} \"$d\"/log || mule_u \"cannot read $d/log\"; fi"
                 ),
                 None => "true".to_string(),
             },
@@ -98,7 +98,7 @@ pub fn probe(t: &dyn Transport, host: &Host, id: &JobId, from: impl Into<Fetch>)
 pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> String {
     // With no fixed ID, the batch passes a validated ID as $1.
     let id = id.map_or("$1", JobId::as_str);
-    let dir = format!("{}/{id}", crate::wrapper::JOBS_ROOT);
+    let dir = crate::wrapper::state_dir_of(id);
     // `alive` is read BEFORE `rc`, never after. Every path that ends a job
     // writes `rc` before its session goes (the wrapper's last act; `kill`
     // and the watchdog write it before `kill-session`), so "no session, then
@@ -128,38 +128,38 @@ pub(crate) fn probe_script(host: &Host, id: Option<&JobId>, from: Fetch) -> Stri
     format!(
         "{prelude}\
          mule_socket={socket}; d={dir}; \
-         if mule_absent $d \"state dir\"; then \
+         if mule_absent \"$d\" \"state dir\"; then \
            mule_sessions; \
            if mule_has mule-{id} || mule_has watch-{id}; then \
              mule_u \"the state dir is gone but a session for the job is not proven gone\"; fi; \
            printf 'exists=0\\nrc=\\nalive=0\\nwatch=0\\nruntime=\\nsize=0\\nbytes:\\n'; exit 0; \
          fi; \
-         [ -d $d ] || mule_u \"state path $d is not a directory\"; \
+         [ -d \"$d\" ] || mule_u \"state path $d is not a directory\"; \
          printf 'exists=1\\n'; \
          mule_sessions; alive=0; watch=0; \
          if mule_has mule-{id}; then alive=1; fi; \
          if mule_has watch-{id}; then watch=1; fi; \
          rc=; \
-         if mule_regular $d/rc rc; then \
-           mule_read $d/rc rc; rc=$REPLY; \
+         if mule_regular \"$d\"/rc rc; then \
+           mule_read \"$d\"/rc rc; rc=$REPLY; \
            case $rc in ''|*[!0-9]*) mule_u \"rc $d/rc is not a number: $rc\";; esac; \
-         elif mule_regular $d/pending pending; then \
+         elif mule_regular \"$d\"/pending pending; then \
            mule_u \"the job's dispatch did not complete (pending); if it is not still dispatching: mule rm {id}\"; \
          elif [ $alive = 0 ]; then \
-           mule_regular $d/cmd cmd || mule_u \"the job is claimed by its key but has not started (no cmd); if its claimer is gone: mule rm {id}\"; \
+           mule_regular \"$d\"/cmd cmd || mule_u \"the job is claimed by its key but has not started (no cmd); if its claimer is gone: mule rm {id}\"; \
          fi; \
          printf 'rc=%s\\nalive=%s\\nwatch=%s\\n' \"$rc\" $alive $watch; \
          runtime=; \
-         if mule_regular $d/cmd cmd; then \
-           mule_mtime $d/cmd; start=$REPLY; end=; \
-           if [ -n \"$rc\" ]; then mule_mtime $d/rc; end=$REPLY; \
+         if mule_regular \"$d\"/cmd cmd; then \
+           mule_mtime \"$d\"/cmd; start=$REPLY; end=; \
+           if [ -n \"$rc\" ]; then mule_mtime \"$d\"/rc; end=$REPLY; \
            elif [ $alive = 1 ]; then mule_now; end=$REPLY; fi; \
            if [ -n \"$end\" ]; then runtime=$((end - start)); [ $runtime -lt 0 ] && runtime=0; fi; \
          fi; \
          printf 'runtime=%s\\n' \"$runtime\"; \
-         drained=0; if mule_regular $d/drained drained; then drained=1; fi; \
+         drained=0; if mule_regular \"$d\"/drained drained; then drained=1; fi; \
          printf 'drained=%s\\n' $drained; \
-         mule_size $d/log log; printf 'size=%s\\n' $REPLY; \
+         mule_size \"$d\"/log log; printf 'size=%s\\n' $REPLY; \
          printf 'bytes:\\n'; {bytes}",
         prelude = crate::remote::PRELUDE,
         socket = host.tmux_socket,

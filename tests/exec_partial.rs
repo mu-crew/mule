@@ -30,7 +30,7 @@ fn a_truncated_log_is_partial_even_when_cleanup_fails() {
     // 97: the collect read the bytes, then its `rm` failed.
     fake.push(Output {
         code: 97,
-        stdout: b"trunc=1\nlive=0\nlog=4\nerr=0\nbytes:\nxxxx".to_vec(),
+        stdout: b"trunc=1\nlive=0\ndrained=1\nlog=4\nerr=0\nbytes:\nxxxx".to_vec(),
         stderr: "rm: nope".into(),
     });
     let (mut out, mut err) = (Vec::new(), Vec::new());

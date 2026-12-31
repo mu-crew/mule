@@ -38,7 +38,7 @@ fn host() -> Host {
     isolate_state();
     let name = format!("dev-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     Config::parse(&format!(
-        "[hosts.{name}]\ntarget = \"build.example\"\nsocket = \"/tmp/mule.sock\"\n"
+        "[hosts.{name}]\ntarget = \"build.example\"\nsocket = \"/tmp/mule-{name}.sock\"\n"
     ))
     .unwrap()
     .host(None)
@@ -57,7 +57,7 @@ fn state(state: &str) -> Output {
 /// The collect round trip's reply: header, then log bytes, then err bytes.
 fn collected(truncated: bool, log: &str, err: &str) -> Output {
     Output::ok(format!(
-        "trunc={}\nlive=0\nlog={}\nerr={}\nbytes:\n{log}{err}",
+        "trunc={}\nlive=0\ndrained=1\nlog={}\nerr={}\nbytes:\n{log}{err}",
         u8::from(truncated),
         log.len(),
         err.len()
@@ -308,7 +308,7 @@ fn argv_commands_keep_their_boundaries_for_env_prefixed_shells() {
 /// The collect reply when the job's session was still alive at read time.
 fn collected_live(log: &str) -> Output {
     Output::ok(format!(
-        "trunc=0\nlive=1\nlog={}\nerr=0\nbytes:\n{log}",
+        "trunc=0\nlive=1\ndrained=0\nlog={}\nerr=0\nbytes:\n{log}",
         log.len()
     ))
 }
@@ -446,7 +446,7 @@ fn a_failed_removal_is_a_fatal_exit_one_naming_it_never_the_commands_code() {
     // The collect script's removal step failed: its own status, with the proof
     // script's reason on stderr.
     fake.push(Output {
-        stdout: b"trunc=0\nlive=0\nlog=3\nerr=0\nbytes:\nhi\n".to_vec(),
+        stdout: b"trunc=0\nlive=0\ndrained=1\nlog=3\nerr=0\nbytes:\nhi\n".to_vec(),
         stderr: "state dir /x could not be removed (kept)\n".into(),
         code: 97,
     });
@@ -490,4 +490,51 @@ fn the_collect_script_removes_with_the_rm_proof_not_a_bare_rm() {
         "removal is verified by seeing absence: {collect}"
     );
     assert!(collect.contains("cannot verify"), "{collect}");
+}
+
+/// The collect reply when something ended the job's session with its log
+/// pipeline still running.
+fn collected_cut(log: &str) -> Output {
+    Output::ok(format!(
+        "trunc=0\nlive=0\ndrained=0\nlog={}\nerr=0\nbytes:\n{log}",
+        log.len()
+    ))
+}
+
+#[test]
+fn a_session_that_went_with_its_log_unfinished_is_partial() {
+    let run = |rc: i32| {
+        let fake = Fake::new();
+        fake.push(state(&format!("rc={rc}\nalive=0")));
+        fake.push(collected_cut("prefix"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+        assert_eq!(out, b"prefix");
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("output incomplete"), "{rc}: {err}");
+        assert!(err.contains("session ended"), "{rc}: {err}");
+        code
+    };
+
+    assert_eq!(run(0), 7, "never a prefix under the command's code");
+    assert_eq!(run(3), 7);
+    // The watchdog's and kill's codes already say the job was cut off.
+    assert_eq!(run(124), 124);
+    assert_eq!(run(137), 137);
+}
+
+#[test]
+fn a_drained_log_is_whole_whatever_its_session_does() {
+    let fake = Fake::new();
+    fake.push(state("rc=0\nalive=1\ndrained=1"));
+    fake.push(Output::ok(
+        "trunc=0\nlive=1\ndrained=1\nlog=4\nerr=0\nbytes:\nall\n",
+    ));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = finish(&fake, &host(), &id(), &no_pause(), &mut out, &mut err).unwrap();
+
+    assert_eq!((code, out.as_slice()), (0, b"all\n".as_slice()));
+    assert!(err.is_empty());
+    assert_eq!(fake.scripts().len(), 2, "no wait for the session to go");
 }

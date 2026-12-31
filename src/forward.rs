@@ -34,6 +34,13 @@
 //! exclusive per-(host, LOCAL) file lock ([`lock_local`]). It is deliberately
 //! *not* the session ticket lock: forwards are not sessions, and queueing them
 //! behind a held session would break the property they exist for.
+//!
+//! One LOCAL is one socket, however it is spelled: `/d/x/../s` and `/d/s` share
+//! the record and the lock ([`record_path`]). ssh still gets the caller's
+//! spelling, for two reasons. The master matches a cancel by the string it was
+//! given, so the record keeps that string. And a socket path has about 104
+//! bytes on macOS, where the resolved `/private/var/...` is 8 longer than the
+//! `/var/...` a caller made fit.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
@@ -95,7 +102,7 @@ impl Spec {
         let mut out: Vec<Self> = Vec::new();
         for spec in specs {
             let spec = Self::parse(spec)?;
-            if out.iter().any(|seen| seen.local == spec.local) {
+            if out.iter().any(|seen| same_socket(&seen.local, &spec.local)) {
                 bail!(
                     "{} is forwarded twice; one LOCAL must never go to two REMOTEs \
                      (it wedges the master's forward table)",
@@ -116,6 +123,7 @@ impl Spec {
 /// drift detectable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
+    /// As the master was given it: a cancel must repeat it to the byte.
     pub local: PathBuf,
     pub remote: String,
     /// The master that holds the forward. A replaced master has none of the
@@ -125,17 +133,23 @@ pub struct Record {
     /// the file and the listener is not ours.
     pub dev: u64,
     pub ino: u64,
+    /// Which `forward` call wrote this, so that a rollback undoes only its
+    /// own: the other fields can all repeat when another call forwards the
+    /// same pair, as ext4 hands a freed inode straight back. `None` in the
+    /// record of a mule from before this field.
+    pub owner: Option<String>,
 }
 
 impl Record {
     fn render(&self) -> String {
         format!(
-            "local={}\nremote={}\npid={}\ndev={}\nino={}\n",
+            "local={}\nremote={}\npid={}\ndev={}\nino={}\nowner={}\n",
             self.local.display(),
             self.remote,
             self.master_pid.map(|p| p.to_string()).unwrap_or_default(),
             self.dev,
-            self.ino
+            self.ino,
+            self.owner.as_deref().unwrap_or_default()
         )
     }
 
@@ -150,6 +164,9 @@ impl Record {
             master_pid: field("pid")?.parse().ok(),
             dev: field("dev")?.parse().ok()?,
             ino: field("ino")?.parse().ok()?,
+            owner: field("owner")
+                .filter(|owner| !owner.is_empty())
+                .map(str::to_string),
         })
     }
 }
@@ -165,8 +182,41 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// `~/.local/state/mule/forwards/<host>/<hash of LOCAL>`.
+/// A name no other `forward` call, in this process or another, gives itself.
+fn new_owner() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Do two spellings name one socket? The directory is resolved, never the
+/// last component: a symlink there is not the socket, and is refused later.
+fn same_socket(a: &Path, b: &Path) -> bool {
+    crate::lock::resolve_parent(a) == crate::lock::resolve_parent(b)
+}
+
+/// `~/.local/state/mule/forwards/<host>/<hash of LOCAL>`, one for all the
+/// spellings of LOCAL.
 pub fn record_path(host: &Host, local: &Path) -> PathBuf {
+    hashed_path(host, &crate::lock::resolve_parent(local))
+}
+
+/// Where a mule from before [`record_path`] resolved LOCAL kept its record, if
+/// that is elsewhere: on macOS every `/tmp` and `$TMPDIR` path is one. Read
+/// until the next `forward`, since a live forward it alone names would
+/// otherwise wedge a changed REMOTE.
+fn legacy_record_path(host: &Host, local: &Path) -> Option<PathBuf> {
+    Some(hashed_path(host, local)).filter(|path| *path != record_path(host, local))
+}
+
+fn hashed_path(host: &Host, local: &Path) -> PathBuf {
     crate::lock::state_dir()
         .join("forwards")
         .join(&host.name)
@@ -182,8 +232,11 @@ pub fn read_record(host: &Host, local: &Path) -> Option<Record> {
             hook(host, local);
         }
     });
-    let text = std::fs::read_to_string(record_path(host, local)).ok()?;
-    Record::parse(&text).filter(|record| record.local == local)
+    let read = |path: PathBuf| {
+        let text = std::fs::read_to_string(path).ok()?;
+        Record::parse(&text).filter(|record| same_socket(&record.local, local))
+    };
+    read(record_path(host, local)).or_else(|| read(legacy_record_path(host, local)?))
 }
 
 type Hook = Box<dyn Fn(&Host, &Path)>;
@@ -248,13 +301,23 @@ fn write_record(host: &Host, record: &Record) -> Result<()> {
     file.write_all(record.render().as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&tmp, &path)
-        .with_context(|| format!("cannot write forward record {}", path.display()))
+        .with_context(|| format!("cannot write forward record {}", path.display()))?;
+    match legacy_record_path(host, &record.local) {
+        Some(legacy) => delete_file(&legacy),
+        None => Ok(()),
+    }
 }
 
 /// Delete the record. Already gone is success: that is what idempotent means.
 fn delete_record(host: &Host, local: &Path) -> Result<()> {
-    let path = record_path(host, local);
-    match std::fs::remove_file(&path) {
+    if let Some(legacy) = legacy_record_path(host, local) {
+        delete_file(&legacy)?;
+    }
+    delete_file(&record_path(host, local))
+}
+
+fn delete_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             Err(error).with_context(|| format!("cannot delete forward record {}", path.display()))
         }
@@ -382,10 +445,10 @@ fn cancel(t: &dyn Transport, host: &Host, local: PathBuf, remote: String) {
 pub fn forward(t: &dyn Transport, host: &Host, specs: &[Spec]) -> Result<()> {
     let pid = check_master(t, host).ok_or_else(|| no_master(host))?;
 
-    let mut added: Vec<&Spec> = Vec::new();
+    let mut added: Vec<(&Spec, Record)> = Vec::new();
     for spec in specs {
         match forward_one(t, host, spec, pid) {
-            Ok(()) => added.push(spec),
+            Ok(record) => added.push((spec, record)),
             Err(error)
                 if matches!(
                     error.downcast_ref::<MuleError>(),
@@ -397,8 +460,8 @@ pub fn forward(t: &dyn Transport, host: &Host, specs: &[Spec]) -> Result<()> {
             Err(error) => {
                 // Only what this call added: the caller asked for the set, and
                 // a half-applied set is harder to reason about than none.
-                for spec in added {
-                    undo_best_effort(t, host, spec);
+                for (spec, record) in &added {
+                    roll_back(t, host, spec, record);
                 }
                 return Err(error.context(format!(
                     "forwarding {}:{} failed",
@@ -411,14 +474,15 @@ pub fn forward(t: &dyn Transport, host: &Host, specs: &[Spec]) -> Result<()> {
     Ok(())
 }
 
-fn forward_one(t: &dyn Transport, host: &Host, spec: &Spec, pid: Option<u32>) -> Result<()> {
+fn forward_one(t: &dyn Transport, host: &Host, spec: &Spec, pid: Option<u32>) -> Result<Record> {
     // Held from the record read to the record write: the whole sequence is one
     // transaction on this LOCAL. Dropped on every return path.
     let _lock = lock_local(host, &spec.local)?;
-    // 1. Same LOCAL, different REMOTE, same master: the recorded forward is
-    //    still in that master's table. Cancel it first or the new one wedges it.
+    // 1. Same LOCAL, different REMOTE or spelling, same master: the recorded
+    //    forward is still in that master's table. Cancel it first or the new
+    //    one wedges it.
     if let Some(old) = read_record(host, &spec.local)
-        && old.remote != spec.remote
+        && (old.remote != spec.remote || old.local != spec.local)
         && old.master_pid.is_some()
         && old.master_pid == pid
     {
@@ -460,11 +524,13 @@ fn forward_one(t: &dyn Transport, host: &Host, spec: &Spec, pid: Option<u32>) ->
         master_pid: pid,
         dev,
         ino,
+        owner: Some(new_owner()),
     };
     write_record(host, &record).inspect_err(|_| {
-        // The lock is already ours; `undo_best_effort` would wait on it forever.
+        // The lock is already ours; `roll_back` would wait on it forever.
         let _ = undo(t, host, spec);
-    })
+    })?;
+    Ok(record)
 }
 
 /// Cancel, unlink and forget one spec; the caller holds the LOCAL's lock.
@@ -473,7 +539,7 @@ fn forward_one(t: &dyn Transport, host: &Host, spec: &Spec, pid: Option<u32>) ->
 /// all success. A *real* local failure is not, and the record is then kept: it
 /// is the only trace that LOCAL is still ours to clean up.
 fn undo(t: &dyn Transport, host: &Host, spec: &Spec) -> Result<()> {
-    // The record may name a different REMOTE than the one asked for: that
+    // The record may name a different pair than the one asked for: that
     // forward is still in the master's table, and unlinking LOCAL and deleting
     // the record would orphan it. The next forward of LOCAL would then add a
     // second REMOTE to the same LOCAL -- the wedge. Cancel it first, as
@@ -481,7 +547,7 @@ fn undo(t: &dyn Transport, host: &Host, spec: &Spec) -> Result<()> {
     // master, and a cancel the master does not know is `port not found`, exit
     // 0, harmless. Read under the caller's lock, like every record read.
     if let Some(old) = read_record(host, &spec.local)
-        && old.remote != spec.remote
+        && (old.remote != spec.remote || old.local != spec.local)
     {
         cancel(t, host, old.local, old.remote);
     }
@@ -504,14 +570,21 @@ fn undo(t: &dyn Transport, host: &Host, spec: &Spec) -> Result<()> {
     delete_record(host, &spec.local)
 }
 
-/// [`undo`] under the LOCAL's lock, ignoring every failure. For cleanup paths
-/// (a failed `forward`'s rollback, signal handlers) that have no one to tell
-/// and must not turn the original error into a different one.
-pub fn undo_best_effort(t: &dyn Transport, host: &Host, spec: &Spec) {
-    // If the lock cannot be taken at all, cleaning up unlocked beats leaving
-    // the forward behind.
-    let _lock = lock_local(host, &spec.local).ok();
-    let _ = undo(t, host, spec);
+/// [`undo`] what this call added as `ours`, for a failed `forward`'s rollback:
+/// it has no one to tell, and must not turn the original error into a
+/// different one, so every failure is ignored.
+///
+/// Only while the record is still `ours`. The LOCAL's lock went when the
+/// forward was made, and another call may have forwarded that LOCAL since and
+/// told its caller so; undoing by LOCAL alone cancelled that call's listener.
+fn roll_back(t: &dyn Transport, host: &Host, spec: &Spec, ours: &Record) {
+    // Without the lock whose forward it is cannot be told: leave it.
+    let Ok(_lock) = lock_local(host, &spec.local) else {
+        return;
+    };
+    if read_record(host, &spec.local).as_ref() == Some(ours) {
+        let _ = undo(t, host, spec);
+    }
 }
 
 /// Undo each spec. Idempotent, and needs no master: `cancel` of a master that

@@ -4,9 +4,38 @@ use std::io::Write;
 use anyhow::{Context, Result, bail};
 
 use crate::config::Host;
+use crate::errors::MuleError;
 use crate::key::JobKey;
 use crate::transport::Transport;
-use crate::wrapper::{JOBS_ROOT, Job, JobId, dispatch_script_with};
+use crate::wrapper::{ID_IN_USE, JOBS_ROOT, Job, JobId, dispatch_script_with, new_id};
+
+/// How many ids a caller draws before it gives up on a host. Ids are 24 bits,
+/// so one draw in 1,600 hits something on a host with 10,000 jobs; eight in a
+/// row means something other than chance.
+pub(crate) const ID_DRAWS: u32 = 8;
+
+/// Whose state dir a dispatch may find already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateDir {
+    /// Nobody's: a dir under this id is another job's.
+    Fresh,
+    /// This job's own, made by [`claim`].
+    Claimed,
+}
+
+/// An id for a job about to be made.
+pub(crate) fn draw_id() -> JobId {
+    new_id().parse().expect("generated ids are valid")
+}
+
+/// Did this fail only because the id it drew is another job's
+/// ([`MuleError::IdInUse`])?
+pub fn id_in_use(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<MuleError>(),
+        Some(MuleError::IdInUse { .. })
+    )
+}
 
 /// What a keyed dispatch did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,19 +68,26 @@ pub(crate) fn dispatch_script(
     job: &Job,
     key: Option<&JobKey>,
     expire_key: bool,
+    state: StateDir,
 ) -> String {
+    let claimed = state == StateDir::Claimed;
     let dir = crate::wrapper::state_dir(&job.id);
     // The key is written before `new-session`, so no job ever runs without
     // the key that names it: a lookup that finds no key has proved no job
     // holds it.
     let (claim, write_key) = match key {
         Some(key) => (
-            // A hit on this job's own id is its claim (`claim`, from a keyed
-            // lease): start it. Any other hit is the job holding the key.
+            // A hit on a claimed job's own id is its claim (`claim`, from a
+            // keyed lease): start it. Any other hit is the job holding the
+            // key, even under the id just drawn.
             format!(
-                "{} if [ -n \"$hit\" ] && [ \"$hit\" != \"existing={}\" ]; then exit 0; fi; ",
+                "{} if [ -n \"$hit\" ]{}; then exit 0; fi; ",
                 key_lookup_script(key),
-                job.id
+                if claimed {
+                    format!(" && [ \"$hit\" != \"existing={}\" ]", job.id)
+                } else {
+                    String::new()
+                }
             ),
             // Inside the dispatch's guard, after its `pending`: a key write
             // that fails rolls back with the rest, never leaving the key held
@@ -74,9 +110,32 @@ pub(crate) fn dispatch_script(
            && c=$(printf '%s\\n' \"$n\" | awk '/^mule-/ {{ c++ }} END {{ print c + 0 }}') \
            && case $c in ''|*[!0-9]*) false;; esac && echo \"$c\" || echo '?'; }}",
         crate::jobs::prune(host),
-        dispatch_script_with(host, job, &write_key),
+        dispatch_script_with(host, job, &write_key, claimed),
         host.tmux_socket
     )
+}
+
+/// [`dispatch`], under another id while the one `job` drew is another job's.
+/// For a caller that names the job to nobody before it exists; one that does
+/// must draw, and name, each id itself.
+pub fn dispatch_new(
+    transport: &dyn Transport,
+    host: &Host,
+    mut job: Job,
+    key: Option<&JobKey>,
+    expire_key: bool,
+    warnings: &mut dyn Write,
+) -> Result<Dispatched> {
+    let mut draws = 1;
+    loop {
+        match dispatch(transport, host, job.clone(), key, expire_key, warnings) {
+            Err(error) if id_in_use(&error) && draws < ID_DRAWS => {
+                draws += 1;
+                job.id = draw_id();
+            }
+            settled => return settled,
+        }
+    }
 }
 
 /// Dispatch `job`, with an optional caller key (`run --key`).
@@ -89,6 +148,9 @@ pub(crate) fn dispatch_script(
 /// respect to every other mule call on this client: each holds the host's
 /// ticket lock for its whole round trip. That is the same guarantee every
 /// other read-then-act script here rests on (`rm`'s proof, `rm --all`).
+///
+/// An id that is another job's is [`MuleError::IdInUse`]: nothing was started,
+/// and the caller must not `rm` it.
 pub fn dispatch(
     transport: &dyn Transport,
     host: &Host,
@@ -97,13 +159,40 @@ pub fn dispatch(
     expire_key: bool,
     warnings: &mut dyn Write,
 ) -> Result<Dispatched> {
+    dispatch_in(
+        transport,
+        host,
+        job,
+        key,
+        expire_key,
+        StateDir::Fresh,
+        warnings,
+    )
+}
+
+/// [`dispatch`], with whose the job's state dir may already be.
+pub(crate) fn dispatch_in(
+    transport: &dyn Transport,
+    host: &Host,
+    job: Job,
+    key: Option<&JobKey>,
+    expire_key: bool,
+    state: StateDir,
+    warnings: &mut dyn Write,
+) -> Result<Dispatched> {
     crate::errors::require_master(transport, host)?;
-    let script = dispatch_script(host, &job, key, expire_key);
+    let script = dispatch_script(host, &job, key, expire_key, state);
 
     // The retrospective count shares the measured 0s dispatch round trip. A
     // pre-flight warning would double both ssh round trips and lock cycles for
     // advisory backpressure.
     let output = transport.run(host, &script)?;
+    if output.code == ID_IN_USE {
+        return Err(MuleError::IdInUse {
+            id: job.id.to_string(),
+        }
+        .into());
+    }
     if output.code != 0 {
         bail!(
             "dispatch failed for {}: {}",
@@ -114,7 +203,7 @@ pub fn dispatch(
     let text = output.text();
     if let Some(key) = key
         && let Some(existing) = parse_hits(key, &text)?
-        && existing != job.id
+        && (existing != job.id || state == StateDir::Fresh)
     {
         return Ok(Dispatched::Existing(existing));
     }
@@ -133,11 +222,13 @@ pub fn dispatch(
     if let Some(running) = running
         && running > host.max_running
     {
-        writeln!(
+        // Advice about a job that has started: a stderr nobody holds any more
+        // must not fail the call, which is the only thing that knows its id.
+        let _ = writeln!(
             warnings,
             "mule: dispatched {}; {running} now running on {}, cap {}",
             job.id, host.name, host.max_running
-        )?;
+        );
     }
 
     Ok(Dispatched::New(job.id))
@@ -164,6 +255,8 @@ pub enum Claim {
 /// names only it. A claim whose dispatch never comes (the lease died in
 /// between) is a state dir with a key and no `cmd`: findable by the key, and
 /// `unknown`, never `missing`, to `poll`.
+///
+/// An `id` that is another job's is [`MuleError::IdInUse`], with nothing made.
 pub fn claim(transport: &dyn Transport, host: &Host, id: &JobId, key: &JobKey) -> Result<Claim> {
     crate::errors::require_master(transport, host)?;
     let dir = crate::wrapper::state_dir(id);
@@ -180,10 +273,14 @@ pub fn claim(transport: &dyn Transport, host: &Host, id: &JobId, key: &JobKey) -
     };
     let script = format!(
         "{} if [ -n \"$hit\" ]; then exit 0; fi; \
-         mkdir -p {dir} && {record}printf '%s\\n' {key} > {dir}/key",
-        key_lookup_script(key)
+         mule_d={dir}; {} && {record}printf '%s\\n' {key} > {dir}/key",
+        key_lookup_script(key),
+        crate::wrapper::make_state_dir(id)
     );
     let output = transport.run(host, &script)?;
+    if output.code == ID_IN_USE {
+        return Err(MuleError::IdInUse { id: id.to_string() }.into());
+    }
     if output.code == crate::remote::CANNOT_TELL {
         // Only the lookup stops with it, and the lookup runs before `mkdir`.
         return Err(NothingClaimed(format!(
@@ -215,12 +312,14 @@ pub fn claim(transport: &dyn Transport, host: &Host, id: &JobId, key: &JobKey) -
 pub struct NothingClaimed(String);
 
 /// Did this [`claim`] error make nothing? Its lookup stopped
-/// ([`NothingClaimed`]), or there was no master and nothing ran.
+/// ([`NothingClaimed`]), its id was another job's, or there was no master and
+/// nothing ran.
 pub fn claimed_nothing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<NothingClaimed>().is_some()
+        || id_in_use(error)
         || matches!(
             error.downcast_ref::<crate::errors::MuleError>(),
-            Some(crate::errors::MuleError::NoMaster { .. })
+            Some(MuleError::NoMaster { .. })
         )
 }
 
@@ -243,11 +342,11 @@ pub fn claim_state(transport: &dyn Transport, host: &Host, id: &JobId) -> Result
     let script = format!(
         "{prelude}mule_socket={socket}; d={dir}; \
          if mule_absent \"$d\" \"state dir\"; then echo gone; exit 0; fi; \
-         if mule_regular $d/cmd cmd; then echo started; exit 0; fi; \
+         if mule_regular \"$d\"/cmd cmd; then echo started; exit 0; fi; \
          mule_sessions; \
          if mule_has mule-{id} || mule_has watch-{id}; then echo started; exit 0; fi; \
-         if mule_regular $d/claim claim; then \
-           mule_read $d/claim claim; printf 'unstarted %s\\n' \"$REPLY\"; \
+         if mule_regular \"$d\"/claim claim; then \
+           mule_read \"$d\"/claim claim; printf 'unstarted %s\\n' \"$REPLY\"; \
          else echo unrecorded; fi",
         prelude = crate::remote::PRELUDE,
         socket = host.tmux_socket,
@@ -287,10 +386,10 @@ pub fn rollback_claim(
     let script = format!(
         "{prelude}mule_socket={socket}; d={dir}; \
          if mule_absent \"$d\" \"state dir\"; then echo gone; exit 0; fi; \
-         if mule_regular $d/cmd cmd; then mule_u \"job {id} has started since\"; fi; \
+         if mule_regular \"$d\"/cmd cmd; then mule_u \"job {id} has started since\"; fi; \
          mule_sessions; \
          if mule_has mule-{id} || mule_has watch-{id}; then mule_u \"job {id} has a session\"; fi; \
-         mule_read $d/claim claim; \
+         mule_read \"$d\"/claim claim; \
          exp=$(printf %s {expected} | base64 -d) || mule_u \"cannot decode the expected claimer\"; \
          [ \"$REPLY\" = \"$exp\" ] || mule_u \"job {id}'s claimer changed\"; \
          rm -rf \"$d\" || mule_u \"cannot remove $d\"; \

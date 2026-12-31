@@ -38,20 +38,65 @@ pub enum JobMetadata {
 /// `mule ls` report `dev.lock` as an orphaned job, and would have let prune
 /// delete a live lock. They collide whenever the orchestrator and the target
 /// are the same machine, which is exactly the local-sshd test setup.
+///
+/// Double-quoted, so it is one word wherever a script puts it: unquoted, a
+/// state root with a space split into two in sh, bash and dash (zsh does not
+/// split), and every dispatch to such a host failed. A suffix goes after the
+/// closing quote (`{dir}/rc`).
 pub fn state_dir(id: &JobId) -> String {
-    format!("{JOBS_ROOT}/{id}")
+    state_dir_of(id.as_str())
 }
 
-/// Parent of every job's state directory.
+/// [`state_dir`] of an id the script holds, such as `$1`.
+pub(crate) fn state_dir_of(id: &str) -> String {
+    format!("\"{JOBS_ROOT}/{id}\"")
+}
+
+/// Parent of every job's state directory. Unquoted: safe as it is only on the
+/// right of an assignment (`root={JOBS_ROOT}`), which never splits.
 pub const JOBS_ROOT: &str = "${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs";
 
+/// The exit status of a script that found its new job id already in use, by a
+/// state dir or a session. Nothing was started and nothing of the other job's
+/// was touched, so the caller retries under another id
+/// ([`crate::errors::MuleError::IdInUse`]). Distinct from
+/// [`crate::remote::CANNOT_TELL`] and from anything a shell or ssh returns.
+pub(crate) const ID_IN_USE: i32 = 85;
+
+/// Make `$mule_d`, the state dir of a new job, or stop the script with
+/// [`ID_IN_USE`].
+///
+/// A plain `mkdir` of the last component, which is the claim: it creates the
+/// dir or fails, atomically. An id is 24 bits, so two jobs can draw the same
+/// one, and `mkdir -p` accepted the other job's dir: a new job then reported
+/// the old one's `rc` and overwrote its log.
+pub(crate) fn make_state_dir(id: &JobId) -> String {
+    format!(
+        "{{ [ -d \"${{mule_d%/*}}\" ] || mkdir -p \"${{mule_d%/*}}\"; }} && \
+         {{ mule_e=$(mkdir \"$mule_d\" 2>&1) || {{ \
+              if [ -e \"$mule_d\" ] || [ -L \"$mule_d\" ]; then \
+                echo 'mule: job id {id} is already in use' >&2; exit {ID_IN_USE}; \
+              fi; \
+              printf '%s\\n' \"$mule_e\" >&2; false; }}; }}",
+    )
+}
+
+/// The rc of a job whose `--max-secs` watchdog did not start, so its command
+/// was never run: GNU `timeout`'s code for its own failure, beside the 124 it
+/// gives a command it stopped.
+const EXIT_NO_WATCHDOG: i32 = 125;
+
 pub fn dispatch_script(host: &Host, job: &Job) -> String {
-    dispatch_script_with(host, job, "")
+    dispatch_script_with(host, job, "", false)
 }
 
 /// [`dispatch_script`], with `first` (a `cmd && ` prefix, e.g. writing the
 /// job's key) run inside the guarded body, so its failure rolls back too.
-pub fn dispatch_script_with(host: &Host, job: &Job, first: &str) -> String {
+///
+/// `claimed` is for a keyed lease, whose claim has already made this job's
+/// state dir: the dir is then expected, but only if the key lookup that runs
+/// before this script (`$hit`) found the key held by this very id.
+pub(crate) fn dispatch_script_with(host: &Host, job: &Job, first: &str, claimed: bool) -> String {
     let body = match job.mode {
         JobMode::Pipe => pipe_dispatch_script(host, job, false),
         JobMode::Exec => pipe_dispatch_script(host, job, true),
@@ -79,19 +124,36 @@ pub fn dispatch_script_with(host: &Host, job: &Job, first: &str) -> String {
     // until its `rc` lands. Silenced on stdout too: that `rm` printing `1`
     // before it failed reached the dispatch reply, which then failed to
     // parse beside a started job (fault injection).
+    //
+    // Only sessions this dispatch tried to make are killed (`mule_try`), and
+    // none if tmux called its name a duplicate (`mule_dup`): that session is
+    // another job's, whose state dir went or sits under another state root.
+    // Killing it on the way out ended a job this dispatch never owned.
     let dir = state_dir(&job.id);
+    let make = make_state_dir(&job.id);
+    let make = if claimed {
+        format!(
+            "{{ [ \"$hit\" = \"existing={}\" ] || {{ {make}; }}; }}",
+            job.id
+        )
+    } else {
+        make
+    };
     format!(
-        "mkdir -p {dir} && : > {dir}/pending && \
-         if {{ {first}{body}; }}; then rm -f {dir}/pending >/dev/null 2>&1; :; \
+        "mule_try=; mule_dup=; mule_d={dir}; {make} && : > \"$mule_d/pending\" && \
+         if {{ {first}{body}; }}; then rm -f \"$mule_d/pending\" >/dev/null 2>&1; :; \
          else \
            mule_k=0; \
-           for mule_s in mule-{id} watch-{id}; do \
-             mule_e=$(tmux -L {socket} kill-session -t $mule_s 2>&1) || case $mule_e in \
-               *'t find session'*|*'no server running'*|*'error connecting to'*'No such file or directory'*) ;; \
-               *) mule_k=1;; \
-             esac; \
-           done; \
-           if [ $mule_k = 0 ]; then rm -rf {dir}; fi; false; \
+           if [ -n \"$mule_try\" ] && [ -z \"$mule_dup\" ]; then \
+             for mule_s in mule-{id} watch-{id}; do \
+               mule_e=$(tmux -L {socket} kill-session -t $mule_s 2>&1) || case $mule_e in \
+                 *'t find session'*|*'no server running'*|*'error connecting to'*'No such file or directory'*) ;; \
+                 *) mule_k=1;; \
+               esac; \
+             done; \
+           fi; \
+           if [ $mule_k = 0 ]; then rm -rf \"$mule_d\"; fi; \
+           if [ -n \"$mule_dup\" ]; then exit {ID_IN_USE}; fi; false; \
          fi",
         socket = host.tmux_socket,
         id = job.id,
@@ -107,9 +169,8 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
     // exec appends the command's stderr to `err` and nothing else's: the group
     // covers `cd` too, so a bad `--cwd` leaves its reason on the first line of
     // stderr, as `ssh host cmd` would. The watchdog and tmux calls sit outside
-    // the group, so their diagnostics never reach a caller that parses stderr.
-    // Appending (`>>`) keeps a re-run of one id from clobbering evidence, though
-    // ids are never reused while their state dir exists.
+    // the group, so their diagnostics never reach a caller that parses stderr
+    // (but for a watchdog that did not start, which is why there is no output).
     let body = |cd: &str, shell: &str| {
         if split_err {
             format!("{{ {cd} && {shell} < {dir}/cmd; }} 2>> {dir}/err")
@@ -154,10 +215,19 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
     let run = if job.max_secs == 0 {
         format!("{}; rc=$?; {}", body(&cd, &shell), record("$rc"))
     } else {
+        // The bound was asked for, so a job that cannot have it does not run:
+        // the status used to be dropped, and a `sleep 3` under a 1s cap ran
+        // to rc 0. The reason goes where the job's own output would.
+        let (to, reason) = if split_err {
+            (format!("2>> {dir}/err"), format!(">> {dir}/err"))
+        } else {
+            ("2>&1".to_string(), String::new())
+        };
         format!(
-            "{watchdog}; \
-             {body}; rc=$?; \
-             tmux -L {socket} kill-session -t watch-{id} 2>/dev/null; \
+            "if {watchdog} {to}; then \
+               {body}; rc=$?; \
+               tmux -L {socket} kill-session -t watch-{id} 2>/dev/null; \
+             else echo \"{NO_WATCHDOG}\" {reason}; rc={EXIT_NO_WATCHDOG}; fi; \
              {record}",
             socket = host.tmux_socket,
             id = job.id,
@@ -173,16 +243,33 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
     // without a reader the job dies of SIGPIPE.
     let start = format!(
         "tmux -L {} -f /dev/null new-session -d -s mule-{} \
-         '{{ {run}; }} \
-          | {{ head -c {} > {dir}/log; head -c 1 > {dir}/.overflow; cat > /dev/null; \
-               if [ -s {dir}/.overflow ]; then echo 1 > {dir}/truncated; fi; \
-               rm -f {dir}/.overflow; : > {dir}/drained; }}'",
-        host.tmux_socket, job.id, host.max_log_bytes
+         '{{ {run}; }} | {{ {}; }}'",
+        host.tmux_socket,
+        job.id,
+        log_consumer(&dir, host.max_log_bytes)
     );
     format!(
-        "printf %s {command} | base64 -d > {dir}/cmd.tmp && mv -f {dir}/cmd.tmp {dir}/cmd && \
+        "printf %s {command} | base64 -d > \"$mule_d/cmd.tmp\" && mv -f \"$mule_d/cmd.tmp\" \"$mule_d/cmd\" && \
          {{ {}; }}",
         new_session(&start)
+    )
+}
+
+/// The right end of a job's log pipeline: stdin to `log` up to `max` bytes,
+/// the rest to `/dev/null`, then the `truncated` and `drained` markers.
+///
+/// `drained` says the log is final, so it is written only if every write it
+/// vouches for worked: a `head` that wrote part of its input and failed (a
+/// full disk) left a prefix that read as the whole log. Without it, `poll`
+/// says `drained: false`, `exec` exits 7 and `run --wait` says so. The `cat`
+/// is not among them: the log is whole by then. An `if`, not `&&`, so that no
+/// failed test becomes the pipeline's status.
+fn log_consumer(dir: &str, max: u64) -> String {
+    format!(
+        "mule_w=0; head -c {max} > {dir}/log || mule_w=1; \
+         head -c 1 > {dir}/.overflow || mule_w=1; cat > /dev/null; \
+         if [ -s {dir}/.overflow ]; then echo 1 > {dir}/truncated || mule_w=1; fi; \
+         rm -f {dir}/.overflow; if [ $mule_w = 0 ]; then : > {dir}/drained; fi"
     )
 }
 
@@ -200,12 +287,16 @@ fn pipe_dispatch_script(host: &Host, job: &Job, split_err: bool) -> String {
 /// one. Any other failure is passed on as tmux printed it. Four attempts
 /// (the `[0-2]` on the count), because each needs a session to end in a
 /// window of well under a millisecond.
+///
+/// Sets `mule_try`, and `mule_dup` if another job has the session's name, for
+/// the rollback in [`dispatch_script_with`].
 fn new_session(start: &str) -> String {
     format!(
-        "mule_n=0; until mule_e=$({start} 2>&1); do \
+        "mule_n=0; mule_try=1; until mule_e=$({start} 2>&1); do \
            case $mule_n$mule_e in \
              [0-2]*\"server exited unexpectedly\"*) mule_n=$((mule_n + 1));; \
-             *) printf '%s\\n' \"$mule_e\" >&2; mule_n=x; break;; \
+             *) case $mule_e in *\"duplicate session\"*) mule_dup=1;; esac; \
+                printf '%s\\n' \"$mule_e\" >&2; mule_n=x; break;; \
            esac; \
          done; [ $mule_n != x ]"
     )
@@ -216,40 +307,56 @@ fn tui_dispatch_script(host: &Host, job: &Job) -> String {
     let command = encode_command(job.cmd.as_bytes());
     let cd = cd_clause(host, job);
     let shell = agent_env(job, "sh \"$job_dir/cmd\"");
-    let watchdog = if job.max_secs == 0 {
-        String::new()
+    let run = format!("{cd} && {shell}; rc=$?");
+    // As for a pipe job: no watchdog, no command.
+    let (run, stop_watchdog) = if job.max_secs == 0 {
+        (run, String::new())
     } else {
-        format!("{}; ", watchdog_launch(host, job))
+        (
+            format!(
+                "mule_w=; if {}; then mule_w=1; {run}; \
+                 else echo \"{NO_WATCHDOG}\"; rc={EXIT_NO_WATCHDOG}; fi",
+                watchdog_launch(host, job)
+            ),
+            format!(
+                "if [ -n \"$mule_w\" ]; then \
+                   tmux -L {} kill-session -t watch-{} 2>/dev/null; fi; ",
+                host.tmux_socket, job.id
+            ),
+        )
     };
     let wrapper = format!(
         "job_dir=$PWD; tmux -L {socket} wait-for tui-{id}; rm -f \"$job_dir/wrapper\"; \
-         {watchdog}{cd} && {shell}; rc=$?; \
+         {run}; \
          tmux -L {socket} capture-pane -p -J -t mule-{id} > \"$job_dir/screen\" 2>/dev/null || :; \
          tmux -L {socket} pipe-pane -t mule-{id}; \
          while [ ! -f \"$job_dir/.pipe-done\" ]; do sleep 0.01; done; \
-         rm -f \"$job_dir/.pipe-done\"; \
-         tmux -L {socket} kill-session -t watch-{id} 2>/dev/null; \
+         rm -f \"$job_dir/.pipe-done\"; {stop_watchdog}\
          if [ ! -f \"$job_dir/rc\" ]; then echo $rc > \"$job_dir/rc.tmp\" && mv -f \"$job_dir/rc.tmp\" \"$job_dir/rc\"; fi",
         socket = host.tmux_socket,
         id = job.id,
     );
     let consumer = format!(
-        "rm -f ./pipe; head -c {max} > ./log; head -c 1 > ./.overflow; cat > /dev/null; \
-         if [ -s ./.overflow ]; then echo 1 > ./truncated; fi; \
-         rm -f ./.overflow; : > ./drained; echo 1 > ./.pipe-done",
-        max = host.max_log_bytes
+        "rm -f ./pipe; {}; echo 1 > ./.pipe-done",
+        log_consumer(".", host.max_log_bytes)
     );
 
+    // The state dir reaches pipe-pane's `sh` base64-encoded: tmux hands that
+    // shell a string, where the dir's own quotes would already be spent. Its
+    // encoding may wrap; `base64 -d` skips the newlines. `echo`, not `printf
+    // %s`: tmux runs the string through strftime first.
     format!(
-        "printf %s {command} | base64 -d > {dir}/cmd.tmp && mv -f {dir}/cmd.tmp {dir}/cmd && \
+        "printf %s {command} | base64 -d > \"$mule_d/cmd.tmp\" && mv -f \"$mule_d/cmd.tmp\" \"$mule_d/cmd\" && \
          printf %s {wrapper} | base64 -d > {dir}/wrapper && \
          printf %s {consumer} | base64 -d > {dir}/pipe && echo tui > {dir}/mode && \
+         mule_p=$(printf %s {dir} | base64) && \
          {{ {start}; }} && \
          {{ tmux -L {socket} set-option -g extended-keys on 2>/dev/null && \
             tmux -L {socket} set-option -g extended-keys-format csi-u 2>/dev/null || \
             {{ tmux -L {socket} kill-session -t mule-{id} 2>/dev/null; \
                echo 'mule: tmux 3.2 or newer is required for --tui' >&2; false; }}; }} && \
-         tmux -L {socket} pipe-pane -O -t mule-{id} \"cd {dir} && sh ./pipe\" && \
+         tmux -L {socket} pipe-pane -O -t mule-{id} \
+           \"cd \\\"\\$(echo '$mule_p' | base64 -d)\\\" && sh ./pipe\" && \
          tmux -L {socket} wait-for -S tui-{id}",
         socket = host.tmux_socket,
         id = job.id,
@@ -273,22 +380,24 @@ fn tui_dispatch_script(host: &Host, job: &Job) -> String {
 /// [`home_relative`] counts: one left literal names a directory that cannot
 /// exist, `cd` fails, and the job reports rc 1 with an empty log -- mule's own
 /// config template suggests `~/work`.
+///
+/// `$(...)` drops trailing newlines, so a path that ends in one would name
+/// another directory, and the job would run there. Such a path is sent with a
+/// `/.` after it, which names the same directory.
 fn cd_clause(host: &Host, job: &Job) -> String {
     let cwd = job
         .cwd
         .as_deref()
         .or(host.default_cwd.as_deref())
         .unwrap_or("$HOME");
+    let encode = |path: &str| {
+        let end = if path.ends_with('\n') { "/." } else { "" };
+        encode_command(format!("{path}{end}").as_bytes())
+    };
     match home_relative(cwd) {
         Some("") => "cd \"$HOME\"".to_string(),
-        Some(rest) => format!(
-            "cd \"$HOME/$(printf %s {} | base64 -d)\"",
-            encode_command(rest.as_bytes())
-        ),
-        None => format!(
-            "cd \"$(printf %s {} | base64 -d)\"",
-            encode_command(cwd.as_bytes())
-        ),
+        Some(rest) => format!("cd \"$HOME/$(printf %s {} | base64 -d)\"", encode(rest)),
+        None => format!("cd \"$(printf %s {} | base64 -d)\"", encode(cwd)),
     }
 }
 
@@ -313,7 +422,11 @@ fn agent_env(job: &Job, shell: &str) -> String {
     }
 }
 
-/// Start the `--max-secs` watchdog session.
+/// What a job whose watchdog did not start says instead of running. Free of
+/// quotes: it is printed from inside the job's single-quoted tmux command.
+const NO_WATCHDOG: &str = "mule: the --max-secs watchdog did not start; the command was not run";
+
+/// Start the `--max-secs` watchdog session. Fails if tmux could not.
 ///
 /// POSIX sh has no portable process-group primitive, so the inner tmux session
 /// supplies one: `kill-session` terminates the command and all descendants.

@@ -39,10 +39,10 @@ use crate::forward::{self, Spec};
 use crate::jobfile::{publish_job_file, stop_failed_path, write_job_file};
 use crate::key::JobKey;
 use crate::probe::{Fetch, State, probe};
-use crate::run::Dispatched;
+use crate::run::{Dispatched, StateDir};
 use crate::stopfence::StopFence;
 use crate::transport::{InFlight, Ssh, Stopper, Transport};
-use crate::wrapper::{Job, JobId, JobMetadata, JobMode, new_id};
+use crate::wrapper::{Job, JobId, JobMetadata, JobMode};
 
 /// How long the remote screen is mirrored into the pane after the first
 /// successful forward. Long enough for mu's startup health scan and `mu agent
@@ -165,6 +165,10 @@ pub fn start(
 /// id exists, and a later failure must not spawn an `rm` for it (every injected
 /// failure past such a claim spawned a detached `mule rm` of an id that never
 /// existed).
+///
+/// An id that turns out to be another job's is taken back the same way, and
+/// from `job_file` too, before the next one is drawn: whoever holds it would
+/// `rm` that job.
 #[allow(clippy::too_many_arguments)] // `start`'s seam, plus the key.
 pub fn start_keyed(
     t: &dyn Transport,
@@ -177,11 +181,47 @@ pub fn start_keyed(
     on_unnamed: &dyn Fn(),
     warnings: &mut dyn Write,
 ) -> Result<Owned> {
-    let id: JobId = new_id().parse().expect("generated ids are valid");
+    let mut draws = 1;
+    loop {
+        let started = start_as(
+            crate::run::draw_id(),
+            t,
+            host,
+            job_file,
+            fences,
+            request,
+            key,
+            on_dispatch,
+            on_unnamed,
+            warnings,
+        );
+        match started {
+            Err(error) if crate::run::id_in_use(&error) && draws < crate::run::ID_DRAWS => {
+                draws += 1;
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// [`start_keyed`] under one drawn `id`.
+#[allow(clippy::too_many_arguments)] // `start_keyed`'s, plus the id.
+fn start_as(
+    id: JobId,
+    t: &dyn Transport,
+    host: &Host,
+    job_file: &Path,
+    fences: &Path,
+    request: &Request,
+    key: Option<&JobKey>,
+    on_dispatch: &dyn Fn(Option<&Owned>),
+    on_unnamed: &dyn Fn(),
+    warnings: &mut dyn Write,
+) -> Result<Owned> {
     // Almost always missing (0) for a fresh id; read anyway, since a reused
     // id's leftover fence is exactly what the number must match. Read before
     // the claim, so a failure here leaves nothing on the host.
-    let fence_gen = StopFence::in_dir(fences, &id)
+    let fence_gen = StopFence::in_dir(fences, &host.name, &id)
         .generation_unlocked()
         .context("cannot own the job's stop fence; nothing was dispatched")?;
     if let Some(key) = key {
@@ -243,7 +283,7 @@ pub fn start_keyed(
                         host,
                         &existing,
                         job_file,
-                        &StopFence::in_dir(fences, &existing),
+                        &StopFence::in_dir(fences, &host.name, &existing),
                         &|owned| {
                             on_dispatch(Some(owned));
                             on_dispatch(None);
@@ -273,8 +313,16 @@ pub fn start_keyed(
         metadata: request.metadata.clone(),
         mode: JobMode::Tui,
     };
-    let dispatched = crate::run::dispatch(t, host, job, key, false, warnings);
+    let state = match key {
+        Some(_) => StateDir::Claimed,
+        None => StateDir::Fresh,
+    };
+    let dispatched = crate::run::dispatch_in(t, host, job, key, false, state, warnings);
     on_dispatch(None);
+    if dispatched.as_ref().is_err_and(crate::run::id_in_use) {
+        on_unnamed();
+        let _ = std::fs::remove_file(job_file);
+    }
     match dispatched? {
         Dispatched::New(_) => Ok(owned),
         // The claim made the key this job's, so only a second client
@@ -946,7 +994,7 @@ fn carrier_cli(
             host,
             id,
             job_file,
-            &StopFence::for_job(id),
+            &StopFence::for_job(&host.name, id),
             // Under the mutex the signal thread reads. A signal that took it
             // first holds it to the exit and stops nothing: if that lands
             // after the bump, the job runs on and mu keeps its reservation

@@ -161,7 +161,7 @@ fn a_dispatch_whose_key_exists_returns_that_job() {
     let write = script.find("printf '%s\\n' k1 >").expect("writes $d/key");
     let start = script.find("new-session").expect("starts the job");
     assert!(look < bail && bail < write && write < start, "{script}");
-    assert!(script.contains("jobs/f00001/key"), "{script}");
+    assert!(script.contains("jobs/f00001\"/key"), "{script}");
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn a_keyed_lease_that_finds_its_key_holds_that_job_and_starts_nothing() {
         );
         // Owned as an attach owns one: the fence bumped, so a stop an older
         // carrier left retrying stands down.
-        let fence = StopFence::in_dir(&dir.join("stopping"), &owned.id);
+        let fence = StopFence::in_dir(&dir.join("stopping"), &host().name, &owned.id);
         assert_eq!(owned.fence_gen, 1, "{what}");
         assert_eq!(fence.generation_unlocked().unwrap(), 1, "{what}");
         let scripts = fake.scripts();
@@ -320,7 +320,7 @@ fn a_claim_is_made_before_the_job_file_and_the_dispatch_starts_its_own_claim() {
     let scripts = fake.scripts();
     assert_eq!(scripts.len(), 2);
     assert!(
-        scripts[0].contains(&format!("jobs/{}/key", owned.id))
+        scripts[0].contains(&format!("jobs/{}\"/key", owned.id))
             && !scripts[0].contains("new-session"),
         "the claim writes the key and starts nothing: {}",
         scripts[0]

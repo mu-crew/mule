@@ -72,7 +72,7 @@ fn dispatch_encodes_the_command_in_a_detached_tmux_job() {
     // `dev.lock` as an orphaned job.
     assert_eq!(
         state_dir(&job.id),
-        "${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs/a1b2c3"
+        "\"${XDG_STATE_HOME:-$HOME/.local/state}/mule/jobs/a1b2c3\""
     );
 }
 

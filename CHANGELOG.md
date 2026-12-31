@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- A job whose `--max-secs` watchdog cannot start does not run its command: it says so and ends with 125.
+- `run --wait` and `tail -f` read on after the exit code lands until the log is complete, for up to 5 s, and say so on stderr when it is not.
+
+### Fixed
+
+- A new job never reuses, overwrites or deletes the state of a job that drew the same id.
+- Dispatch and every other verb work on a host whose state directory has a space in its path.
+- `run --wait` on a macOS host no longer loses the output of a job that leaves a process writing.
+- `exec` exits 7, not the command's code, when its job's session ends before the log is written out.
+- A log that failed to write (a full disk) is no longer reported as `drained`.
+- A `--cwd` that ends in a newline is no longer read as the directory without it.
+- `mule ls` lists a host that has a job newer than its clock.
+- `run` prints the job id, and does not panic, when stderr is closed; nor when a path argument is not UTF-8.
+- `forward` treats two spellings of one local socket as one, and its rollback leaves alone a forward another call has made since.
+- Hosts that share a control socket share a ticket lock, so their calls no longer compete for its one session.
+- A reattach on one host no longer cancels the pending stop of another host's job with the same id.
+- `serve` runs the same `ssh` as every other call.
+- The printed master commands quote a socket path or target that needs it.
+- `false || tail file` no longer draws the pipeline warning.
+
 ## [0.8.4] — 2026-12-30
 
 ### Added

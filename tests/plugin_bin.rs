@@ -304,7 +304,10 @@ fn lease_view_recovers_by_file_and_key_and_uses_the_handshake_host() {
     assert!(view["command"].is_string(), "{attached}");
     drop(p); // A returned launcher must not need the protocol process or its temp copy.
     let mut attached = Carrier::start(&h, view);
-    let fence = h.state.join("mule/stopping").join(handle.trim());
+    let fence = h
+        .state
+        .join("mule/stopping")
+        .join(format!("shim.{}", handle.trim()));
     common::local::wait_until("attach owns generation", 20, || {
         std::fs::read_to_string(&fence).is_ok_and(|s| s.trim() == "1")
     });

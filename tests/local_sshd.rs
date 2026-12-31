@@ -3528,7 +3528,10 @@ fn a_master_back_within_the_bound_lets_the_signal_stop_finish_with_no_record() {
         },
     );
     assert!(!record.exists(), "a stop that succeeded leaves no record");
-    let fence = sshd.state_root.join("mule/stopping").join(&id);
+    let fence = sshd
+        .state_root
+        .join("mule/stopping")
+        .join(format!("live.{id}"));
     wait_until("the fence to go", Duration::from_secs(5), || {
         !fence.exists()
     });
@@ -3596,7 +3599,10 @@ fn attach_after_a_killed_lease(tag: &str, damage: Damage) {
     });
     assert_eq!(through(&local), "from-the-job");
     assert_eq!(records(&sshd), 1);
-    let fence = sshd.state_root.join("mule/stopping").join(&id);
+    let fence = sshd
+        .state_root
+        .join("mule/stopping")
+        .join(format!("live.{id}"));
     assert_eq!(std::fs::read_to_string(&fence).unwrap(), "1", "bumped once");
     assert!(attached.alive());
     assert_eq!(job_ids(&sshd), vec![id.clone()], "nothing was dispatched");
@@ -3674,7 +3680,7 @@ fn attach_refuses_a_job_that_is_not_running_and_one_whose_job_file_names_another
     );
     assert!(!job_file.exists());
     assert_eq!(
-        std::fs::read_to_string(fence_dir.join("abc123")).unwrap_or_default(),
+        std::fs::read_to_string(fence_dir.join("live.abc123")).unwrap_or_default(),
         ""
     );
 
@@ -3686,7 +3692,7 @@ fn attach_refuses_a_job_that_is_not_running_and_one_whose_job_file_names_another
     assert!(stderr.contains("names another job, ffff00"), "{stderr}");
     assert_eq!(std::fs::read_to_string(&job_file).unwrap(), "ffff00\n");
     assert_eq!(
-        std::fs::read_to_string(fence_dir.join(&id)).unwrap_or_default(),
+        std::fs::read_to_string(fence_dir.join(format!("live.{id}"))).unwrap_or_default(),
         ""
     );
     assert_eq!(stdout(&sshd.mule(&config, &["poll", &id])), "running");
@@ -3737,7 +3743,10 @@ fn an_old_stop_child_waiting_on_a_down_master_stands_down_for_an_attach() {
             .output()
             .contains(&format!("mule lease {id} on live: running"))
     });
-    let fence = sshd.state_root.join("mule/stopping").join(&id);
+    let fence = sshd
+        .state_root
+        .join("mule/stopping")
+        .join(format!("live.{id}"));
     assert_eq!(std::fs::read_to_string(&fence).unwrap(), "1");
 
     let _master = sshd.open_master_with(&sshd.socket, &MASTER_OPTS);

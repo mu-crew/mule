@@ -729,7 +729,7 @@ fn an_attach_after_the_old_carrier_let_go_is_not_stopped_by_its_late_stop() {
     let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
     let owned = lease_start(&fake, &dir).unwrap();
     assert_eq!(owned.fence_gen, 0, "a fresh id has no fence: generation 0");
-    let fence = StopFence::for_job(&owned.id);
+    let fence = StopFence::for_job(&host().name, &owned.id);
     assert_eq!(fence.lock().unwrap().bump().unwrap(), 1, "the attach");
 
     let failed = stop_failed_path(&dir.join("w.job"), &owned.id);
@@ -832,4 +832,44 @@ fn a_fenced_child_whose_fence_breaks_runs_no_rm() {
 
     assert!(result.is_err(), "{result:?}");
     assert!(fake.scripts().is_empty(), "no rm without a checked fence");
+}
+
+#[test]
+fn an_attach_on_another_host_does_not_retire_this_hosts_stop() {
+    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+    let fences = dir.join("stopping");
+    let ours = StopFence::in_dir(&fences, &host().name, &id());
+    let theirs = StopFence::in_dir(&fences, "other", &id());
+    theirs.lock().unwrap().bump().unwrap();
+    fake.push(Output::ok("a1b2c3\n"));
+
+    let outcome =
+        remove_with_retry(&fake, &host(), &id(), &policy(&dir, 0), &clock, &ours).unwrap();
+
+    assert_eq!(outcome, StopOutcome::Removed(vec!["a1b2c3".into()]));
+    assert_eq!(fake.scripts().len(), 1, "the rm was sent");
+    assert_eq!(theirs.generation_unlocked().unwrap(), 1, "left alone");
+}
+
+#[test]
+fn a_fence_from_before_host_scoping_still_counts() {
+    // A carrier of an older mule owns generation 2 and is stopped by this
+    // binary, installed since: reading 0 would stand its stop down and leave
+    // the job running with nobody told.
+    let dir = scratch().join("stopping");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(id().as_str()), "2").unwrap();
+    let fence = StopFence::in_dir(&dir, "stop", &id());
+
+    assert_eq!(fence.generation_unlocked().unwrap(), 2);
+    let mut lock = fence.lock().unwrap();
+    assert_eq!(lock.generation().unwrap(), 2);
+    assert_eq!(lock.bump().unwrap(), 3, "an attach goes on from there");
+    drop(lock);
+    assert_eq!(fence.generation_unlocked().unwrap(), 3);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(id().as_str())).unwrap(),
+        "2",
+        "it may be another host's: read, never written"
+    );
 }

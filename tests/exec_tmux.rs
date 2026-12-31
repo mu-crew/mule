@@ -499,3 +499,44 @@ fn an_ordinary_exec_holds_no_locked_call_past_a_second() {
     let longest = *server.transport.longest.lock().unwrap();
     assert!(longest < JOB * 3 / 4, "a locked call ran {longest:?}");
 }
+
+#[test]
+fn a_job_killed_while_its_log_drains_is_exit_seven() {
+    if !tmux_available() {
+        return;
+    }
+    // The command is done (rc 0) and past the cap, but a child it left holds
+    // the pipeline open, so neither marker is written yet; then the session is
+    // killed. Its absence used to read as a finished log.
+    let server = Server::start(10);
+    let id: JobId = "e2000a".parse().unwrap();
+    let request = Request {
+        cmd: "printf 0123456789abcdef; (sleep 30) & exit 0",
+        cwd: None,
+        max_secs: None,
+    };
+    start(&server.transport, &server.host, id.clone(), &request).unwrap();
+    let killed = std::cell::Cell::new(false);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = finish(
+        &server.transport,
+        &server.host,
+        &id,
+        &|pause| {
+            std::thread::sleep(pause);
+            if !killed.get() && server.job_dir("e2000a").join("rc").exists() {
+                killed.set(true);
+                mule::jobs::kill(&server.transport, &server.host, &id).unwrap();
+            }
+        },
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    assert!(killed.get());
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, 7, "{err}");
+    assert!(err.contains("output incomplete"), "{err}");
+}

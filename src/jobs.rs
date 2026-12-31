@@ -78,12 +78,12 @@ const MAX_PARALLEL_HOSTS: usize = 16;
 /// `visit` every host, in parallel, and return the answers in `hosts` order.
 ///
 /// Hosts that share a control socket are visited one after another: they share
-/// one master, whose only session a parallel visit would be refused, and the
-/// ticket lock is per host name, so it does not keep them apart.
+/// one master and its ticket lock ([`crate::lock::with_host_lock`]), so
+/// visiting them in parallel would only queue threads on it.
 pub(crate) fn visit_hosts<T: Send>(hosts: &[&Host], visit: impl Fn(&Host) -> T + Sync) -> Vec<T> {
     let keys: Vec<_> = hosts
         .iter()
-        .map(|host| std::fs::canonicalize(&host.socket).unwrap_or_else(|_| host.socket.clone()))
+        .map(|host| crate::lock::resolve_socket(&host.socket))
         .collect();
     let mut masters: Vec<Vec<usize>> = Vec::new();
     for (index, key) in keys.iter().enumerate() {
@@ -230,6 +230,10 @@ fn list_host(transport: &dyn Transport, host: &Host, all: bool) -> Result<(Vec<R
 /// BSD awk (macOS) refuses a `-v` value holding a newline (`awk: newline in
 /// string`), so with two live jobs on a macOS host every `ls` failed.
 /// `ENVIRON` is POSIX and takes the value as it is.
+///
+/// The clock is read before the mtimes, so a job made in between is newer
+/// than `now`, as is one whose clock was ahead. Its age is 0, like its
+/// runtime: a negative one failed to parse, and took every other row with it.
 fn list_script(host: &Host, all: bool) -> String {
     format!(
         "{prelude}mule_socket={socket}; root={JOBS_ROOT}; \
@@ -308,7 +312,7 @@ fn list_script(host: &Host, all: bool) -> String {
                    bad = \"no cmd: claimed by its key but not started\"; \
                  if (bad == \"\" && rc == \"\" && (id in pending)) \
                    bad = \"pending: the dispatch did not complete\"; \
-                 age = now - dir_mtime[id]; \
+                 age = now - dir_mtime[id]; if (age < 0) age = 0; \
                  if (window && age >= window && rc != \"\" && rc + 0 <= {max_exit_code} && bad == \"\") {{ \
                    hidden++; continue; \
                  }} \
@@ -528,10 +532,10 @@ pub fn kill(transport: &dyn Transport, host: &Host, id: &JobId) -> Result<i32> {
     // kill-session's failure hide that no-op. Cancel watch-{id} too, or a
     // capped job's sleeper lives until max_secs and can overwrite rc with 124.
     let script = format!(
-        "d={dir}; [ -f $d/rc ] || echo 137 > $d/rc; \
+        "d={dir}; [ -f \"$d\"/rc ] || echo 137 > \"$d\"/rc; \
          tmux -L {socket} kill-session -t mule-{id} 2>/dev/null; \
          tmux -L {socket} kill-session -t watch-{id} 2>/dev/null; \
-         cat $d/rc",
+         cat \"$d\"/rc",
         socket = host.tmux_socket
     );
     let output = transport.run(host, &script)?;

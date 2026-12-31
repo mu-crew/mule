@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::config::Host;
+
 /// How often a waiter re-checks whether its ticket is being served.
 ///
 /// This is added to *every* handoff, so it is a direct tax on the whole queue,
@@ -79,6 +81,57 @@ pub fn lock_path(host: &str) -> PathBuf {
 /// Run `f` while holding the fair lock for `host`.
 pub fn with_lock<T>(host: &str, f: impl FnOnce() -> T) -> Result<T> {
     with_lock_at(&lock_path(host), f)
+}
+
+/// Run `f` while holding everything that serialises `host`'s session channel:
+/// the ticket lock of its name, then that of its control socket.
+///
+/// The socket is the resource: two host entries that name one share a master
+/// and its one session, and under a lock per name alone both ran at once. The
+/// name's lock stays because an older mule takes only that one, and the two
+/// must still exclude each other while a long-lived old process runs. Always
+/// name before socket, so two callers can never hold one each and wait. FIFO
+/// holds per name, and between names for the callers at the head of theirs.
+pub fn with_host_lock<T>(host: &Host, f: impl FnOnce() -> T) -> Result<T> {
+    with_lock(&host.name, || match socket_lock_path(&host.socket) {
+        Some(path) => with_lock_at(&path, f),
+        None => Ok(f()),
+    })?
+}
+
+/// The ticket lock of one control socket, `sockets/<hash>.lock`: hashed,
+/// because a path is not a file name. `None` for the empty path, which names
+/// no socket and so nothing two hosts could share.
+pub fn socket_lock_path(socket: &Path) -> Option<PathBuf> {
+    if socket.as_os_str().is_empty() {
+        return None;
+    }
+    let hash = crate::forward::fnv1a(resolve_socket(socket).as_os_str().as_encoded_bytes());
+    Some(
+        state_dir()
+            .join("sockets")
+            .join(format!("{hash:016x}.lock")),
+    )
+}
+
+/// The one name of a control socket, however its config entry spells it.
+pub(crate) fn resolve_socket(socket: &Path) -> PathBuf {
+    fs::canonicalize(socket).unwrap_or_else(|_| resolve_parent(socket))
+}
+
+/// `path` with its directory made canonical and its last component as it is:
+/// one name for a socket that need not exist, whatever `..`, `.` or symlinked
+/// directory led to it. A directory that does not exist either is resolved as
+/// far as it does, so removing it does not change the answer.
+pub(crate) fn resolve_parent(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .skip(1)
+        .find_map(|dir| {
+            let rest = path.strip_prefix(dir).ok()?;
+            Some(fs::canonicalize(dir).ok()?.join(rest))
+        })
+        .unwrap_or(path)
 }
 
 /// [`with_lock`] on an explicit lock directory.

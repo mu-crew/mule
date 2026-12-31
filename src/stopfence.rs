@@ -1,4 +1,4 @@
-//! The stop fence: one generation number per job id, in mule's LOCAL state.
+//! The stop fence: one generation number per job, in mule's LOCAL state.
 //!
 //! A lease's signal path hands the stop to a detached `mule rm --retry-for`,
 //! which may outlive the pane by minutes while it waits for a master. If mu
@@ -26,6 +26,10 @@
 //! generation an attach had just bumped to, and its child then matched and
 //! killed the reattached job; and a read error there dropped `--fence-gen`
 //! altogether, arming an unfenced stop that no bump could cancel.
+//!
+//! A job is a host and an id. An id alone is 24 bits drawn on each host, and
+//! one fence per id let an attach on host B retire the pending stop of host
+//! A's job of the same id, which then ran on with nobody told.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -40,12 +44,17 @@ use crate::wrapper::JobId;
 #[derive(Debug, Clone)]
 pub struct StopFence {
     path: PathBuf,
+    /// Where a mule before host-scoped fences kept this id's generation, read
+    /// while `path` has none. A carrier outlives an upgrade: the stop it
+    /// spawns is then this binary, told a generation the old one bumped to,
+    /// and reading 0 instead would stand it down with the job still running.
+    legacy: Option<PathBuf>,
 }
 
 impl StopFence {
-    /// `<state_dir>/stopping/<id>`.
-    pub fn for_job(id: &JobId) -> Self {
-        Self::in_dir(&Self::dir(), id)
+    /// `<state_dir>/stopping/<host>.<id>`.
+    pub fn for_job(host: &str, id: &JobId) -> Self {
+        Self::in_dir(&Self::dir(), host, id)
     }
 
     /// `<state_dir>/stopping`: where every fence lives.
@@ -53,17 +62,29 @@ impl StopFence {
         crate::lock::state_dir().join("stopping")
     }
 
-    /// `id`'s fence under `dir`, so a caller that picks the id itself (the
-    /// lease) can be pointed at a test directory.
-    pub fn in_dir(dir: &Path, id: &JobId) -> Self {
-        Self::at(dir.join(id.as_str()))
+    /// The fence of `id` on `host` under `dir`, so a caller that picks the id
+    /// itself (the lease) can be pointed at a test directory.
+    ///
+    /// `host` is the configured name, which `--host` hands the stop child too.
+    /// Not the control socket: how that resolves can change while the master
+    /// is down, which is just when a stop child waits. The id has a fixed
+    /// width, so `<host>.<id>` splits one way only, and it is never the bare
+    /// `<id>` of an older mule.
+    pub fn in_dir(dir: &Path, host: &str, id: &JobId) -> Self {
+        Self {
+            path: dir.join(format!("{host}.{id}")),
+            legacy: Some(dir.join(id.as_str())),
+        }
     }
 
     /// A fence at an explicit path, so a test can hold or bump the fence of a
     /// child it drives without mutating the environment of a threaded binary.
     #[doc(hidden)]
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            legacy: None,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -92,12 +113,8 @@ impl StopFence {
     /// Safe to read unlocked because a bump only ever lengthens or rewrites
     /// the digits in place (see [`FenceLock::bump`]).
     pub fn generation_unlocked(&self) -> Result<u64> {
-        match File::open(&self.path) {
-            Ok(mut file) => read_generation(&mut file, &self.path),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error)
-                .with_context(|| format!("cannot read stop fence {}", self.path.display())),
-        }
+        let own = read_fence_at(&self.path)?;
+        settle_generation(own, self.legacy.as_deref())
     }
 
     fn flock(&self, wait: bool) -> Result<Option<FenceLock>> {
@@ -116,6 +133,7 @@ impl StopFence {
         Ok(taken.then(|| FenceLock {
             file,
             path: self.path.clone(),
+            legacy: self.legacy.clone(),
         }))
     }
 }
@@ -125,11 +143,13 @@ impl StopFence {
 pub struct FenceLock {
     file: File,
     path: PathBuf,
+    legacy: Option<PathBuf>,
 }
 
 impl FenceLock {
     pub fn generation(&mut self) -> Result<u64> {
-        read_generation(&mut self.file, &self.path)
+        let own = read_generation(&mut self.file, &self.path)?;
+        settle_generation(own, self.legacy.as_deref())
     }
 
     /// Advance the generation and return the new one.
@@ -162,7 +182,30 @@ impl FenceLock {
     }
 }
 
-fn read_generation(file: &mut File, path: &Path) -> Result<u64> {
+/// The fence's own generation, else the one an older mule left for the id,
+/// else 0.
+fn settle_generation(own: Option<u64>, legacy: Option<&Path>) -> Result<u64> {
+    match (own, legacy) {
+        (Some(generation), _) => Ok(generation),
+        (None, Some(legacy)) => Ok(read_fence_at(legacy)?.unwrap_or(0)),
+        (None, None) => Ok(0),
+    }
+}
+
+/// [`read_generation`] of the file at `path`; a missing file has none.
+fn read_fence_at(path: &Path) -> Result<Option<u64>> {
+    match File::open(path) {
+        Ok(mut file) => read_generation(&mut file, path),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("cannot read stop fence {}", path.display()))
+        }
+    }
+}
+
+/// The generation in `file`: `None` when it is empty, as a fence only ever
+/// locked is.
+fn read_generation(file: &mut File, path: &Path) -> Result<Option<u64>> {
     let mut text = String::new();
     // Read from the start whatever the cursor: a held lock reads, bumps
     // (positioned writes), and may read again.
@@ -172,8 +215,9 @@ fn read_generation(file: &mut File, path: &Path) -> Result<u64> {
         .with_context(|| format!("cannot read stop fence {}", path.display()))?;
     let text = text.trim();
     if text.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
     text.parse()
+        .map(Some)
         .with_context(|| format!("invalid stop fence {}: {text:?}", path.display()))
 }

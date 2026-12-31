@@ -221,7 +221,7 @@ fn locked_with_recovery<T: Transport + ?Sized>(
     let deadline = Instant::now() + budget;
     let mut backoff = FIRST_BACKOFF;
     loop {
-        let result = crate::lock::with_lock(&host.name, &mut attempt)?;
+        let result = crate::lock::with_host_lock(host, &mut attempt)?;
         let refused = matches!(
             result
                 .as_ref()
@@ -378,13 +378,19 @@ impl Transport for Ssh {
     fn run_with_stdin_unlocked(&self, host: &Host, script: &str, feed: &Feed) -> Result<Output> {
         use std::os::unix::process::CommandExt;
         let log = SshLog::create()?;
+        // The same ssh as every other call, not whatever PATH names by now.
+        let ssh = crate::helper::SSH
+            .path()
+            .with_context(|| format!("spawning ssh for host {}", host.name))?;
         // Under a watchdog that outlives this process: see [`WATCHDOG`].
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::helper::SH
+            .command()
+            .with_context(|| format!("spawning ssh for host {}", host.name))?;
         cmd.arg("-c")
             .arg(WATCHDOG)
             .arg("mule-watchdog")
             .arg((feed.kill_after + WATCHDOG_SLACK).as_secs().to_string())
-            .arg("ssh")
+            .arg(ssh)
             .arg("-E")
             .arg(&log.0)
             .args(run_args(host, script))
