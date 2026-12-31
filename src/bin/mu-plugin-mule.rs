@@ -280,8 +280,9 @@ fn run_mule(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    // Killing an orphan can reparent its own children to PID 1.
-    while !tracked.is_empty() {
+    // Killing an orphan can reparent its own children to PID 1; bound the reap loop.
+    let orphan_deadline = Instant::now() + Duration::from_secs(2);
+    while !tracked.is_empty() && Instant::now() < orphan_deadline {
         let mut found_orphan = false;
         for (pid, parent) in process_table() {
             if parent == 1 && tracked.contains(&pid) {

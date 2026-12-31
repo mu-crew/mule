@@ -344,13 +344,19 @@ function lex(command: string): Lexed {
 		}
 	};
 	const commands: string[][] = [[]];
-	// Each unquoted opening brace tracks expansion markers in its own word.
+	// Each unquoted opening brace tracks `..` range markers; comma brace
+	// expansion can still fire in bash even after an earlier `}` in the same word
+	// (e.g. `{x}y,-delete}`), so track any `{` followed by `,` then `}` in a word.
 	const braces: boolean[] = [];
+	let seenOpenBrace = false;
+	let seenCommaAfterOpenBrace = false;
 	let word: string | undefined;
 	const end = () => {
 		if (word !== undefined) commands.at(-1)!.push(word);
 		word = undefined;
 		braces.length = 0;
+		seenOpenBrace = false;
+		seenCommaAfterOpenBrace = false;
 	};
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
@@ -359,6 +365,8 @@ function lex(command: string): Lexed {
 			while (i + 1 < command.length && command[i + 1] !== "\n") i++;
 		} else if (ch === "$" && nextChar(i + 1) === "'") {
 			return { refused: "ANSI-C quoting" };
+		} else if (ch === "$" && nextChar(i + 1) === '"') {
+			return { refused: "locale quoting" };
 		} else if (ch === "'") {
 			const close = command.indexOf("'", i + 1);
 			if (close < 0) return { refused: "an unterminated quote" };
@@ -410,9 +418,16 @@ function lex(command: string): Lexed {
 		} else if (/[ \t]/.test(ch)) {
 			end();
 		} else {
-			if (ch === "{") braces.push(false);
-			else if (ch === "}" && braces.pop()) return { refused: "brace expansion" };
-			else if (braces.length && (ch === "," || (ch === "." && nextChar(i + 1) === "."))) {
+			if (ch === "{") {
+				seenOpenBrace = true;
+				braces.push(false);
+			} else if (ch === "}") {
+				const popped = braces.pop();
+				if (seenCommaAfterOpenBrace || popped) return { refused: "brace expansion" };
+			} else if (ch === "," && seenOpenBrace) {
+				seenCommaAfterOpenBrace = true;
+				if (braces.length) braces[braces.length - 1] = true;
+			} else if (braces.length && ch === "." && nextChar(i + 1) === ".") {
 				braces[braces.length - 1] = true;
 			}
 			word = (word ?? "") + ch;

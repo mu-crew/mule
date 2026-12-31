@@ -239,6 +239,9 @@ test("read-only bash refuses shell expansions it cannot classify", () => {
 	for (const [command, why] of [
 		["echo {one,two}", /brace expansion/],
 		["echo file{1..3}", /brace expansion/],
+		["find victim -not -name {x}y,-delete}", /brace expansion/],
+		['find victim $"-delete"', /locale quoting/],
+		['sort $"-o" victim input', /locale quoting/],
 		["echo ${x:-fallback}", /parameter expansion/],
 		["echo ${x:- #}; echo done", /parameter expansion/],
 		['echo "${x:-fallback}"', /parameter expansion/],
@@ -249,6 +252,7 @@ test("read-only bash refuses shell expansions it cannot classify", () => {
 	for (const command of [
 		'echo ${HOME} "${USER}"',
 		"echo $\\\n{HO\\\nME}",
+		"git diff HEAD@{2}..HEAD@{1}",
 		"echo '{a,b}' '{1..2}' '${x:-fallback}'",
 		'echo "{a,b}" {","} \\{a,b}',
 		"{ echo ok; }",
