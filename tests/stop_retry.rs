@@ -307,39 +307,52 @@ fn a_master_back_only_after_an_overslept_poll_gets_no_rm() {
 }
 
 #[test]
-fn an_rm_that_always_fails_records_its_first_stderr_line() {
-    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
-    let fence = fence_at(&dir, 0);
-    let policy = policy(&dir, 0);
-    for _ in 0..64 {
-        fake.push(rm_failed(
-            "state dir /x could not be removed (kept)\nsecond line, never shown",
-        ));
+fn an_rm_that_always_fails_records_a_short_first_stderr_line() {
+    let long = "ü".repeat(1000);
+    for reason in [
+        "state dir /x could not be removed (kept)\nsecond line, never shown",
+        long.as_str(),
+    ] {
+        let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
+        let fence = fence_at(&dir, 0);
+        let policy = policy(&dir, 0);
+        for _ in 0..64 {
+            fake.push(rm_failed(reason));
+        }
+
+        let outcome = remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
+
+        assert!(matches!(outcome, StopOutcome::GaveUp { code: 1, .. }));
+        let bytes = std::fs::read(policy.failed_file.as_ref().unwrap()).unwrap();
+        // One line of at most 512 bytes, plus its newline.
+        assert!(bytes.len() <= RECORD_MAX_BYTES + 1, "{}", bytes.len());
+        let line = String::from_utf8(bytes).expect("valid UTF-8");
+        assert!(line.starts_with("a1b2c3 "), "{line}");
+        assert_eq!(line.lines().count(), 1);
+        // 0600: the record sits beside a job file in a world-writable /tmp.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(policy.failed_file.as_ref().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        if reason == long {
+            continue; // cut short, its tail with it
+        }
+
+        assert!(
+            line.contains(
+                "not stopped: rm failed on stop: state dir /x could not be removed (kept) ("
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("second line"), "{line}");
+        let n = fake.scripts().len();
+        assert!(
+            line.contains(&format!("gave up after {n} attempts, 600s;")),
+            "{line}"
+        );
     }
-
-    let outcome = remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
-
-    let line = record(&policy).unwrap();
-    assert!(line.starts_with("a1b2c3 "), "{line}");
-    assert!(
-        line.contains("not stopped: rm failed on stop: state dir /x could not be removed (kept) ("),
-        "{line}"
-    );
-    assert!(!line.contains("second line"), "{line}");
-    assert_eq!(line.lines().count(), 1);
-    let n = fake.scripts().len();
-    assert!(
-        line.contains(&format!("gave up after {n} attempts, 600s;")),
-        "{line}"
-    );
-    assert!(matches!(outcome, StopOutcome::GaveUp { code: 1, .. }));
-    // 0600: the record sits beside a job file in a world-writable /tmp.
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(policy.failed_file.as_ref().unwrap())
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// A transport whose one `rm` takes longer than the whole deadline: the
@@ -404,24 +417,6 @@ fn a_long_multibyte_reason_is_cut_to_512_bytes_on_a_char_boundary_keeping_the_id
         line.len() > RECORD_MAX_BYTES - 2,
         "cut no shorter than needed"
     );
-}
-
-#[test]
-fn a_long_reason_through_the_loop_still_writes_a_valid_short_record() {
-    let (dir, fake, clock) = (scratch(), Fake::new(), VClock::default());
-    let fence = fence_at(&dir, 0);
-    let policy = policy(&dir, 0);
-    for _ in 0..64 {
-        fake.push(rm_failed(&"ü".repeat(1000)));
-    }
-
-    remove_with_retry(&fake, &host(), &id(), &policy, &clock, &fence).unwrap();
-
-    let bytes = std::fs::read(policy.failed_file.as_ref().unwrap()).unwrap();
-    // One line of at most 512 bytes, plus its newline.
-    assert!(bytes.len() <= RECORD_MAX_BYTES + 1, "{}", bytes.len());
-    let text = String::from_utf8(bytes).expect("valid UTF-8");
-    assert!(text.starts_with("a1b2c3 "));
 }
 
 #[test]
@@ -577,6 +572,8 @@ fn success_removes_its_own_record_and_leaves_another_jobs() {
     let fence = fence_at(&dir, 0);
     let policy = policy(&dir, 0);
     let ours = policy.failed_file.clone().unwrap();
+    // Spelled out, not built by the function under test.
+    assert_eq!(ours, dir.join("w.job.a1b2c3.stop-failed"));
     let other: JobId = "ffff00".parse().unwrap();
     let theirs = stop_failed_path(&dir.join("w.job"), &other);
     write_line_file(&ours, "a1b2c3 on stop not stopped: an earlier child").unwrap();
@@ -590,14 +587,6 @@ fn success_removes_its_own_record_and_leaves_another_jobs() {
         std::fs::read_to_string(&theirs).unwrap(),
         "ffff00 on stop not stopped: a newer job\n",
         "another job's record under the same name is untouched"
-    );
-}
-
-#[test]
-fn the_record_path_names_the_job_beside_the_job_file() {
-    assert_eq!(
-        stop_failed_path(Path::new("/tmp/w1.job"), &id()),
-        Path::new("/tmp/w1.job.a1b2c3.stop-failed")
     );
 }
 

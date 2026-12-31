@@ -2,7 +2,8 @@
 //! protocol v1). `mule` itself is replaced by a shell shim that runs the
 //! remote script on THIS machine, so the git worktree, status and fetch paths
 //! run real git against real directories; only ssh is absent. The last test
-//! registers the built plugin with a real `mu3` binary when one is present.
+//! registers the built plugin with a real `mu3` binary: the one
+//! `MULE_TEST_MU3=<path>` names, which must then work, or one on `PATH`.
 
 mod common;
 
@@ -892,13 +893,15 @@ fn link_fetch_pins_the_remote_commit_under_the_target_ref() {
 
 #[test]
 fn the_real_mu3_registers_the_plugin() {
-    let mu3 = std::env::var_os("MULE_TEST_MU3")
-        .map(PathBuf::from)
-        .or_else(|| common::local::path_executable("mu3"));
-    let Some(mu3) = mu3 else {
+    let asked = std::env::var_os("MULE_TEST_MU3").map(PathBuf::from);
+    let strict = asked.is_some();
+    let Some(mu3) = asked.or_else(|| common::local::path_executable("mu3")) else {
         eprintln!("skipping: mu3 is not on PATH and MULE_TEST_MU3 is unset");
         return;
     };
+    // Asked for by MULE_TEST_MU3, so from here on nothing is a reason to skip.
+    let mu3 =
+        std::fs::canonicalize(&mu3).unwrap_or_else(|e| panic!("mu3 at {}: {e}", mu3.display()));
     let fx = Fx::new();
     let db = fx.root.join("mu3.db");
     let out = Command::new(&mu3)
@@ -907,15 +910,21 @@ fn the_real_mu3_registers_the_plugin() {
         .arg("--")
         .arg(PLUGIN)
         .output()
-        .unwrap();
+        .unwrap_or_else(|e| panic!("mu3 at {}: {e}", mu3.display()));
     let text = String::from_utf8_lossy(&out.stdout);
     let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
-    if v["error"]["code"] == "PLUGIN_UNSAFE" {
-        // mu3 refuses a plugin below a group/world-writable or foreign-owned
-        // directory: a property of where this checkout lives, not of the plugin.
+    // mu3 refuses a plugin below a group/world-writable or foreign-owned
+    // directory: a property of where this checkout lives, not of the plugin.
+    let is_unsafe = v["error"]["code"] == "PLUGIN_UNSAFE";
+    if is_unsafe && !strict {
         eprintln!("skipping: {}", v["error"]["message"]);
         return;
     }
+    assert!(
+        !is_unsafe,
+        "build under a directory only you can write (CARGO_TARGET_DIR): {}",
+        v["error"]["message"]
+    );
     assert_eq!(v["ok"], true, "{text}");
     assert_eq!(out.status.code(), Some(0));
     let plugin = &v["data"]["plugin"];

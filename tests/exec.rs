@@ -14,7 +14,7 @@ use common::local::isolate_state;
 
 use mule::config::{Config, Host};
 use mule::errors::{EXIT_TRUNCATED, MuleError};
-use mule::exec::{Request, finish, finish_coded, next_interval, start};
+use mule::exec::{Request, finish, finish_coded, start};
 use mule::transport::{Fake, Output};
 use mule::wrapper::{JobId, Token};
 
@@ -202,8 +202,11 @@ fn polling_starts_at_100ms_and_never_exceeds_one_second() {
     .unwrap();
 
     let pauses = pauses.into_inner();
-    assert_eq!(pauses.first(), Some(&Duration::from_millis(100)));
-    assert!(pauses.len() > 6);
+    assert_eq!(
+        pauses[..7],
+        [100, 200, 400, 800, 1000, 1000, 1000].map(Duration::from_millis),
+        "doubles from 100ms to the cap"
+    );
     assert!(
         pauses.iter().all(|p| *p <= Duration::from_secs(1)),
         "{pauses:?}"
@@ -212,21 +215,6 @@ fn polling_starts_at_100ms_and_never_exceeds_one_second() {
         pauses.last(),
         Some(&Duration::from_secs(1)),
         "settles at the cap, not the 5s detached-job backoff"
-    );
-    assert!(pauses.windows(2).all(|w| w[0] <= w[1]));
-}
-
-#[test]
-fn the_interval_doubles_to_a_one_second_cap() {
-    let mut interval = Duration::from_millis(100);
-    let mut seen = vec![interval];
-    for _ in 0..6 {
-        interval = next_interval(interval);
-        seen.push(interval);
-    }
-    assert_eq!(
-        seen,
-        [100, 200, 400, 800, 1000, 1000, 1000].map(Duration::from_millis)
     );
 }
 

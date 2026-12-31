@@ -187,11 +187,13 @@ fn hold_the_session(sshd: &Sshd) -> (Child, PathBuf) {
 /// a second.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
-/// The oracle every case here rests on: it must see a held session.
 #[test]
-fn the_session_probe_sees_a_held_session() {
+fn ops_round_trip_on_a_capped_host_and_leave_the_session_free() {
     require_sshd!();
-    let (sshd, _master, _config) = setup();
+    let (sshd, _master, config) = setup();
+
+    // The oracle every case here rests on: it must see a held session, and a
+    // freed one.
     let (mut holder, release) = hold_the_session(&sshd);
     let held = session_free(&sshd);
     // Let the holder's command end, and wait for its ssh to exit: that is the
@@ -209,12 +211,7 @@ fn the_session_probe_sees_a_held_session() {
     }
     assert!(!held, "the probe reported a held session free");
     session_frees_within(&sshd, WATCHDOG);
-}
 
-#[test]
-fn ops_round_trip_on_a_capped_host_and_leave_the_session_free() {
-    require_sshd!();
-    let (sshd, _master, config) = setup();
     let mut s = serve(&sshd, &config);
     let path = sshd.dir.join("w.bin");
     let data: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();

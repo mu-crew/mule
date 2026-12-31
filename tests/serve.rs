@@ -1130,10 +1130,69 @@ fn caller_eof_mid_op_cancels_it_and_exits() {
 // ---------------------------------------------------------- the binary
 
 fn spawn_binary(shim: &ShimHost) -> std::process::Child {
+    // Held for the fork alone, so never across a pipe or a wait.
+    let _gate = common::local::SPAWN_GATE.read().unwrap();
     shim.command(&["serve", "--stdio"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap()
+}
+
+/// [`spawn_binary`], with the tools in `tools` ahead of the host's own.
+fn spawn_binary_with(shim: &ShimHost, tools: Option<&std::path::Path>) -> std::process::Child {
+    // Held for the fork alone, so never across a pipe or a wait.
+    let _gate = common::local::SPAWN_GATE.read().unwrap();
+    shim.command(&["serve", "--stdio"])
+        .env("PATH", shim.path_env(tools))
+        // As long as an op may have: a cancel gets there first.
+        .env(
+            mule::serve::TEST_OP_SECS_ENV,
+            mule::serve::TEST_OP_SECS_MAX.to_string(),
+        )
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Tools that hold a write and tell how its batch ended.
+///
+/// `mv`, for a destination with `gated` in its name, records its own pid and
+/// its parent's in `<gate>/entered`, then waits for `<gate>/go`: the write is
+/// held between its payload's arrival and its commit for as long as its
+/// deadline allows. `rm`, which a batch runs on its spool dir last, first
+/// lists that dir in `<gate>/spool`: `cx.0` there marks the op as cancelled,
+/// `to.0` as timed out.
+fn gated_mv_dir(tag: &str, gate: &std::path::Path) -> std::path::PathBuf {
+    let dir = tool_dir(
+        tag,
+        "mv",
+        &format!(
+            "case \"$*\" in *gated*)\n\
+               echo $$ $PPID > '{gate}/entered.tmp'; {mv} '{gate}/entered.tmp' '{gate}/entered'\n\
+               i=0; while [ ! -e '{gate}/go' ]; do\n\
+                 i=$((i + 1)); [ $i -lt 600 ] || exit 1; sleep 0.05\n\
+               done;; esac\n\
+             exec {mv} \"$@\"",
+            gate = gate.display(),
+            mv = real("mv")
+        ),
+    );
+    common::local::write_exec(
+        dir.join("rm"),
+        format!(
+            "#!/bin/sh\n\
+             for a; do if [ -d \"$a\" ]; then ls \"$a\" > '{gate}/spool.tmp'\n\
+               {mv} '{gate}/spool.tmp' '{gate}/spool'; fi; done\n\
+             exec {rm} \"$@\"\n",
+            gate = gate.display(),
+            mv = real("mv"),
+            rm = real("rm")
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.join("rm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
 }
 
 fn no_process_matching(literal: &str) -> bool {
@@ -1165,17 +1224,33 @@ fn the_binary_answers_ops_and_a_sigkilled_caller_leaves_nothing_running() {
         return;
     }
     let shim = ShimHost::new("serve-bin");
-    let ready = shim.dir.join("ready");
     let file = shim.dir.join("hello");
     std::fs::write(&file, "hi\n").unwrap();
-    let mut child = shim
-        .command(&["serve", "--stdio"])
-        .env("PATH", shim.path_env(Some(&stuck_mv_dir("bin-mv", &ready))))
-        .stdin(Stdio::piped())
-        .spawn()
+    let gate = scratch("bin-gate");
+    let [entered, go, spool] = ["entered", "go", "spool"].map(|name| gate.join(name));
+    let tools = gated_mv_dir("bin-mv", &gate);
+    let start = || {
+        let mut child = spawn_binary_with(&shim, Some(&tools));
+        let w = child.stdin.take().unwrap();
+        let r = BufReader::new(child.stdout.take().unwrap());
+        (child, w, r)
+    };
+    // Send a write to a fresh `gated` target, and return once it is held just
+    // before its commit. The name is unique, so pgrep finds only that `mv`.
+    let write = |w: &mut std::process::ChildStdin| {
+        let path = shim.dir.join(format!("gated-{}", uniq("kill")));
+        let data = B64.encode(b"x");
+        writeln!(
+            w,
+            "{}",
+            json!({"op":"write","id":2,"path":path,"data_b64":data})
+        )
         .unwrap();
-    let mut w = child.stdin.take().unwrap();
-    let mut r = BufReader::new(child.stdout.take().unwrap());
+        wait_until("the write to reach its commit", 20, || entered.exists());
+        path
+    };
+
+    let (mut child, mut w, mut r) = start();
     writeln!(w, "{}", json!({"op":"read","id":1,"path":file})).unwrap();
     let v = reply(&mut r);
     assert_eq!(
@@ -1183,29 +1258,45 @@ fn the_binary_answers_ops_and_a_sigkilled_caller_leaves_nothing_running() {
         b"hi\n",
         "{v}"
     );
-
-    // A unique marker, so pgrep finds only this test's op: the slow `mv`
-    // has it in its argv.
-    let marker = shim.dir.join(format!("late-slow-{}", uniq("kill")));
-    let data = B64.encode(b"x");
-    writeln!(
-        w,
-        "{}",
-        json!({"op":"write","id":2,"path":marker,"data_b64":data})
-    )
-    .unwrap();
-    wait_until("the write to enter mv", 10, || ready.exists());
-    child.kill().unwrap();
+    // Let go, a held write commits: what the kill below prevents is real.
+    let target = write(&mut w);
+    std::fs::write(&go, "").unwrap();
+    let v = reply(&mut r);
+    assert_eq!(v["rc"], 0, "{v}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"x");
+    drop(w);
     child.wait().unwrap();
-    let pattern = marker.display().to_string();
-    wait_until("the dead caller's op to be killed", 3, || {
-        no_process_matching(&pattern)
-    });
-    std::thread::sleep(Duration::from_millis(1000));
+
+    // Held, the write cannot win a race against the kill. Its own deadline
+    // can, on a machine slow enough, and then that run says nothing about the
+    // caller's end; a serve that never cancels loses every one of them.
+    let mut ends = Vec::new();
+    while ends.len() < 3 && !ends.iter().any(|end: &String| end.contains("cx.0")) {
+        for stale in [&entered, &go, &spool] {
+            let _ = std::fs::remove_file(stale);
+        }
+        let (mut child, mut w, _r) = start();
+        let target = write(&mut w);
+        let pids = std::fs::read_to_string(&entered).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let pattern = target.display().to_string();
+        wait_until("the dead caller's op to be killed", 15, || {
+            no_process_matching(&pattern) && !pids.split_whitespace().any(pid_alive)
+        });
+        std::fs::write(&go, "").unwrap();
+        assert!(
+            !target.exists(),
+            "a SIGKILLed caller's op ran to completion"
+        );
+        wait_until("the batch to end", 15, || spool.exists());
+        ends.push(std::fs::read_to_string(&spool).unwrap());
+    }
     assert!(
-        !marker.exists(),
-        "a SIGKILLed caller's op ran to completion"
+        ends.last().unwrap().contains("cx.0"),
+        "the caller's end did not cancel its op: {ends:?}"
     );
+    let _ = std::fs::remove_dir_all(gate);
 }
 
 #[test]
@@ -1277,7 +1368,7 @@ fn path_dash_setsid() -> Option<(String, &'static str)> {
     let dir = std::path::PathBuf::from(path_without("sh"));
     std::os::unix::fs::symlink(dash, dir.join("sh")).unwrap();
     let setsid = dir.join("setsid");
-    std::fs::write(
+    common::local::write_exec(
         &setsid,
         "#!/usr/bin/env perl\nuse POSIX; POSIX::setsid() or die \"setsid: $!\"; exec @ARGV or die;\n",
     )
@@ -1366,7 +1457,7 @@ fn the_binary_serves_a_host_whose_login_shell_is_zsh() {
         &format!("{path}exec {} -c \"$last\"", t.login.unwrap()),
     );
     assert!(body.contains(t.login.unwrap()), "the shim changed shape");
-    std::fs::write(&ssh, body).unwrap();
+    common::local::write_exec(&ssh, body).unwrap();
     let file = shim.dir.join("ok");
     std::fs::write(&file, "OK").unwrap();
     let mut child = spawn_binary(&shim);
@@ -1753,7 +1844,7 @@ fn stalled_shim(tag: &str) -> (ShimHost, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let shim = ShimHost::new(tag);
     let pidfile = shim.dir.join("session.pid");
-    std::fs::write(
+    common::local::write_exec(
         shim.dir.join("ssh"),
         format!(
             "#!/bin/sh\n\

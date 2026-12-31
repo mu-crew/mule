@@ -5,7 +5,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::local::{SPAWN_GATE, scratch, write_exec};
+use common::local::{SPAWN_GATE, copy_exec, scratch, write_exec};
 
 struct Install(PathBuf);
 
@@ -13,7 +13,9 @@ impl Install {
     fn new() -> Self {
         let root = scratch("init").canonicalize().unwrap();
         fs::create_dir(root.join("bin")).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_mule"), root.join("bin/mule")).unwrap();
+        // A copy, not a link: `init` resolves its own path and looks for the
+        // companions beside it, so a link would find Cargo's.
+        copy_exec(env!("CARGO_BIN_EXE_mule"), root.join("bin/mule")).unwrap();
         Self(root)
     }
 
@@ -347,12 +349,12 @@ fn foreign_owned_plugin_recovery_copies_both_companions() {
     let h = Install::new();
     h.fake_mu();
     h.fake_mu3();
-    fs::copy(
+    copy_exec(
         env!("CARGO_BIN_EXE_mu-plugin-mule"),
         h.0.join("bin/mu-plugin-mule"),
     )
     .unwrap();
-    fs::copy(
+    copy_exec(
         env!("CARGO_BIN_EXE_mu3-plugin-mule"),
         h.0.join("bin/mu3-plugin-mule"),
     )

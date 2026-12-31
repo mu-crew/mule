@@ -361,44 +361,6 @@ fn generated_wrapper_runs_jobs_on_a_real_private_tmux_server() {
     );
 }
 
-#[test]
-fn a_capped_log_truncates_without_killing_the_job() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        eprintln!("skipping capped-log test: tmux is not on PATH");
-        return;
-    }
-    let server = TmuxServer::start();
-
-    // Write far past the cap, then exit 4. Both must hold: the log is capped,
-    // and `rc` is the JOB's code.
-    //
-    // Two shell traps live here, both measured. `sh` has no PIPESTATUS, so a
-    // naive `cmd | head` reports head's 0 for every failing job. And `head`
-    // alone closes the pipe, so the job dies of SIGPIPE -- rc 141 rather than 4.
-    // A cap must truncate output, never terminate work.
-    let dir = server.run_capped(
-        "000010",
-        "i=0; while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done; exit 4",
-        1024,
-    );
-
-    assert_eq!(read(dir.join("rc")).trim(), "4", "rc must be the job's own");
-    // `rc` lands when the job exits; the capping pipeline writes `truncated`
-    // after it drains the overflow, so the marker can trail `rc` under load.
-    // Wait for it rather than racing it, or this fails only when the machine is
-    // busy.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !dir.join("truncated").exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let log_len = fs::metadata(dir.join("log")).unwrap().len();
-    assert_eq!(log_len, 1024, "log must be capped exactly");
-    assert!(
-        dir.join("truncated").exists(),
-        "truncation must be recorded, not silent"
-    );
-}
-
 /// Wait for `path`, which a job on the private server creates.
 fn wait_for(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);

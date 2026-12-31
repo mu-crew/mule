@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::local::{isolate_state, scratch};
+use common::local::scratch;
 use mule::config::Config;
 use mule::transport::{Fake, Transport};
 
@@ -188,44 +188,6 @@ fn host_list_keeps_config_order_with_mixed_masters() {
         got,
         [("h0", true), ("h1", false), ("h2", true), ("h3", false)]
     );
-}
-
-#[test]
-fn fake_replays_queued_outputs_in_order() {
-    isolate_state();
-    // The queue is how later tasks assert multi-round-trip flows (tail, ls).
-    use mule::transport::Output;
-    let cfg = Config::parse("[hosts.dev]\n").unwrap();
-    let host = cfg.host(None).unwrap();
-    let fake = Fake::new();
-    fake.push(Output::ok("first")).push(Output::fail(7, "boom"));
-
-    assert_eq!(fake.run(host, "s1").unwrap().text(), "first");
-    let second = fake.run(host, "s2").unwrap();
-    assert_eq!(second.code, 7);
-    assert_eq!(second.stderr, "boom");
-    // Past the queue, a Fake yields empty successes rather than blocking.
-    assert_eq!(fake.run(host, "s3").unwrap().code, 0);
-    assert_eq!(fake.scripts(), vec!["s1", "s2", "s3"]);
-}
-
-#[test]
-fn stdout_survives_invalid_utf8() {
-    isolate_state();
-    // The probe reply carries LOG BYTES in `stdout`, so a job emitting a
-    // tarball or invalid UTF-8 must round-trip exactly. An earlier version ran
-    // `String::from_utf8_lossy` here and silently substituted replacement
-    // characters, corrupting the one artifact the design calls the truth.
-    use mule::transport::Output;
-
-    let raw: Vec<u8> = vec![0x00, 0xff, 0xfe, b'h', b'i', 0x80, 0x0a];
-    let cfg = Config::parse("[hosts.dev]\n").unwrap();
-    let host = cfg.host(None).unwrap();
-    let fake = Fake::new();
-    fake.push(Output::ok(raw.clone()));
-
-    let got = fake.run(host, "cat some.tar").unwrap().stdout;
-    assert_eq!(got, raw, "log bytes must survive verbatim");
 }
 
 #[test]

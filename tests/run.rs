@@ -5,6 +5,7 @@ use std::io::Cursor;
 use common::local::isolate_state;
 
 use mule::config::Config;
+use mule::errors::MuleError;
 use mule::run::Dispatched;
 use mule::transport::Transport;
 use mule::transport::{Fake, Output};
@@ -55,13 +56,19 @@ fn dispatch_is_one_round_trip_and_returns_the_job_id() {
 }
 
 #[test]
-fn no_master_error_prints_the_exact_command_to_open_one() {
+fn a_down_master_stops_the_dispatch_before_any_script() {
     isolate_state();
-    let error = dispatch(&Fake::no_master(), "true", &mut std::io::sink()).unwrap_err();
-    let message = error.to_string();
+    let fake = Fake::no_master();
+    let error = dispatch(&fake, "true", &mut std::io::sink()).unwrap_err();
 
-    assert!(message.contains("no control master for dev"));
-    assert!(message.contains("ssh -MNf -S /tmp/mule-dev.sock -o ControlPersist=8h -o StreamLocalBindUnlink=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 build.example"));
+    assert!(
+        matches!(
+            error.downcast_ref::<MuleError>(),
+            Some(MuleError::NoMaster { host, .. }) if host == "dev"
+        ),
+        "{error:#}"
+    );
+    assert!(fake.scripts().is_empty(), "{:?}", fake.scripts());
 }
 
 #[test]

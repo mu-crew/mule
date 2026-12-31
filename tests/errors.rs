@@ -111,10 +111,12 @@ fn keyboard_interactive_in_sshs_log_is_never_retryable() {
         (AgentState::Unreachable, MuleError::SshAgentUnreachable),
         (AgentState::Unknown, MuleError::KeyboardInteractiveAmbiguous),
     ] {
-        assert_eq!(
-            classify_attempt("Permission denied (keyboard-interactive)", b"", || state),
-            Some(expected)
-        );
+        let error = classify_attempt("Permission denied (keyboard-interactive)", b"", || state);
+        assert_eq!(error.as_ref(), Some(&expected));
+        if expected == MuleError::SshAgentHasNoKeys {
+            let text = expected.to_string();
+            assert!(text.contains("ssh-add"), "{text}");
+        }
     }
 }
 
@@ -131,17 +133,6 @@ fn keyboard_interactive_with_an_unreachable_agent_names_the_credential_problem()
     assert!(text.contains("SSH_AUTH_SOCK"), "{text}");
     assert!(text.contains("prompt"), "{text}");
     assert!(text.contains("cannot see"), "{text}");
-}
-
-#[test]
-fn keyboard_interactive_with_no_keys_names_the_credential_problem() {
-    let error = classify("Permission denied (keyboard-interactive)", || {
-        AgentState::NoKeys
-    })
-    .unwrap();
-
-    assert_eq!(error, MuleError::SshAgentHasNoKeys);
-    assert!(error.to_string().contains("ssh-add"));
 }
 
 #[test]
@@ -233,8 +224,8 @@ fn typed_failures_have_stable_distinct_exit_codes() {
 fn ls_all_and_running_are_mutually_exclusive() {
     let error = Cli::try_parse_from(["mule", "ls", "--all", "--running"])
         .expect_err("--all and --running answer opposite questions");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     let text = error.to_string();
-    assert!(text.contains("cannot be used with"), "{text}");
     assert!(text.contains("--all"), "{text}");
     assert!(text.contains("--running"), "{text}");
 }
@@ -267,6 +258,22 @@ fn top_level_help_documents_the_operational_contract_and_exit_table() {
     ] {
         assert!(help.contains(text), "help missing {text:?}:\n{help}");
     }
+
+    // Exit 7 has two causes, and both pages must name them.
+    let exec = Cli::command()
+        .find_subcommand_mut("exec")
+        .expect("exec exists")
+        .render_long_help()
+        .to_string();
+    for (what, help) in [("mule --help", &help), ("mule exec --help", &exec)] {
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("max_log_bytes"), "{what}:\n{help}");
+        assert!(
+            flat.contains("process") && flat.contains("stdout"),
+            "{what} must say a leftover process holding stdout also gives exit 7:\n{help}"
+        );
+        assert!(flat.contains("incomplete"), "{what}:\n{help}");
+    }
 }
 
 #[test]
@@ -289,6 +296,7 @@ fn every_job_verb_demands_a_master_with_exit_three() {
         mule::cli::wait(&down, host, &id, None).unwrap_err(),
         mule::jobs::kill(&down, host, &id).unwrap_err(),
         mule::jobs::remove(&down, host, &mule::jobs::Target::One(id.clone())).unwrap_err(),
+        mule::jobs::remove(&down, host, &mule::jobs::Target::Done(vec![id.clone()])).unwrap_err(),
         mule::tail::once(
             &down,
             host,
@@ -431,26 +439,6 @@ fn run_help_warns_that_piping_the_command_destroys_the_exit_code() {
         "not portable POSIX",
     ] {
         assert!(help.contains(text), "run help missing {text:?}:\n{help}");
-    }
-}
-
-#[test]
-fn exit_seven_help_names_both_causes_at_the_top_level_and_on_exec() {
-    let top = Cli::command().render_long_help().to_string();
-    let exec = Cli::command()
-        .find_subcommand_mut("exec")
-        .expect("exec exists")
-        .render_long_help()
-        .to_string();
-
-    for (what, help) in [("mule --help", &top), ("mule exec --help", &exec)] {
-        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("max_log_bytes"), "{what}:\n{help}");
-        assert!(
-            flat.contains("process") && flat.contains("stdout"),
-            "{what} must say a leftover process holding stdout also gives exit 7:\n{help}"
-        );
-        assert!(flat.contains("incomplete"), "{what}:\n{help}");
     }
 }
 

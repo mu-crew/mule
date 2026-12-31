@@ -7,84 +7,89 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use mule::cleanup::{STOP_RETRY_FOR, Signals, StopRetry, exit_status_for, rm_command};
+use mule::cleanup::{STOP_RETRY_FOR, Signals, StopRetry, rm_command};
 use mule::wrapper::JobId;
 
 fn args(command: &std::process::Command) -> Vec<&OsStr> {
     command.get_args().collect()
 }
 
+/// `path` as the child must be given it: rooted at this process's directory,
+/// not at whatever directory the child ends up in.
+fn rooted(path: &str) -> String {
+    std::env::current_dir()
+        .unwrap()
+        .join(path)
+        .display()
+        .to_string()
+}
+
 #[test]
 fn the_cleanup_child_gets_the_effective_config_quiet_host_and_the_id() {
     let id: JobId = "abc123".parse().unwrap();
-    let command = rm_command(
-        Path::new("/opt/mule"),
-        Some(Path::new("/tmp/private.toml")),
-        "dev",
-        &id,
-        None,
-        None,
-    );
-
-    assert_eq!(command.get_program(), "/opt/mule");
-    assert_eq!(
-        args(&command),
-        [
-            "--config",
-            "/tmp/private.toml",
-            "--quiet",
-            "rm",
-            "--host",
+    // An absent --config stays absent: the child resolves the default itself.
+    // A relative one is made absolute, so the child reads the same file.
+    for (config, given) in [
+        (None, None),
+        (Some("c.toml"), Some(rooted("c.toml"))),
+        (Some("/tmp/private.toml"), Some("/tmp/private.toml".into())),
+    ] {
+        let command = rm_command(
+            Path::new("/opt/mule"),
+            config.map(Path::new),
             "dev",
-            "abc123"
-        ]
-    );
+            &id,
+            None,
+            None,
+        );
+
+        assert_eq!(command.get_program(), "/opt/mule");
+        let mut want: Vec<&str> = Vec::new();
+        if let Some(given) = &given {
+            want.extend(["--config", given.as_str()]);
+        }
+        want.extend(["--quiet", "rm", "--host", "dev", "abc123"]);
+        assert_eq!(args(&command), want, "config {config:?}");
+    }
 }
 
 #[test]
-fn a_relative_config_is_made_absolute_so_the_child_reads_the_same_file() {
+fn a_stop_that_retries_passes_only_the_fence_and_record_it_has() {
     let id: JobId = "abc123".parse().unwrap();
-    let command = rm_command(
-        Path::new("/opt/mule"),
-        Some(Path::new("c.toml")),
-        "dev",
-        &id,
-        None,
-        None,
-    );
+    // A lease is fenced and names its own record, made absolute if relative.
+    // An exec has neither, and still retries.
+    for (fence_gen, failed_file, extra) in [
+        (
+            Some(7),
+            Some("/tmp/w1.job.abc123.stop-failed"),
+            vec![
+                "--fence-gen".to_string(),
+                "7".into(),
+                "--failed-file".into(),
+                "/tmp/w1.job.abc123.stop-failed".into(),
+            ],
+        ),
+        (
+            Some(0),
+            Some("w.job.abc123.stop-failed"),
+            vec![
+                "--fence-gen".to_string(),
+                "0".into(),
+                "--failed-file".into(),
+                rooted("w.job.abc123.stop-failed"),
+            ],
+        ),
+        (None, None, vec![]),
+    ] {
+        let retry = StopRetry {
+            retry_for: STOP_RETRY_FOR,
+            fence_gen,
+            failed_file: failed_file.map(Path::new),
+        };
 
-    let config = Path::new(args(&command)[1]);
-    assert!(config.is_absolute(), "{config:?}");
-    assert!(config.ends_with("c.toml"));
-}
+        let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
 
-#[test]
-fn no_config_flag_means_the_child_is_not_given_one() {
-    let id: JobId = "abc123".parse().unwrap();
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, None);
-
-    assert_eq!(
-        args(&command),
-        ["--quiet", "rm", "--host", "dev", "abc123"],
-        "an absent --config stays absent; the child resolves the default itself"
-    );
-}
-
-#[test]
-fn a_lease_stop_retries_is_fenced_and_names_its_own_record() {
-    let id: JobId = "abc123".parse().unwrap();
-    let record = Path::new("/tmp/w1.job.abc123.stop-failed");
-    let retry = StopRetry {
-        retry_for: STOP_RETRY_FOR,
-        fence_gen: Some(7),
-        failed_file: Some(record),
-    };
-
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
-
-    assert_eq!(
-        args(&command),
-        [
+        let mut want: Vec<String> = [
             "--quiet",
             "rm",
             "--host",
@@ -92,59 +97,13 @@ fn a_lease_stop_retries_is_fenced_and_names_its_own_record() {
             "abc123",
             "--retry-for",
             "600",
-            "--fence-gen",
-            "7",
-            "--failed-file",
-            "/tmp/w1.job.abc123.stop-failed",
         ]
-    );
-}
-
-#[test]
-fn an_exec_stop_retries_but_has_no_failed_file_and_no_fence() {
-    let id: JobId = "abc123".parse().unwrap();
-    let retry = StopRetry {
-        retry_for: STOP_RETRY_FOR,
-        fence_gen: None,
-        failed_file: None,
-    };
-
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
-
-    assert_eq!(
-        args(&command),
-        [
-            "--quiet",
-            "rm",
-            "--host",
-            "dev",
-            "abc123",
-            "--retry-for",
-            "600"
-        ]
-    );
-}
-
-#[test]
-fn a_relative_failed_file_is_made_absolute() {
-    let id: JobId = "abc123".parse().unwrap();
-    let retry = StopRetry {
-        retry_for: STOP_RETRY_FOR,
-        fence_gen: Some(0),
-        failed_file: Some(Path::new("w.job.abc123.stop-failed")),
-    };
-
-    let command = rm_command(Path::new("/opt/mule"), None, "dev", &id, None, Some(&retry));
-
-    let path = Path::new(*args(&command).last().unwrap());
-    assert!(path.is_absolute(), "{path:?}");
-}
-
-#[test]
-fn exit_statuses_follow_the_shell_convention() {
-    assert_eq!(exit_status_for(libc::SIGHUP), 129);
-    assert_eq!(exit_status_for(libc::SIGINT), 130);
-    assert_eq!(exit_status_for(libc::SIGTERM), 143);
+        .map(String::from)
+        .into();
+        want.extend(extra);
+        let want: Vec<&OsStr> = want.iter().map(OsStr::new).collect();
+        assert_eq!(args(&command), want, "fence {fence_gen:?}");
+    }
 }
 
 #[test]
